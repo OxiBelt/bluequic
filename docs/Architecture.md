@@ -245,7 +245,7 @@ contradiction.
 | Streams, flow control, connection IDs | Implemented |
 | Loss detection, NewReno, pacing, ECN validation, ACK generation | Implemented |
 | Packet protection state (`PacketProtection`) | Implemented |
-| Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, MTU discovery, stateless reset | Implemented; tested against itself only, on a simulated network |
+| Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, MTU discovery, stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |

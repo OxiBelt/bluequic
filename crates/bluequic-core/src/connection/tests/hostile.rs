@@ -190,7 +190,7 @@ fn a_path_waits_for_a_connection_id() {
     inject(&mut network, true, level, &new_id(5, 5));
     inject(&mut network, true, level, &new_id(6, 5));
     assert_eq!(network.server.conn().path.remote_id, 5);
-    // The other path takes the last one, and gives it to the path in use.
+    // The other path takes the last one.
     network.client_address = address("192.0.2.1:50009");
     let challenge = frame(&Frame::PathChallenge([7; 8]));
     inject(&mut network, true, level, &challenge);
@@ -198,17 +198,13 @@ fn a_path_waits_for_a_connection_id() {
     let other = network.server.conn().other.as_ref();
     assert_eq!(other.map(|path| path.remote_id), Some(6));
     inject(&mut network, true, level, &new_id(6, 6));
-    assert_eq!(network.server.conn().path.remote_id, 6);
-    assert!(network.server.conn().other.is_none());
-
-    // Number 7 is retired already when number 6 is withdrawn.
-    let ids = &mut network.server.conn().remote_ids;
-    ids.retire(6);
+    let server = network.server.conn();
+    assert!(server.remote_ids.get(server.path.remote_id).is_none());
     inject(&mut network, true, level, &frame(&Frame::Ping));
     inject(&mut network, true, level, &frame(&Frame::Ping));
     assert!(!is_timer_stuck(&mut network));
-    inject(&mut network, true, level, &new_id(8, 7));
-    assert_eq!(network.server.conn().path.remote_id, 8);
+    inject(&mut network, true, level, &new_id(7, 6));
+    assert_eq!(network.server.conn().path.remote_id, 7);
     let now = network.now;
     let server = network.server.conn();
     assert!(server.poll_transmit(now, &mut Vec::new(), 1).is_some());

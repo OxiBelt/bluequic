@@ -123,7 +123,10 @@ impl Connection {
             let change = self.session.write_handshake(&mut data)?;
             let is_done = data.is_empty() && change.is_none();
             let space = Space::from(self.send_level);
-            self.spaces[space as usize].crypto_out.write(&data);
+            if !data.is_empty() {
+                self.spaces[space as usize].crypto_out.write(&data);
+                self.recovery.on_handshake_data(now);
+            }
             if let Some(change) = change {
                 self.send_level = match change {
                     KeyChange::Handshake(_) => EncryptionLevel::Handshake,

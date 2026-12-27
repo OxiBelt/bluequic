@@ -514,6 +514,12 @@ impl Recovery {
         outcomes.collect()
     }
 
+    /// Notes that there is new handshake data: the timer for sending it does
+    /// not count from before.
+    pub(crate) fn on_handshake_data(&mut self, now: Instant) {
+        self.idle_since = Some(now);
+    }
+
     /// Forgets the packets of a space whose keys are gone (RFC 9002 §6.4).
     pub(crate) fn discard(&mut self, space: Space, now: Instant, path: &mut PathState) {
         let sent = &mut self.spaces[space as usize];

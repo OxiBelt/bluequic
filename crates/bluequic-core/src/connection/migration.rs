@@ -191,22 +191,21 @@ impl Connection {
     }
 
     /// Gives paths another connection ID if the peer withdrew theirs. If there
-    /// is none, the path in use waits for one.
+    /// is none, the path in use waits for one: that of the other path must not
+    /// go to a second address (RFC 9000 §9.5).
     pub(super) fn replace_ids(&mut self) -> Result<(), TransportError> {
+        if self.remote_ids.get(self.path.remote_id).is_none()
+            && let Some(remote) = self.remote_ids.take()
+        {
+            self.path.remote_id = remote.sequence;
+            self.path.spin = self.random_u64()? & 1 == 1;
+        }
         if let Some(other) = &mut self.other
             && self.remote_ids.get(other.remote_id).is_none()
         {
             match self.remote_ids.take() {
                 Some(remote) => other.remote_id = remote.sequence,
                 None => self.other = None,
-            }
-        }
-        if self.remote_ids.get(self.path.remote_id).is_none() {
-            let unused = self.remote_ids.take().map(|remote| remote.sequence);
-            let id = unused.or_else(|| self.other.take().map(|other| other.remote_id));
-            if let Some(id) = id {
-                self.path.remote_id = id;
-                self.path.spin = self.random_u64()? & 1 == 1;
             }
         }
         Ok(())
