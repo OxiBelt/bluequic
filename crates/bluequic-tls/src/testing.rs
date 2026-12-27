@@ -31,6 +31,10 @@ pub(crate) fn identity() -> Identity {
 }
 
 pub(crate) fn identity_under(ca_name: &str) -> Identity {
+    identity_for(ca_name, vec![String::from("localhost")])
+}
+
+pub(crate) fn identity_for(ca_name: &str, names: Vec<String>) -> Identity {
     let ca_key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.distinguished_name
@@ -40,7 +44,7 @@ pub(crate) fn identity_under(ca_name: &str) -> Identity {
     let ca_cert = ca.self_signed(&ca_key).unwrap();
     let issuer = Issuer::new(ca, ca_key);
     let key = KeyPair::generate().unwrap();
-    let leaf = CertificateParams::new(vec![String::from("localhost")])
+    let leaf = CertificateParams::new(names)
         .unwrap()
         .signed_by(&key, &issuer)
         .unwrap();

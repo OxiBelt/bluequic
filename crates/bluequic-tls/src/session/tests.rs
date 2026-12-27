@@ -8,6 +8,7 @@ use super::*;
 use crate::testing::*;
 use crate::{ClientConfig, ServerConfig};
 
+mod compression;
 mod protected;
 mod revocation;
 

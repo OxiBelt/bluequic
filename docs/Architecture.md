@@ -54,6 +54,7 @@ to the facade in the change that adds it to one of those crates;
 | `rustcrypto` | `bluequic-tls` | browntls's provider backed by the RustCrypto crates |
 | `logging` (default) | `bluequic-tls` | Log messages of browntls |
 | `key-log` | `bluequic-tls` | Session secrets for diagnostics; not for production |
+| `zlib`, `brotli`, `zstd` | `bluequic-tls` | Certificate compression with titanium-press (`bluequic::tls::compress`) |
 | `testing` | `bluequic-core` only | The session without security; the facade does not offer it |
 
 `tls` is a default because QUIC cannot run without a cryptographic handshake
@@ -62,7 +63,8 @@ to the facade in the change that adds it to one of those crates;
 `native`, `rustcrypto`, `logging` and `key-log` turn on the browntls feature of
 the same name. Three groups of browntls features are left out: `tls12`, because
 QUIC uses TLS 1.3 only (RFC 9001 §4.2), `dtls`, and the certificate compression
-features, because this project uses titanium-press for compression.
+features, which use other libraries: `zlib`, `brotli` and `zstd` here turn on
+titanium-press instead.
 
 `bluequic-core` and `bluequic-tls` build without an operating system. The
 providers of browntls need one for random numbers, so an application without
@@ -227,7 +229,7 @@ contradiction.
 | Loss detection, NewReno, pacing, ECN validation, ACK generation | State implemented; no connection uses it yet |
 | Packet protection state (`PacketProtection`) | Implemented; no connection uses it yet |
 | browntls session, reset tokens and address validation tokens | Implemented; no connection uses them yet |
-| Certificate compression (RFC 8879) with titanium-press | Not implemented |
+| Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Endpoint and connection | Not implemented |
 | Tokio datagram sockets | Implemented |
 | Certificate status lookups (`ocsp`) | Implemented; no connection uses them yet |

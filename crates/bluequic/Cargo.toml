@@ -33,6 +33,9 @@ native = ["bluequic-tls?/native"]
 rustcrypto = ["bluequic-tls?/rustcrypto"]
 logging = ["bluequic-tls?/logging"]
 key-log = ["bluequic-tls?/key-log"]
+zlib = ["bluequic-tls?/zlib"]
+brotli = ["bluequic-tls?/brotli"]
+zstd = ["bluequic-tls?/zstd"]
 
 [dependencies]
 bluequic-core = { workspace = true }

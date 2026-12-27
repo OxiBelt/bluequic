@@ -40,6 +40,9 @@ jobs:
           cargo clippy -p bluequic --all-targets --no-default-features --features tokio --locked -- -D warnings
           cargo clippy -p bluequic --all-targets --no-default-features --features tls --locked -- -D warnings
           cargo clippy -p bluequic --all-targets --no-default-features --features tls,rustcrypto --locked -- -D warnings
+          cargo clippy -p bluequic-tls --all-targets --no-default-features --features zlib --locked -- -D warnings
+          cargo clippy -p bluequic-tls --all-targets --no-default-features --features brotli --locked -- -D warnings
+          cargo clippy -p bluequic-tls --all-targets --no-default-features --features zstd --locked -- -D warnings
           cargo clippy -p bluequic --all-targets --no-default-features --features ocsp --locked -- -D warnings
           cargo clippy -p bluequic-tokio --all-targets --features tls --locked -- -D warnings
           cargo clippy -p bluequic-core --all-targets --no-default-features --locked -- -D warnings
