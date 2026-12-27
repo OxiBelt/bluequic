@@ -133,7 +133,7 @@ contradiction.
 | Part | State |
 |---|---|
 | Crate layout, features, `crypto` traits, `testing` session | Implemented |
-| Packets, frames, transport parameters | Not implemented |
+| Packets, frames, transport parameters | Codecs implemented |
 | Streams, flow control, connection IDs | Not implemented |
 | Loss detection and congestion control | Not implemented |
 | Packet protection state (`PacketProtection`) | Implemented; no connection uses it yet |

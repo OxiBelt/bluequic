@@ -72,6 +72,85 @@ impl fmt::Display for Version {
     }
 }
 
+/// Whether data flows on a stream in one or both directions (RFC 9000 §2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Dir {
+    /// Both endpoints send.
+    Bidi,
+    /// Only the endpoint that opened the stream sends.
+    Uni,
+}
+
+/// A stream ID (RFC 9000 §2.1): who opened the stream, its direction, and its
+/// index among the streams of that kind.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StreamId(u64);
+
+impl StreamId {
+    /// How many streams of one kind can exist (RFC 9000 §4.6).
+    pub(crate) const MAX_STREAMS: u64 = 1 << 60;
+
+    /// The stream with this index among those `initiator` opens in this
+    /// direction, or `None` if the index is 2^60 or more.
+    pub const fn new(initiator: Side, dir: Dir, index: u64) -> Option<Self> {
+        if index >= Self::MAX_STREAMS {
+            return None;
+        }
+        let initiator = matches!(initiator, Side::Server) as u64;
+        let dir = matches!(dir, Dir::Uni) as u64;
+        Some(Self(index << 2 | dir << 1 | initiator))
+    }
+
+    /// The stream ID with this value, or `None` if it is 2^62 or more.
+    pub const fn from_u64(value: u64) -> Option<Self> {
+        if value < 1 << 62 {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    /// The numeric value.
+    pub const fn into_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Who opened the stream.
+    pub const fn initiator(self) -> Side {
+        if self.0 & 0x1 == 0 {
+            Side::Client
+        } else {
+            Side::Server
+        }
+    }
+
+    /// The direction of the stream.
+    pub const fn dir(self) -> Dir {
+        if self.0 & 0x2 == 0 {
+            Dir::Bidi
+        } else {
+            Dir::Uni
+        }
+    }
+
+    /// The index among the streams with the same initiator and direction.
+    pub const fn index(self) -> u64 {
+        self.0 >> 2
+    }
+}
+
+impl fmt::Debug for StreamId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "StreamId({})", self.0)
+    }
+}
+
+impl fmt::Display for StreamId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +162,21 @@ mod tests {
         assert!(!Version::V1.is_reserved());
         assert!(!Version::NEGOTIATION.is_reserved());
         assert!(!Version(0x0a0a_0a0b).is_reserved());
+    }
+
+    /// RFC 9000 §2.1, Table 1.
+    #[test]
+    fn stream_ids_encode_initiator_and_direction() {
+        let id = |side, dir| StreamId::new(side, dir, 3).map(StreamId::into_u64);
+        assert_eq!(id(Side::Client, Dir::Bidi), Some(12));
+        assert_eq!(id(Side::Server, Dir::Bidi), Some(13));
+        assert_eq!(id(Side::Client, Dir::Uni), Some(14));
+        assert_eq!(id(Side::Server, Dir::Uni), Some(15));
+        assert_eq!(StreamId::new(Side::Client, Dir::Bidi, 1 << 60), None);
+        assert_eq!(StreamId::from_u64(1 << 62), None);
+        let stream = StreamId(15);
+        assert_eq!(stream.initiator(), Side::Server);
+        assert_eq!(stream.dir(), Dir::Uni);
+        assert_eq!(stream.index(), 3);
     }
 }

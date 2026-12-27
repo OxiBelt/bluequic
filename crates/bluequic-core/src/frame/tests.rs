@@ -1,0 +1,345 @@
+#![allow(clippy::unwrap_used, clippy::panic, clippy::single_range_in_vec_init)]
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::RangeInclusive;
+
+use super::*;
+
+const LEVELS: [EncryptionLevel; 4] = [
+    EncryptionLevel::Initial,
+    EncryptionLevel::ZeroRtt,
+    EncryptionLevel::Handshake,
+    EncryptionLevel::OneRtt,
+];
+
+fn parse(bytes: &[u8]) -> Result<Vec<Frame<'_>>, TransportError> {
+    Frames::new(bytes, EncryptionLevel::OneRtt)?.collect()
+}
+
+fn parse_error(bytes: &[u8]) -> TransportErrorCode {
+    parse(bytes).unwrap_err().code
+}
+
+fn id(value: u64) -> StreamId {
+    StreamId::from_u64(value).unwrap()
+}
+
+/// One frame of every type but ACK, with fields of all sizes.
+fn samples() -> Vec<Frame<'static>> {
+    let code = VarInt::from_u32(0x4321);
+    vec![
+        Frame::Padding,
+        Frame::Ping,
+        Frame::ResetStream {
+            id: id(4),
+            error_code: code,
+            final_size: 1 << 40,
+        },
+        Frame::StopSending {
+            id: id(9),
+            error_code: code,
+        },
+        Frame::Crypto {
+            offset: 70,
+            data: b"handshake",
+        },
+        Frame::NewToken { token: b"token" },
+        Frame::Stream {
+            id: id(0),
+            offset: 0,
+            data: b"",
+            fin: true,
+        },
+        Frame::Stream {
+            id: id(1000),
+            offset: 1 << 30,
+            data: b"data",
+            fin: false,
+        },
+        Frame::MaxData((1 << 62) - 1),
+        Frame::MaxStreamData { id: id(1), max: 5 },
+        Frame::MaxStreams {
+            dir: Dir::Bidi,
+            max: 1 << 60,
+        },
+        Frame::MaxStreams {
+            dir: Dir::Uni,
+            max: 0,
+        },
+        Frame::DataBlocked { limit: 100 },
+        Frame::StreamDataBlocked {
+            id: id(3),
+            limit: 200,
+        },
+        Frame::StreamsBlocked {
+            dir: Dir::Bidi,
+            limit: 3,
+        },
+        Frame::StreamsBlocked {
+            dir: Dir::Uni,
+            limit: 4,
+        },
+        Frame::NewConnectionId(NewConnectionId {
+            sequence: 9,
+            retire_prior_to: 9,
+            id: ConnectionId::new(&[7; 20]).unwrap(),
+            reset_token: ResetToken::new([8; 16]),
+        }),
+        Frame::RetireConnectionId { sequence: 2 },
+        Frame::PathChallenge([1; 8]),
+        Frame::PathResponse([2; 8]),
+        Frame::ConnectionClose {
+            code: TransportErrorCode::FLOW_CONTROL_ERROR,
+            frame_type: 8,
+            reason: b"too much",
+        },
+        Frame::ApplicationClose {
+            code,
+            reason: b"bye",
+        },
+        Frame::HandshakeDone,
+    ]
+}
+
+#[test]
+fn frames_round_trip() {
+    let frames = samples();
+    let mut payload = Vec::new();
+    for frame in &frames {
+        let start = payload.len();
+        frame.write(&mut payload);
+        assert_eq!(
+            parse(&payload[start..]).unwrap(),
+            core::slice::from_ref(frame)
+        );
+    }
+    assert_eq!(parse(&payload).unwrap(), frames);
+}
+
+#[test]
+fn every_truncation_of_a_frame_is_refused() {
+    for frame in samples() {
+        let mut bytes = Vec::new();
+        frame.write(&mut bytes);
+        for len in 1..bytes.len() {
+            let code = parse_error(&bytes[..len]);
+            assert_eq!(code, TransportErrorCode::FRAME_ENCODING_ERROR, "{frame:?}");
+        }
+    }
+}
+
+#[test]
+fn stream_data_without_a_length_fills_the_packet() {
+    let mut bytes = Vec::new();
+    write_stream_header(&mut bytes, id(5), 77, None, true);
+    bytes.extend_from_slice(b"rest");
+    let expected = Frame::Stream {
+        id: id(5),
+        offset: 77,
+        data: b"rest",
+        fin: true,
+    };
+    assert_eq!(parse(&bytes).unwrap(), [expected]);
+}
+
+#[test]
+fn stream_header_length_is_an_upper_bound() {
+    for (offset, len) in [(0, 0), (1, 63), (1 << 20, 64), (1 << 40, 1200)] {
+        let mut bytes = Vec::new();
+        write_stream_header(&mut bytes, id(400), offset, Some(len), false);
+        assert_eq!(bytes.len(), stream_header_len(id(400), offset, len));
+    }
+}
+
+fn ack_bytes(ranges: &[RangeInclusive<u64>], ecn: Option<EcnCounts>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_ack(&mut bytes, ranges.iter().cloned(), 300, ecn);
+    bytes
+}
+
+#[test]
+fn ack_ranges_round_trip() {
+    let ecn = EcnCounts {
+        ect0: 1,
+        ect1: 2,
+        ce: 3,
+    };
+    let cases: [&[RangeInclusive<u64>]; 4] = [
+        &[0..=0],
+        &[5..=9],
+        &[100..=100, 90..=98, 0..=88],
+        &[(1 << 62) - 1..=(1 << 62) - 1, 0..=0],
+    ];
+    for ranges in cases {
+        for ecn in [None, Some(ecn)] {
+            let bytes = ack_bytes(ranges, ecn);
+            let frames = parse(&bytes).unwrap();
+            let [Frame::Ack(ack)] = &frames[..] else {
+                panic!("not one ACK: {frames:?}");
+            };
+            assert_eq!(ack.largest, *ranges[0].end());
+            assert_eq!(ack.delay, 300);
+            assert_eq!(ack.ecn, ecn);
+            assert_eq!(ack.ranges().collect::<Vec<_>>(), ranges);
+        }
+    }
+    assert!(ack_bytes(&[], None).is_empty());
+}
+
+#[test]
+fn acks_below_packet_number_zero_are_refused() {
+    // Type, largest, delay, range count, first range, then gap and length.
+    for bytes in [
+        &[0x02, 5, 0, 0, 6][..],
+        &[0x02, 5, 0, 1, 0, 4, 0],
+        &[0x02, 5, 0, 1, 0, 3, 1],
+        &[0x02, 5, 0, 1, 5, 0, 0],
+    ] {
+        assert_eq!(parse_error(bytes), TransportErrorCode::FRAME_ENCODING_ERROR);
+    }
+    // The last packet number that fits.
+    assert!(parse(&[0x02, 5, 0, 1, 0, 3, 0]).is_ok());
+}
+
+#[test]
+fn an_ack_range_count_beyond_the_packet_is_refused() {
+    let mut bytes = vec![0x02, 5, 0];
+    put_varint(&mut bytes, (1 << 62) - 1);
+    bytes.extend_from_slice(&[0, 0, 0]);
+    assert_eq!(
+        parse_error(&bytes),
+        TransportErrorCode::FRAME_ENCODING_ERROR
+    );
+}
+
+#[test]
+fn invalid_fields_are_refused() {
+    let error = |frame: Frame<'_>| {
+        let mut bytes = Vec::new();
+        frame.write(&mut bytes);
+        parse_error(&bytes)
+    };
+    let expected = TransportErrorCode::FRAME_ENCODING_ERROR;
+    let last = (1 << 62) - 1;
+    assert_eq!(error(Frame::NewToken { token: b"" }), expected);
+    let max = StreamId::MAX_STREAMS + 1;
+    assert_eq!(error(Frame::MaxStreams { dir: Dir::Uni, max }), expected);
+    let blocked = Frame::StreamsBlocked {
+        dir: Dir::Bidi,
+        limit: max,
+    };
+    assert_eq!(error(blocked), expected);
+    let crypto = Frame::Crypto {
+        offset: last,
+        data: b"x",
+    };
+    assert_eq!(error(crypto), expected);
+    let stream = Frame::Stream {
+        id: id(0),
+        offset: last,
+        data: b"x",
+        fin: false,
+    };
+    assert_eq!(error(stream), expected);
+    let new_id = |retire_prior_to, len| {
+        Frame::NewConnectionId(NewConnectionId {
+            sequence: 1,
+            retire_prior_to,
+            id: ConnectionId::new(&[1; 20][..len]).unwrap(),
+            reset_token: ResetToken::new([0; 16]),
+        })
+    };
+    assert_eq!(error(new_id(2, 8)), expected);
+    assert_eq!(error(new_id(0, 0)), expected);
+    // Unknown types, with one and two bytes.
+    assert_eq!(parse_error(&[0x1f]), expected);
+    assert_eq!(parse_error(&[0x40, 0x52]), expected);
+}
+
+#[test]
+fn an_empty_payload_is_a_violation() {
+    assert_eq!(parse_error(&[]), TransportErrorCode::PROTOCOL_VIOLATION);
+}
+
+#[test]
+fn frame_types_must_use_the_shortest_encoding() {
+    let error = parse(&[0x40, 0x01]).unwrap_err();
+    assert_eq!(error.code, TransportErrorCode::PROTOCOL_VIOLATION);
+    assert_eq!(error.frame_type, Some(1));
+}
+
+#[test]
+fn nothing_follows_an_error() {
+    let mut frames = Frames::new(&[0x1f, 0x01, 0x01], EncryptionLevel::OneRtt).unwrap();
+    assert!(frames.next().unwrap().is_err());
+    assert!(frames.next().is_none());
+}
+
+/// RFC 9000 Table 3, with erratum 7365.
+#[test]
+fn frames_are_limited_to_their_packet_types() {
+    // Initial, 0-RTT, Handshake, 1-RTT.
+    let table: [(RangeInclusive<u64>, [bool; 4]); 11] = [
+        (0x00..=0x01, [true, true, true, true]),
+        (0x02..=0x03, [true, false, true, true]),
+        (0x04..=0x05, [false, true, false, true]),
+        (0x06..=0x06, [true, false, true, true]),
+        (0x07..=0x07, [false, false, false, true]),
+        (0x08..=0x18, [false, true, false, true]),
+        (0x19..=0x19, [false, false, false, true]),
+        (0x1a..=0x1a, [false, true, false, true]),
+        (0x1b..=0x1b, [false, false, false, true]),
+        (0x1c..=0x1c, [true, true, true, true]),
+        (0x1d..=0x1d, [false, true, false, true]),
+    ];
+    for (types, permitted) in table {
+        for ty in types {
+            assert_eq!(
+                LEVELS.map(|level| is_permitted(ty, level)),
+                permitted,
+                "{ty:#x}"
+            );
+        }
+    }
+    assert_eq!(
+        LEVELS.map(|level| is_permitted(ty::HANDSHAKE_DONE, level)),
+        [false, false, false, true]
+    );
+
+    let mut frames = Frames::new(&[0x1e], EncryptionLevel::Handshake).unwrap();
+    let error = frames.next().unwrap().unwrap_err();
+    assert_eq!(error.code, TransportErrorCode::PROTOCOL_VIOLATION);
+    assert_eq!(error.frame_type, Some(ty::HANDSHAKE_DONE));
+}
+
+#[test]
+fn only_some_frames_elicit_acknowledgments() {
+    let quiet = samples().iter().filter(|f| !f.is_ack_eliciting()).count();
+    // PADDING and both kinds of CONNECTION_CLOSE; ACK is not in the samples.
+    assert_eq!(quiet, 3);
+    assert_eq!(samples().iter().filter(|f| f.is_probing()).count(), 4);
+}
+
+/// Whatever arrives, parsing ends without a panic, and what it accepts can be
+/// written and read again.
+#[test]
+fn corrupted_frames_parse_or_fail_cleanly() {
+    let mut payload = ack_bytes(&[90..=100, 50..=60, 3..=3], Some(EcnCounts::default()));
+    for frame in samples() {
+        frame.write(&mut payload);
+    }
+    crate::codec::for_each_corruption(&payload, |bytes| {
+        for frame in Frames::new(bytes, EncryptionLevel::OneRtt).unwrap() {
+            match frame {
+                Ok(Frame::Ack(ack)) => assert!(ack.ranges().all(|r| r.start() <= r.end())),
+                Ok(frame) => {
+                    let mut written = Vec::new();
+                    frame.write(&mut written);
+                    assert_eq!(parse(&written).unwrap(), [frame]);
+                }
+                Err(_) => {}
+            }
+        }
+    });
+}
