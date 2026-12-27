@@ -20,6 +20,7 @@ bluequic-core = { path = "crates/bluequic-core", version = "=0.1.0-dev", default
 bluequic-tls = { path = "crates/bluequic-tls", version = "=0.1.0-dev", default-features = false }
 bluequic-tokio = { path = "crates/bluequic-tokio", version = "=0.1.0-dev", default-features = false }
 browntls = { version = "0.1.0", default-features = false }
+titanium-press = { version = "0.2.0", default-features = false }
 # Crates add the features they need.
 tokio = { version = "1.53", default-features = false }
 

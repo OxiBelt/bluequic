@@ -30,6 +30,7 @@ cargo-vet audits exist.
 | Crate | Used by | Why |
 |---|---|---|
 | `browntls` | `bluequic-tls`; `bluequic-tokio` with `ocsp` | [TLS](#browntls). |
+| `titanium-press` | `bluequic-tls` with `zlib`, `brotli` or `zstd` | [Certificate compression](#titanium-press). |
 | `tokio` | `bluequic-tokio` | The runtime this crate is for. Its floor is the LTS line that browntls uses. |
 | `nix` | `bluequic-tokio`, Linux only | Safe `sendmsg` and `recvmsg` with control messages: the ECN field, the local address and segmentation offload. The alternative is `unsafe` code of our own. |
 | `rustix` | `bluequic-tokio`, Linux only | Safe access to `IP_MTU_DISCOVER`, which sets the Don't Fragment bit and which neither `nix` nor `socket2` offers. |
@@ -61,6 +62,15 @@ Besides Apache-2.0, MIT and Unicode-3.0, the graph with all features has crates
 under BSD-3-Clause (`curve25519-dalek`, `ed25519-dalek`, `subtle`, `x25519-dalek`),
 MIT-0 (`borrow-or-share`) and ISC (`ring`, `untrusted`). `Cargo.lock` is the full
 list.
+
+### titanium-press
+
+`bluequic-tls` uses the release of titanium-press on crates.io without its
+default features, for certificate compression. It has no dependencies and no
+build script. It belongs to the same organization, contains `unsafe` code in its
+backends for processor instructions, and says of itself that it is unaudited.
+Its decoders read data from a peer that is not authenticated yet, so the
+features are off by default.
 
 ## Adding dependencies and implementation
 

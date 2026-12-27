@@ -25,6 +25,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod compress;
 mod config;
 mod early_data;
 mod endpoint;

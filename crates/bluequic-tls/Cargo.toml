@@ -12,7 +12,7 @@ publish.workspace = true
 # `tls12` is left out: QUIC uses TLS 1.3 only (RFC 9001 §4.2).
 [features]
 default = ["std", "native", "logging"]
-std = ["alloc", "bluequic-core/std", "browntls/std"]
+std = ["alloc", "bluequic-core/std", "browntls/std", "titanium-press?/std"]
 alloc = ["bluequic-core/alloc", "browntls/alloc"]
 # The cryptography provider of browntls.
 native = ["browntls/native"]
@@ -21,10 +21,16 @@ rustcrypto = ["browntls/rustcrypto"]
 logging = ["browntls/logging"]
 # Session-secret diagnostics. Omit this feature from production builds.
 key-log = ["browntls/key-log"]
+# Certificate compression (RFC 8879) with titanium-press, in place of the
+# browntls features of these names, which use other libraries.
+zlib = ["dep:titanium-press"]
+brotli = ["dep:titanium-press"]
+zstd = ["dep:titanium-press"]
 
 [dependencies]
 bluequic-core = { workspace = true }
 browntls = { workspace = true, features = ["alloc"] }
+titanium-press = { workspace = true, optional = true }
 
 [dev-dependencies]
 bluequic-core = { workspace = true, features = ["std"] }
