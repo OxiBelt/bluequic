@@ -26,11 +26,21 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust
-        run: scripts/ci/install-rust.sh
+        run: scripts/ci/install-rust.sh x86_64-unknown-none
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # The workspace run enables every feature at once, which hides a feature
+      # that one crate needs and does not enable.
+      - name: Clippy with feature subsets
+        run: |
+          cargo clippy -p bluequic --all-targets --locked -- -D warnings
+          cargo clippy -p bluequic --all-targets --no-default-features --locked -- -D warnings
+          cargo clippy -p bluequic --all-targets --no-default-features --features tokio --locked -- -D warnings
+          cargo clippy -p bluequic-core --all-targets --no-default-features --locked -- -D warnings
+      - name: Build the core without an operating system
+        run: cargo build -p bluequic-core --no-default-features --target x86_64-unknown-none --locked
       - name: Documentation
         env:
           RUSTDOCFLAGS: -D warnings

@@ -3,8 +3,8 @@
 ## Scope and support
 
 bluequic is an independent Rust QUIC library project with planned browntls TLS
-integration. It currently contains an empty, dependency-free library and
-repository tooling. No QUIC implementation, stable API, release, audit,
+integration, under construction. The [architecture](docs/Architecture.md#status)
+lists what is implemented. No usable QUIC connection, stable API, release, audit,
 cryptographic certification, or production-readiness claim exists.
 
 `main` is the development branch for triage and fixes, not a stable release.
@@ -35,6 +35,8 @@ These are requirements for future design and review, not implemented controls:
   weaken policy, or expose remotely triggerable panics.
 - Review ownership, lifetime, concurrency, cancellation, cleanup, privilege,
   and memory safety across runtime, OS, unsafe, and FFI boundaries if introduced.
+- Keep the `testing` feature of `bluequic-core`, whose packets anyone can forge,
+  out of the facade and of non-test builds.
 - Preserve dependency, build, tool-download, signing, and release integrity.
 
 Severity depends on demonstrated reachability, attacker prerequisites,
@@ -75,7 +77,7 @@ requirements in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Current limitations
 
-Scaffold builds and repository checks establish neither QUIC correctness nor
-TLS integration safety. No security scan or protocol assessment is claimed by
-this initialization. Review and test each trust boundary as implemented, and
+Builds and repository checks establish neither QUIC correctness nor
+TLS integration safety. No security scan or protocol assessment is
+claimed. Review and test each trust boundary as implemented, and
 report unreviewed surfaces and unrun checks explicitly.

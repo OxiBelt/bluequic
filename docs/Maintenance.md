@@ -2,13 +2,13 @@
 
 ## Current baseline
 
-The only Cargo graph is the root workspace and committed `Cargo.lock`. It has no
-external dependencies. Rust 1.101.0 is both the minimum supported compiler and
+The only Cargo graph is the root workspace and committed `Cargo.lock`. Its four
+crates depend on each other alone, with no external dependencies. Rust 1.101.0 is both the minimum supported compiler and
 pinned development/CI toolchain. Keep version changes explicit and qualify them
 with the documented checks. Dependabot checks Cargo and GitHub Actions weekly.
 
-CI uses native x86-64, aarch64, and riscv64 Linux runners. This validates the
-empty scaffold; it does not establish a QUIC support matrix. The RISC-V job uses
+CI uses native x86-64, aarch64, and riscv64 Linux runners. This does not
+establish a QUIC support matrix. The RISC-V job uses
 `ubuntu-24.04-riscv` from the
 [RISE organization app](https://github.com/apps/rise-risc-v-runners). A maintainer
 must ensure that app is installed and authorized for this repository. Do not

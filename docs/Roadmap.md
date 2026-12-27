@@ -2,21 +2,22 @@
 
 ## Present foundation
 
-The workspace contains one empty, unpublished `bluequic` library. Repository checks
-and native Linux CI validate the scaffold, not QUIC correctness. No protocol,
-cryptographic, interoperability, performance, or production claims follow from
-those checks.
+The workspace has the crate layout, the features and the interface between the
+transport and TLS described in the [architecture](Architecture.md). Its
+[status table](Architecture.md#status) lists what is implemented. Repository
+checks and native Linux CI do not establish QUIC correctness, and no
+interoperability, performance, or production claims follow from them.
 
 ## Design before implementation
 
 Design an independent QUIC implementation with browntls providing TLS integration.
-Before adding a dependency, establish the TLS handshake and packet-protection
-interfaces and qualify an immutable upstream revision or reviewed release.
+Before adding it as a dependency, qualify an immutable upstream revision or
+reviewed release.
 
-Decide the initial protocol versions and extensions, public API and error model,
-crate boundaries, packet ownership, timing and I/O interfaces, asynchronous runtime,
-feature model, platform support, and any allocation constraints through design
-review. No runtime, kernel integration, HTTP/3, or no_std support is selected.
+QUIC version 1, Tokio as the first runtime, and a `no_std` core with `alloc` are
+selected. The public API of endpoints and connections, platform support and
+resource limits remain to be decided with their implementation. No kernel
+integration or HTTP/3 support is selected.
 
 ## Implementation prerequisites
 
