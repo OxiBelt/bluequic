@@ -6,9 +6,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bluequic_core::DatagramEvent;
 use tokio::sync::mpsc;
+use tokio::time::{Sleep, sleep};
 
 use super::{Shared, State};
 use crate::connection::Report;
@@ -18,14 +20,23 @@ use crate::socket::{MAX_UDP_PAYLOAD, Received};
 /// lets others run.
 const BUDGET: usize = 32;
 
+/// How many times in a row receiving may fail before the endpoint ends, and
+/// how long it waits after each. The system can be short of memory for a
+/// moment.
+const MAX_FAILURES: u32 = 8;
+const FAILURE_PAUSE: Duration = Duration::from_millis(50);
+
 /// Receives datagrams and hands each to the connection it belongs to.
 ///
 /// Ends when no handle and no connection is left, after the endpoint was
-/// closed and its last connection is gone, or when the socket fails.
+/// closed and its last connection is gone, or when the socket keeps failing.
 pub(super) struct EndpointDriver {
     shared: Arc<Shared>,
     reports: mpsc::UnboundedReceiver<Report>,
     buf: Vec<u8>,
+    failures: u32,
+    /// Receive again only after this.
+    pause: Option<Pin<Box<Sleep>>>,
     /// For datagrams that answer without a connection.
     response: Vec<u8>,
 }
@@ -36,6 +47,8 @@ impl EndpointDriver {
             shared,
             reports,
             buf: vec![0; MAX_UDP_PAYLOAD],
+            failures: 0,
+            pause: None,
             response: Vec::new(),
         }
     }
@@ -66,11 +79,27 @@ impl EndpointDriver {
 
     /// Receives datagrams. Returns whether more may be waiting.
     fn receive(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        if let Some(pause) = &mut self.pause {
+            if pause.as_mut().poll(cx).is_pending() {
+                return Ok(false);
+            }
+            self.pause = None;
+        }
         for _ in 0..BUDGET {
             let received = match self.shared.socket.poll_recv(cx, &mut self.buf) {
-                Poll::Ready(received) => received?,
+                Poll::Ready(Ok(received)) => received,
+                Poll::Ready(Err(error)) => {
+                    self.failures += 1;
+                    if self.failures > MAX_FAILURES {
+                        return Err(error);
+                    }
+                    self.pause = Some(Box::pin(sleep(FAILURE_PAUSE)));
+                    // Once more, to have the pause wake the task.
+                    return Ok(true);
+                }
                 Poll::Pending => return Ok(false),
             };
+            self.failures = 0;
             let datagrams = self.buf.get(..received.len).unwrap_or_default();
             // Per receive, so that handles get their turn.
             let state = &mut *self.shared.lock();

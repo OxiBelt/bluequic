@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Waker;
+use std::time::Duration;
 
 use bluequic_core::{
     ClientConfig, Connection as TransportConnection, ConnectionEvent, ConnectionHandle,
@@ -72,13 +73,24 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The session driver of a new connection. It may use the runtime of the
+    /// endpoint, wherever the application calls from. As this runs code of the
+    /// application, the lock must be free.
+    fn make_session_driver(&self) -> Option<Box<dyn SessionDriver>> {
+        let _guard = self.runtime.enter();
+        self.session_drivers.as_ref().map(SessionDrivers::make)
+    }
+
     /// Starts the task of a new connection.
     fn start(
         &self,
         state: &mut State,
         handle: ConnectionHandle,
         connection: TransportConnection,
+        session_driver: Option<Box<dyn SessionDriver>>,
     ) -> Connecting {
+        // For the timer: the caller may be on another runtime or on none.
+        let _guard = self.runtime.enter();
         let (datagrams, received) = mpsc::channel(DATAGRAM_QUEUE);
         let (answers, answered) = mpsc::unbounded_channel();
         let driver = ConnectionDriver::new(
@@ -91,7 +103,7 @@ impl Shared {
                 answers: answered,
             },
             self.outbox.clone(),
-            self.session_drivers.as_ref().map(SessionDrivers::make),
+            session_driver,
         );
         let connection = driver.shared().clone();
         let connecting = Connecting::new(connection.clone());
@@ -182,6 +194,7 @@ impl Endpoint {
         server_name: &str,
     ) -> Result<Connecting, ConnectError> {
         let shared = &*self.0.0;
+        let session_driver = shared.make_session_driver();
         let state = &mut *shared.lock();
         if state.closed {
             return Err(ConnectError::EndpointStopped);
@@ -192,7 +205,7 @@ impl Endpoint {
             .transport
             .connect(now, config, remote, server_name)
             .map_err(ConnectError::Refused)?;
-        Ok(shared.start(state, handle, connection))
+        Ok(shared.start(state, handle, connection, session_driver))
     }
 
     /// Waits for a client that wants to connect. `None` after the endpoint
@@ -238,8 +251,10 @@ impl Endpoint {
     /// Waits until no connection is left, closed ones that still answer late
     /// packets included.
     ///
-    /// Waiting for this after [`close`](Self::close), before the runtime
-    /// shuts down, lets every peer learn that its connection was closed.
+    /// Wait for this after [`close`](Self::close), before the runtime shuts
+    /// down, so that peers can learn that their connections were closed. Each
+    /// is told once, and again if it goes on sending; one that the network
+    /// keeps from hearing it finds out by its idle timeout.
     pub async fn wait_idle(&self) {
         let shared = &*self.0.0;
         loop {
@@ -315,17 +330,27 @@ impl EndpointBuilder {
 
     /// Starts the endpoint on a new UDP socket bound to `addr`.
     ///
-    /// Fails outside a Tokio runtime. The runtime needs I/O and time
-    /// enabled.
+    /// The endpoint and its connections run on the current Tokio runtime.
+    /// Its handles work anywhere, also outside a runtime. Fails without one.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the runtime has I/O or time disabled.
     pub fn bind(self, addr: SocketAddr) -> io::Result<Endpoint> {
         self.start(Arc::new(UdpSocket::bind(addr)?))
     }
 
     /// Starts the endpoint on `socket`.
     ///
-    /// Fails outside a Tokio runtime. The runtime needs time enabled.
+    /// Like [`bind`](Self::bind) otherwise.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the runtime has time disabled.
     pub fn start(self, socket: Arc<dyn DatagramSocket>) -> io::Result<Endpoint> {
         let runtime = runtime::Handle::try_current().map_err(io::Error::other)?;
+        // Now rather than when the first connection starts.
+        drop(tokio::time::sleep(Duration::ZERO));
         let clock = Clock::new();
         let server = self.server.map(|mut config| {
             limit_mtu(&mut config.transport, &*socket);
@@ -379,11 +404,12 @@ fn limit_mtu(config: &mut Arc<TransportConfig>, socket: &dyn DatagramSocket) {
 
 /// Accepts `incoming` for its handle.
 fn accept(shared: &Shared, incoming: TransportIncoming) -> Result<Connecting, ConnectionError> {
+    let session_driver = shared.make_session_driver();
     let state = &mut *shared.lock();
     if state.closed {
         shared.refuse(state, incoming);
         return Err(ConnectionError::EndpointStopped);
     }
     let (handle, connection) = state.transport.accept(incoming, shared.clock.now())?;
-    Ok(shared.start(state, handle, connection))
+    Ok(shared.start(state, handle, connection, session_driver))
 }

@@ -202,6 +202,10 @@ lock that nobody holds while waiting.
   on a congested network. `ServerConfig::max_incoming` bounds undecided
   attempts. Neither task handles more than a fixed number of datagrams before it
   lets others run.
+- **Accepting.** The state machine of the endpoint computes the server's first
+  flight, with the signature of its certificate, when an attempt is accepted. The
+  endpoint receives nothing meanwhile. A server under load can have clients
+  prove their address first (`Incoming::retry`).
 - **End.** A connection closes with code 0 when the last handle and stream are
   dropped. Data not delivered yet is lost then, so an application waits for
   `SendStream::delivered` or for the peer. `Endpoint::wait_idle` waits until

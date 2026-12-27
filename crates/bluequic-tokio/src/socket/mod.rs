@@ -77,6 +77,9 @@ pub trait DatagramSocket: fmt::Debug + Send + Sync + 'static {
     /// Only the last task to call this is woken. `buf` should hold
     /// [`MAX_UDP_PAYLOAD`] bytes; a datagram that does not fit is discarded,
     /// and so is an empty one.
+    ///
+    /// After an error, an endpoint tries a few more times and then ends. An
+    /// error that a peer or the network can cause must not be returned.
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<Received>>;
 
     /// The address the socket is bound to.

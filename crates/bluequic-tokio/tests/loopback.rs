@@ -79,7 +79,7 @@ fn connections_end_with_their_runtime() {
     let server = Endpoint::builder(endpoint_config(2)).server(server_config());
     let server = serving.block_on(async { server.bind(LOCALHOST).unwrap() });
     let addr = server.local_addr().unwrap();
-    let (client, connection) = connecting.block_on(async {
+    let (client, connection, accepted) = connecting.block_on(async {
         let client = Endpoint::builder(endpoint_config(1));
         let client = client.bind(LOCALHOST).unwrap();
         let connecting = client.connect(client_config(), addr, "localhost").unwrap();
@@ -87,12 +87,34 @@ fn connections_end_with_their_runtime() {
             let incoming = server.accept().await.unwrap();
             incoming.accept().unwrap().await.unwrap()
         };
-        let (connection, _) = tokio::join!(connecting, accepting);
-        (client, connection.unwrap())
+        let (connection, accepted) = tokio::join!(connecting, accepting);
+        (client, connection.unwrap(), accepted)
     });
     drop(connecting);
     let stopped = Some(bluequic_tokio::ConnectionError::EndpointStopped);
     assert_eq!(connection.close_reason(), stopped);
     let again = client.connect(client_config(), addr, "localhost");
     assert!(again.is_err());
+
+    // The server's connection was accepted from the other runtime, but lives
+    // on that of its endpoint.
+    serving.block_on(async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(accepted.close_reason(), None);
+        accepted.close(VarInt::from_u32(0), b"");
+        server.wait_idle().await;
+    });
+}
+
+#[test]
+fn handles_work_outside_a_runtime() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (client, server) = runtime.block_on(async { endpoints() });
+    let addr = server.local_addr().unwrap();
+    let connecting = client.connect(client_config(), addr, "localhost").unwrap();
+    let incoming = runtime.block_on(server.accept()).unwrap();
+    let accepting = incoming.accept().unwrap();
+    let (client, server) = runtime.block_on(async { tokio::join!(connecting, accepting) });
+    client.unwrap().close(VarInt::from_u32(4), b"");
+    runtime.block_on(server.unwrap().closed());
 }

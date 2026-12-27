@@ -7,6 +7,7 @@ mod peers;
 
 use std::any::Any;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
@@ -15,8 +16,9 @@ use std::time::Duration;
 use bluequic_core::testing::TestSession;
 use bluequic_tokio::bluequic::crypto::Session;
 use bluequic_tokio::bluequic::{
-    ClientConfig, ConnectionError as Lost, TransportConfig, TransportErrorCode, VarInt,
+    ClientConfig, ConnectionError as Lost, Transmit, TransportConfig, TransportErrorCode, VarInt,
 };
+use bluequic_tokio::socket::DatagramSocket;
 use bluequic_tokio::{ConnectionError, Endpoint, SessionDriver, WriteError};
 use network::{Conditions, Network};
 use peers::*;
@@ -201,6 +203,21 @@ async fn a_socket_that_takes_nothing_neither_stalls_timers_nor_spins() {
     let timed_out = ConnectionError::Lost(Lost::TimedOut);
     assert_eq!(client.closed().await, timed_out);
     assert!(start.elapsed() <= Duration::from_secs(31));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_endpoint_survives_a_moment_of_socket_errors() {
+    let pair = Pair::new();
+    let (client, server) = pair.connect(client_config()).await;
+    tokio::spawn(echo(server));
+    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let sending = tokio::spawn(async move { send_all(&mut send, &pattern(500_000)).await });
+    sleep(Duration::from_millis(30)).await;
+    pair.network.set(|conditions| conditions.broken = true);
+    sleep(Duration::from_millis(200)).await;
+    pair.network.set(|conditions| conditions.broken = false);
+    assert!(read_all(&mut recv).await == pattern(500_000));
+    sending.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -432,4 +449,142 @@ async fn a_handshake_waits_for_its_session_driver() {
     assert!(connecting.is_err());
     sleep(Duration::from_millis(1)).await;
     assert_eq!(dropped.load(Ordering::Relaxed), 2);
+}
+
+/// A driver with a defect.
+struct Defective;
+
+impl SessionDriver for Defective {
+    fn poll(&mut self, _: &mut Context<'_>, _: &mut dyn Session) -> Poll<()> {
+        panic!("the defect");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_session_driver_ends_only_its_connection() {
+    let network = Network::new(1, Conditions::default());
+    let drivers = AtomicUsize::new(0);
+    let client = Endpoint::builder(endpoint_config(1)).session_driver(move || {
+        // The second connection gets a good one.
+        let defective = drivers.fetch_add(1, Ordering::Relaxed) == 0;
+        Either(defective.then_some(Defective))
+    });
+    let server = Endpoint::builder(endpoint_config(2)).server(server_config());
+    let pair = Pair {
+        client: client.start(network.socket(CLIENT)).unwrap(),
+        server: server.start(network.socket(SERVER)).unwrap(),
+        network,
+    };
+    let connecting = pair.client.connect(client_config(), SERVER, "localhost");
+    let error = connecting.unwrap().await.unwrap_err();
+    assert_eq!(error, ConnectionError::TaskFailed);
+    pair.client.wait_idle().await;
+    let (client, _server) = pair.connect(client_config()).await;
+    assert_eq!(pair.client.connections(), 1);
+    assert!(client.is_connected());
+}
+
+struct Either(Option<Defective>);
+
+impl SessionDriver for Either {
+    fn poll(&mut self, cx: &mut Context<'_>, session: &mut dyn Session) -> Poll<()> {
+        match &mut self.0 {
+            Some(defective) => defective.poll(cx, session),
+            None => Poll::Pending,
+        }
+    }
+}
+
+fn is_refusal(error: &ConnectionError) -> bool {
+    matches!(error, ConnectionError::Lost(Lost::ClosedByPeer(error))
+        if error.code == TransportErrorCode::CONNECTION_REFUSED)
+}
+
+#[tokio::test(start_paused = true)]
+async fn attempts_that_nobody_takes_are_refused() {
+    let connect = |pair: &Pair| {
+        let connecting = pair.client.connect(client_config(), SERVER, "localhost");
+        connecting.unwrap()
+    };
+    // One in the queue when the last handle goes, and one after that while
+    // another connection keeps the endpoint alive.
+    let pair = Pair::new();
+    let (_client, _server) = pair.connect(client_config()).await;
+    let waiting = connect(&pair);
+    sleep(Duration::from_millis(15)).await;
+    let network = pair.network.clone();
+    drop(pair.server);
+    assert!(is_refusal(&waiting.await.unwrap_err()));
+    let late = pair.client.connect(client_config(), SERVER, "localhost");
+    assert!(is_refusal(&late.unwrap().await.unwrap_err()));
+    drop(network);
+
+    // One that the application drops.
+    let pair = Pair::new();
+    let connecting = connect(&pair);
+    drop(pair.server.accept().await.unwrap());
+    assert!(is_refusal(&connecting.await.unwrap_err()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_an_endpoint_ends_handshakes() {
+    let pair = Pair::new();
+    let connecting = pair.client.connect(client_config(), SERVER, "localhost");
+    let accepting = pair.server.accept().await.unwrap().accept().unwrap();
+    pair.server.close(code(1), b"bye");
+    assert_eq!(accepting.await.unwrap_err(), CLOSED_LOCALLY);
+    // The state of the application is no business of an unknown client.
+    let error = connecting.unwrap().await.unwrap_err();
+    assert!(
+        matches!(&error, ConnectionError::Lost(Lost::ClosedByPeer(error))
+        if error.code == TransportErrorCode::APPLICATION_ERROR)
+    );
+    pair.server.wait_idle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn strangers_disturb_nobody() {
+    let mut config = server_config();
+    config.max_incoming = 10;
+    let pair = Pair::with(1, Conditions::default(), config);
+    let (client, server) = pair.connect(client_config()).await;
+    tokio::spawn(echo(server));
+
+    let stranger = SocketAddr::from(([198, 51, 100, 1], 9));
+    let socket = pair.network.socket(stranger);
+    let mut random = 1_u32;
+    for i in 0..5_000_usize {
+        let mut datagram: Vec<u8> = (0..1 + i * 7 % 1_400)
+            .map(|_| {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (random >> 24) as u8
+            })
+            .collect();
+        if i % 3 == 0 && datagram.len() >= 1_200 {
+            // The header of a first packet, with garbage in it.
+            datagram[..6].copy_from_slice(&[0xc0, 0, 0, 0, 1, 8]);
+            datagram[14] = 0;
+            datagram[15] = 0;
+            datagram[16..18].copy_from_slice(&[0x44, 0x4c]);
+        }
+        let transmit = Transmit::new(SERVER, datagram.len());
+        socket.try_send(&transmit, &datagram).unwrap();
+        if i % 500 == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    }
+    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let data = pattern(50_000);
+    let ((), received) = tokio::join!(send_all(&mut send, &data), read_all(&mut recv));
+    assert!(received == data);
+
+    // What looks like a first packet waits, but no more than permitted.
+    for _ in 0..10 {
+        let incoming = pair.server.accept().await.unwrap();
+        assert_eq!(incoming.remote_address(), stranger);
+        assert!(incoming.accept().is_err());
+    }
+    let more = timeout(Duration::from_secs(1), pair.server.accept()).await;
+    assert!(more.is_err());
+    assert_eq!(pair.server.connections(), 1);
 }

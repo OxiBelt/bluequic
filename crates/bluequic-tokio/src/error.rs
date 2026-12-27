@@ -20,6 +20,9 @@ pub enum ConnectionError {
     /// The endpoint's task ended: its socket failed or its runtime shut
     /// down.
     EndpointStopped,
+    /// The connection's task panicked. The cause is a defect in a
+    /// [`SessionDriver`](crate::SessionDriver) or in this library.
+    TaskFailed,
 }
 
 impl fmt::Display for ConnectionError {
@@ -27,6 +30,7 @@ impl fmt::Display for ConnectionError {
         match self {
             Self::Lost(err) => err.fmt(f),
             Self::EndpointStopped => f.write_str("the endpoint stopped"),
+            Self::TaskFailed => f.write_str("the connection's task failed"),
         }
     }
 }

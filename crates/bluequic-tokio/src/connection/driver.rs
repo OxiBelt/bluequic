@@ -3,6 +3,7 @@
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -196,6 +197,20 @@ impl ConnectionDriver {
         self.drained
     }
 
+    /// Has the transport end the connection without waiting for anything, so
+    /// that the endpoint forgets it.
+    fn drain(&mut self) {
+        if !self.drained {
+            let state = &mut *self.shared.lock();
+            let code = VarInt::from_u32(0);
+            state.transport.close(self.clock.now(), code, b"");
+            // A closed connection only waits for time to pass.
+            state.transport.handle_timeout(FAR_FUTURE);
+            self.shared.process_events(state);
+        }
+        self.notify_endpoint();
+    }
+
     /// Does what is due by now.
     fn run_timers(&mut self) {
         let state = &mut *self.shared.lock();
@@ -262,20 +277,14 @@ impl Drop for ConnectionDriver {
     /// panic ends it. In every case the endpoint hears that the connection is
     /// gone.
     fn drop(&mut self) {
-        // After a panic, the transport may be in a state that panics again.
-        if !self.drained && !std::thread::panicking() {
-            let state = &mut *self.shared.lock();
-            state
-                .transport
-                .close(self.clock.now(), VarInt::from_u32(0), b"");
-            // A closed connection only waits for time to pass.
-            state.transport.handle_timeout(FAR_FUTURE);
-            self.shared.process_events(state);
-        }
-        if !std::thread::panicking() {
-            self.notify_endpoint();
-        }
-        let error = ConnectionError::EndpointStopped;
+        let error = if std::thread::panicking() {
+            ConnectionError::TaskFailed
+        } else {
+            ConnectionError::EndpointStopped
+        };
+        // If the transport itself panicked, it may do so again. That must not
+        // end the process.
+        let _ = catch_unwind(AssertUnwindSafe(|| self.drain()));
         self.shared.end(&mut self.shared.lock(), error);
         let _ = self.outbox.send((self.handle, None));
     }
