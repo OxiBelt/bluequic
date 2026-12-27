@@ -131,7 +131,7 @@ impl SentPackets {
 }
 
 /// What an ACK frame or a timeout led to.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Outcome {
     /// The frames of newly acknowledged packets.
     pub(crate) acked: Vec<SentFrame>,
@@ -142,8 +142,9 @@ pub(crate) struct Outcome {
     /// The sizes of MTU probes that arrived and that were lost.
     pub(crate) acked_probe: Option<u16>,
     pub(crate) lost_probe: Option<u16>,
-    /// The largest lost packet other than a probe, and whether the network
-    /// lost everything for long.
+    /// The largest packet that arrived, the largest lost one other than a
+    /// probe, and whether the network lost everything for long.
+    pub(crate) largest_acked: Option<u16>,
     pub(crate) largest_lost: Option<u16>,
     pub(crate) persistent_congestion: bool,
 }
@@ -153,11 +154,16 @@ pub(crate) struct Outcome {
 pub(crate) struct TimerContext {
     /// Whether the handshake is confirmed (RFC 9001 §4.1.2).
     pub(crate) handshake_confirmed: bool,
-    /// Whether the anti-amplification limit keeps this server from sending.
+    /// Whether this endpoint cannot send, for example because of the
+    /// anti-amplification limit.
     pub(crate) is_blocked: bool,
     /// The space in which a client sends to unblock the server; `None` once
     /// the server has validated the client's address, and on a server.
     pub(crate) unblock: Option<Space>,
+    /// Which spaces have handshake data to send. Packets that nobody can
+    /// acknowledge before that arrives may fill the congestion window, so it
+    /// needs a timer as if it were in flight.
+    pub(crate) stalled: [bool; 3],
     pub(crate) max_ack_delay: Duration,
 }
 
@@ -193,10 +199,6 @@ impl Recovery {
     /// How many probe packets a space owes.
     pub(crate) fn probes(&self, space: Space) -> u8 {
         self.probes[space as usize]
-    }
-
-    pub(crate) fn has_ack_eliciting(&self, space: Space) -> bool {
-        self.spaces[space as usize].ack_eliciting > 0
     }
 
     /// Notes a packet with the next number of its space.
@@ -279,8 +281,9 @@ impl Recovery {
                     newly_marked += u64::from(packet.marked);
                     path.congestion.remove(packet.size.into());
                     growth.push((packet.time, packet.size));
+                    outcome.largest_acked = outcome.largest_acked.max(Some(packet.size));
                 }
-                if packet.mtu_probe {
+                if packet.mtu_probe && packet.path == path.generation {
                     outcome.acked_probe = Some(packet.size);
                 }
                 outcome.acked.extend(packet.frames);
@@ -428,9 +431,13 @@ impl Recovery {
         let spaces = Space::ALL.into_iter();
         let times = spaces.filter_map(|space| {
             let sent = &self.spaces[space as usize];
-            let is_armed =
-                sent.ack_eliciting > 0 && (space != Space::Data || context.handshake_confirmed);
-            let since = sent.last_ack_eliciting.filter(|_| is_armed)?;
+            let since = if sent.ack_eliciting > 0 {
+                sent.last_ack_eliciting
+            } else {
+                self.idle_since.filter(|_| context.stalled[space as usize])
+            };
+            let is_armed = space != Space::Data || context.handshake_confirmed;
+            let since = since.filter(|_| is_armed)?;
             Some((since + self.pto(space, path, context), space))
         });
         let time = times.min();
@@ -450,9 +457,10 @@ impl Recovery {
             .map(|(time, _)| time)
     }
 
-    /// Acts on the timer: packets are lost, or probes are due.
+    /// Acts on the timer: packets are lost, or probes are due. Returns an
+    /// outcome for each space that it concerns.
     ///
-    /// On a probe timeout, the outcome's lost frames are those of the oldest
+    /// On a probe timeout, the outcomes' lost frames are those of the oldest
     /// packets in flight. The packets are not lost, but sending their content
     /// again is the best probe if there is nothing new to send. They may come
     /// again, and may still be acknowledged.
@@ -461,19 +469,19 @@ impl Recovery {
         now: Instant,
         path: &mut PathState,
         context: &TimerContext,
-    ) -> Outcome {
-        let mut outcome = Outcome::default();
+    ) -> Vec<(Space, Outcome)> {
         if let Some((time, space)) = self.loss_time() {
+            let mut outcome = Outcome::default();
             if time <= now {
                 self.detect_lost(space, now, path, context.max_ack_delay, &mut outcome);
             }
-            return outcome;
+            return alloc::vec![(space, outcome)];
         }
         let Some((_, space)) = self
             .pto_time(path, context)
             .filter(|(time, _)| *time <= now)
         else {
-            return outcome;
+            return Vec::new();
         };
         self.pto_count = self.pto_count.saturating_add(1);
         path.ecn.on_probe_timeout();
@@ -483,22 +491,33 @@ impl Recovery {
             sent.last_ack_eliciting = sent.last_ack_eliciting.map(|_| now);
         }
         self.probes[space as usize] = 2;
-        // The peer may have keys for only one of the handshake levels.
-        for other in [Space::Initial, Space::Handshake] {
+        // The peer may have keys for only some of the levels, and those for
+        // 1-RTT packets have no timer before the handshake is confirmed
+        // (RFC 9002 §6.2.4).
+        for other in Space::ALL {
             let probes = &mut self.probes[other as usize];
-            if self.spaces[other as usize].ack_eliciting > 0 {
+            if self.spaces[other as usize].ack_eliciting > 0 || context.stalled[other as usize] {
                 *probes = (*probes).max(1);
             }
         }
-        for space in Space::ALL {
+        let outcomes = Space::ALL.into_iter().map(|space| {
             let count = usize::from(self.probes[space as usize]);
             let packets = self.spaces[space as usize].packets.values();
             let oldest = packets.filter(|packet| packet.ack_eliciting && !packet.mtu_probe);
-            for packet in oldest.take(count) {
-                outcome.lost.extend(packet.frames.iter().cloned());
-            }
-        }
-        outcome
+            let frames = oldest.take(count).flat_map(|packet| &packet.frames);
+            let outcome = Outcome {
+                lost: frames.cloned().collect(),
+                ..Outcome::default()
+            };
+            (space, outcome)
+        });
+        outcomes.collect()
+    }
+
+    /// Notes that there is new handshake data: the timer for sending it does
+    /// not count from before.
+    pub(crate) fn on_handshake_data(&mut self, now: Instant) {
+        self.idle_since = Some(now);
     }
 
     /// Forgets the packets of a space whose keys are gone (RFC 9002 §6.4).
@@ -518,9 +537,10 @@ impl Recovery {
         self.idle_since = Some(now);
     }
 
-    /// Forgets 0-RTT packets after the server refused them. Whatever they
-    /// carried is for the caller to send again or to drop.
-    pub(crate) fn discard_zero_rtt(&mut self, path: &mut PathState) {
+    /// Forgets 0-RTT packets, which the server refused or answered with a
+    /// Retry. Returns what they carried.
+    pub(crate) fn discard_zero_rtt(&mut self, path: &mut PathState) -> Vec<SentFrame> {
+        let mut frames = Vec::new();
         let sent = &mut self.spaces[Space::Data as usize];
         let packets = sent.packets.iter();
         let numbers: Vec<_> = packets
@@ -528,13 +548,16 @@ impl Recovery {
             .map(|(n, _)| *n)
             .collect();
         for number in numbers {
-            if let Some(packet) = sent.remove(number)
-                && packet.path == path.generation
-            {
+            let Some(packet) = sent.remove(number) else {
+                continue;
+            };
+            if packet.path == path.generation {
                 path.congestion.remove(packet.size.into());
             }
+            frames.extend(packet.frames);
         }
         sent.lost.clear();
+        frames
     }
 
     /// Lets the timers start anew for a new path (RFC 9000 §9.4).

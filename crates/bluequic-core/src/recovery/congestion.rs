@@ -52,10 +52,12 @@ impl Congestion {
         2 * self.max_datagram_size
     }
 
+    #[cfg(test)]
     pub(crate) const fn window(&self) -> u64 {
         self.window
     }
 
+    #[cfg(test)]
     pub(crate) const fn in_flight(&self) -> u64 {
         self.in_flight
     }

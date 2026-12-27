@@ -11,7 +11,7 @@ mod write;
 
 pub(crate) use invariant::{InvariantHeader, supported_versions};
 pub(crate) use number::PacketNumber;
-pub(crate) use v1::{InvalidPacket, LongType, Packet, PacketKind};
+pub(crate) use v1::{LongType, Packet, PacketKind};
 pub(crate) use write::{LongHeader, ShortHeader, write_retry, write_version_negotiation};
 
 /// Set in the first byte of a long header (RFC 8999 §5.1).

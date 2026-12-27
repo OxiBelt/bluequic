@@ -3,7 +3,6 @@
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::cmp::Reverse;
-use core::ops::Range;
 
 use crate::codec::VarInt;
 use crate::error::{TransportError, TransportErrorCode};
