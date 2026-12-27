@@ -30,6 +30,8 @@ struct Meta {
     addresses: Addresses,
     ecn: Option<EcnCodepoint>,
     datagram_len: usize,
+    /// How long it waited for its keys.
+    waited: Duration,
 }
 
 /// An opened packet that is being processed.
@@ -51,6 +53,7 @@ impl Connection {
             },
             ecn: datagram.ecn,
             datagram_len: datagram.data.len(),
+            waited: Duration::ZERO,
         };
         if matches!(self.state, State::Draining { .. } | State::Drained)
             || !self.accepts_from(&meta.addresses)
@@ -118,6 +121,7 @@ impl Connection {
                 addresses: waiting.addresses,
                 ecn: waiting.ecn,
                 datagram_len: waiting.datagram_len,
+                waited: now.saturating_duration_since(waiting.since),
             };
             let id_len = self.endpoint.connection_id_len;
             if let Ok(packet) = Packet::parse(&waiting.packet, id_len)
@@ -182,6 +186,7 @@ impl Connection {
                         addresses: meta.addresses,
                         ecn: meta.ecn,
                         datagram_len: meta.datagram_len,
+                        since: now - meta.waited,
                         packet: bytes.to_vec(),
                     });
                 }
@@ -245,10 +250,11 @@ impl Connection {
         let is_newest = self.is_newest(packet.number);
         // The keys may be gone by now, and the space with them.
         if self.protection.can_seal(packet.level) || space == Space::Data {
+            // The delay to report includes the wait for the keys (§13.2.5).
             self.spaces[space as usize].received.on_received(
                 space,
                 packet.number,
-                now,
+                now - meta.waited,
                 is_ack_eliciting,
                 meta.ecn,
                 MAX_ACK_DELAY,
@@ -320,7 +326,7 @@ impl Connection {
             Err(TransportError::new(code, "frame that only servers send").with_frame_type(ty))
         };
         match frame {
-            Frame::Ack(ack) => self.on_ack(now, packet, ack),
+            Frame::Ack(ack) => self.on_ack(now, meta.waited, packet, ack),
             Frame::Crypto { offset, data } => self.on_crypto(space, *offset, data),
             Frame::NewToken { token } => {
                 if self.side.is_server() {
@@ -336,8 +342,8 @@ impl Connection {
                 self.on_confirmed(now)
             }
             Frame::NewConnectionId(frame) => {
-                let displaced = self.remote_ids.on_new(frame)?;
-                self.replace_ids(&displaced)
+                self.remote_ids.on_new(frame)?;
+                self.replace_ids()
             }
             Frame::RetireConnectionId { sequence } => {
                 if let Some(id) = self.local_ids.on_retire(*sequence, &packet.dst_id)? {
@@ -362,6 +368,7 @@ impl Connection {
     fn on_ack(
         &mut self,
         now: Instant,
+        waited: Duration,
         packet: Opened,
         ack: &Ack<'_>,
     ) -> Result<(), TransportError> {
@@ -378,6 +385,9 @@ impl Connection {
             // Acknowledgments of the handshake are not delayed on purpose.
             Duration::ZERO
         };
+        // Neither does the wait for the keys belong to the path (RFC 9002
+        // §5.3).
+        let delay = delay.saturating_add(waited);
         let context = self.timer_context();
         let path = &mut self.path.state;
         let outcome = self

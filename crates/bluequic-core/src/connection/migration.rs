@@ -64,7 +64,9 @@ impl Connection {
         match &self.role {
             // The address of a server does not change (RFC 9000 §9), but the
             // one of a client can without it noticing.
-            Role::Client { .. } => addresses.remote == self.path.addresses.remote,
+            Role::Client { first_remote, .. } => {
+                [self.path.addresses.remote, *first_remote].contains(&addresses.remote)
+            }
             Role::Server(config) => {
                 let has_preferred = config.preferred_address != (None, None);
                 let is_same_client = addresses.remote == self.path.addresses.remote;
@@ -188,20 +190,23 @@ impl Connection {
         }
     }
 
-    /// Gives paths another connection ID if the peer withdrew theirs.
-    pub(super) fn replace_ids(&mut self, displaced: &[u64]) -> Result<(), TransportError> {
-        if displaced.contains(&self.path.remote_id)
-            && let Some(remote) = self.remote_ids.take()
-        {
-            self.path.remote_id = remote.sequence;
-            self.path.spin = self.random_u64()? & 1 == 1;
-        }
+    /// Gives paths another connection ID if the peer withdrew theirs. If there
+    /// is none, the path in use waits for one.
+    pub(super) fn replace_ids(&mut self) -> Result<(), TransportError> {
         if let Some(other) = &mut self.other
-            && displaced.contains(&other.remote_id)
+            && self.remote_ids.get(other.remote_id).is_none()
         {
             match self.remote_ids.take() {
                 Some(remote) => other.remote_id = remote.sequence,
                 None => self.other = None,
+            }
+        }
+        if self.remote_ids.get(self.path.remote_id).is_none() {
+            let unused = self.remote_ids.take().map(|remote| remote.sequence);
+            let id = unused.or_else(|| self.other.take().map(|other| other.remote_id));
+            if let Some(id) = id {
+                self.path.remote_id = id;
+                self.path.spin = self.random_u64()? & 1 == 1;
             }
         }
         Ok(())

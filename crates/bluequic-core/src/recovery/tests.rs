@@ -11,6 +11,7 @@ const CONFIRMED: TimerContext = TimerContext {
     handshake_confirmed: true,
     is_blocked: false,
     unblock: None,
+    stalled: [false; 3],
     max_ack_delay: Duration::from_millis(25),
 };
 

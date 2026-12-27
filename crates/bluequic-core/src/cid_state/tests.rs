@@ -110,11 +110,12 @@ fn paths_take_ids_and_retire_them() {
 fn retire_prior_to_displaces_ids_before_the_limit_applies() {
     let mut ids = remote(2);
     ids.on_new(&new(1, 0)).unwrap();
-    assert_eq!(ids.on_new(&new(3, 2)), Ok(alloc::vec![0]));
+    assert_eq!(ids.on_new(&new(3, 2)), Ok(()));
+    assert!(ids.get(0).is_none());
     assert_eq!(retired(&mut ids), [0, 1]);
     assert_eq!(ids.get(0), None);
     // A smaller value than before changes nothing.
-    assert_eq!(ids.on_new(&new(2, 1)), Ok(alloc::vec![]));
+    assert_eq!(ids.on_new(&new(2, 1)), Ok(()));
     ids.on_new(&new(1, 1)).unwrap();
     assert!(!ids.has_pending());
     assert_eq!(ids.take().map(|remote| remote.sequence), Some(2));

@@ -32,9 +32,12 @@ const MIN_INITIAL: usize = 1200;
 const MIN_INITIAL_ID: usize = 8;
 /// How many datagrams of a connection attempt wait for the decision.
 const MAX_WAITING: usize = 16;
+/// How many bytes wait for decisions before only the first datagram of each
+/// attempt is kept.
+const MAX_WAITING_BYTES: usize = 16 << 20;
 /// How many used tokens are remembered, so that each works once (RFC 9000
-/// §8.1.4). An address that sends old ones anyway gets Initial packets of a
-/// handshake, no more.
+/// §8.1.4). Who repeats one that was forgotten can have this endpoint send the
+/// first packets of handshakes to the address that the token is for.
 const MAX_USED_TOKENS: usize = 1 << 14;
 
 /// Tells the connections of an endpoint apart. A handle is never used again.
@@ -139,6 +142,8 @@ pub struct Endpoint {
     reset_tokens: BTreeMap<(SocketAddr, HiddenToken), ConnectionHandle>,
     /// The datagrams of clients that wait for a decision.
     incoming: BTreeMap<u64, Vec<Datagram>>,
+    /// The size of all of them.
+    waiting_bytes: usize,
     used_tokens: BTreeSet<TokenId>,
     used_order: VecDeque<TokenId>,
 }
@@ -168,6 +173,7 @@ impl Endpoint {
             addresses: BTreeMap::new(),
             reset_tokens: BTreeMap::new(),
             incoming: BTreeMap::new(),
+            waiting_bytes: 0,
             used_tokens: BTreeSet::new(),
             used_order: VecDeque::new(),
         }
@@ -198,6 +204,10 @@ impl Endpoint {
         out: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
         out.clear();
+        // The transport parameters permit no larger ones (RFC 9000 §18.2).
+        if datagram.len() > usize::from(self.config.max_udp_payload_size.max(1200)) {
+            return None;
+        }
         let received = || Datagram {
             remote,
             local_ip,
@@ -218,7 +228,9 @@ impl Endpoint {
             Some(Target::Incoming(key)) => {
                 if let Some(waiting) = self.incoming.get_mut(&key)
                     && waiting.len() < MAX_WAITING
+                    && self.waiting_bytes < MAX_WAITING_BYTES
                 {
+                    self.waiting_bytes += datagram.len();
                     waiting.push(received());
                 }
                 return None;
@@ -264,6 +276,11 @@ impl Endpoint {
             source_ip: local_ip,
             ..Transmit::new(remote, size)
         }))
+    }
+
+    #[cfg(all(test, feature = "testing"))]
+    pub(crate) fn waiting_bytes(&self) -> usize {
+        self.waiting_bytes
     }
 
     fn route(&self, remote: SocketAddr, dst_id: &ConnectionId) -> Option<Target> {
@@ -319,6 +336,7 @@ impl Endpoint {
             self.next_key += 1;
             let target = Target::Incoming(incoming.key);
             self.initial_ids.insert((remote, dst_id), target);
+            self.waiting_bytes += datagram.data.len();
             self.incoming.insert(incoming.key, alloc::vec![datagram]);
             return Some(DatagramEvent::Incoming(incoming));
         };
@@ -464,7 +482,9 @@ impl Endpoint {
 
     fn forget_incoming(&mut self, incoming: &Incoming) -> Vec<Datagram> {
         self.initial_ids.remove(&(incoming.remote, incoming.dst_id));
-        self.incoming.remove(&incoming.key).unwrap_or_default()
+        let waiting = self.incoming.remove(&incoming.key).unwrap_or_default();
+        self.waiting_bytes -= waiting.iter().map(|d| d.data.len()).sum::<usize>();
+        waiting
     }
 
     /// Starts a connection to a server.
@@ -537,7 +557,8 @@ impl Endpoint {
                     entry.ids.insert(id.0);
                     ids.push(id);
                 }
-                return Some(ConnectionEvent(ToConnection::Ids(ids)));
+                let requested = count;
+                return Some(ConnectionEvent(ToConnection::Ids { requested, ids }));
             }
             ToEndpoint::Retired(id) => {
                 if let Some(entry) = self.connections.get_mut(&handle)

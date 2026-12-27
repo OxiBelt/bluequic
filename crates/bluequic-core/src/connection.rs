@@ -69,7 +69,11 @@ pub struct ConnectionEvent(pub(crate) ToConnection);
 pub(crate) enum ToConnection {
     Datagram(Datagram),
     /// Connection IDs to issue to the peer.
-    Ids(Vec<(ConnectionId, ResetToken)>),
+    Ids {
+        /// How many the connection asked for.
+        requested: usize,
+        ids: Vec<(ConnectionId, ResetToken)>,
+    },
     /// A stateless reset arrived.
     Reset,
 }
@@ -120,6 +124,9 @@ enum Role {
         /// The token for Initial packets, from a Retry or an earlier
         /// connection.
         token: Vec<u8>,
+        /// Where the connection started: packets may still come from there
+        /// after a move to the preferred address.
+        first_remote: SocketAddr,
     },
     Server(Arc<ServerConfig>),
 }
@@ -249,6 +256,7 @@ struct Undecryptable {
     addresses: Addresses,
     ecn: Option<EcnCodepoint>,
     datagram_len: usize,
+    since: Instant,
     packet: Vec<u8>,
 }
 
@@ -272,6 +280,7 @@ impl Connection {
                 let role = Role::Client {
                     crypto: config.crypto,
                     token: config.token,
+                    first_remote: setup.remote,
                 };
                 (Side::Client, config.transport, role, true)
             }
@@ -350,8 +359,8 @@ impl Connection {
             ToConnection::Datagram(datagram) => {
                 self.on_datagram(now, datagram);
             }
-            ToConnection::Ids(ids) => {
-                self.requested_ids = self.requested_ids.saturating_sub(ids.len());
+            ToConnection::Ids { requested, ids } => {
+                self.requested_ids = self.requested_ids.saturating_sub(requested);
                 for (id, token) in ids {
                     self.local_ids.issue(id, token);
                 }
@@ -549,8 +558,12 @@ impl Connection {
         base.saturating_add(self.peer_max_ack_delay())
     }
 
-    /// Whether the anti-amplification limit keeps the connection from sending.
-    fn is_amplification_limited(&self) -> bool {
+    /// Whether the connection cannot send: the anti-amplification limit does
+    /// not permit it, or the peer left no connection ID to use.
+    fn is_blocked(&self) -> bool {
+        if self.remote_ids.get(self.path.remote_id).is_none() {
+            return true;
+        }
         match self.path.datagram_limit() {
             None => true,
             // Packets of the handshake need a full datagram.
@@ -568,8 +581,13 @@ impl Connection {
         };
         TimerContext {
             handshake_confirmed: self.is_confirmed,
-            is_blocked: self.is_amplification_limited(),
+            is_blocked: self.is_blocked(),
             unblock: may_be_unknown.then_some(space),
+            stalled: [
+                self.has_data(EncryptionLevel::Initial),
+                self.has_data(EncryptionLevel::Handshake),
+                false,
+            ],
             max_ack_delay: self.peer_max_ack_delay(),
         }
     }

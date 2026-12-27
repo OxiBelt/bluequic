@@ -306,6 +306,7 @@ impl Connection {
         let Role::Client {
             crypto,
             token: current,
+            ..
         } = &mut self.role
         else {
             return Ok(());

@@ -107,7 +107,7 @@ impl Connection {
             let Some(limit) = self.path.datagram_limit() else {
                 break;
             };
-            if self.is_amplification_limited() {
+            if self.is_blocked() {
                 break;
             }
             let has_probes = Space::ALL.iter().any(|s| self.recovery.probes(*s) > 0);
@@ -234,7 +234,7 @@ impl Connection {
 
     /// Whether there is anything for a packet of this level that counts toward
     /// the congestion window.
-    fn has_data(&self, level: EncryptionLevel) -> bool {
+    pub(super) fn has_data(&self, level: EncryptionLevel) -> bool {
         if !self.protection.can_seal(level) {
             return false;
         }
@@ -303,8 +303,11 @@ impl Connection {
         let wants_ping = level == EncryptionLevel::OneRtt
             && ((self.ping_pending && sends_data)
                 || (self.ack_only >= ACK_ONLY_LIMIT && permit == Permit::Data));
-        if out.len() == acks_end && (is_probe || wants_ping) {
-            // An ACK frame leaves room for this in any datagram.
+        // An ACK frame leaves room for this in any datagram. Without it, a probe
+        // may carry only frames that do not tell where a client is now (RFC
+        // 9000 §9.1).
+        let is_silent = out.len() == acks_end || (is_probe && out.len() < limit);
+        if is_silent && (is_probe || wants_ping) {
             Frame::Ping.write(out);
         }
         packet.is_ack_eliciting = out.len() > acks_end;
@@ -422,10 +425,12 @@ impl Connection {
         while self.tokens_pending > 0 {
             let ip = self.path.addresses.remote.ip();
             let token = token::for_later(config, &*self.endpoint.random, ip, now);
-            // Tokens only save a round trip: without them it goes on.
-            if let Ok(token) = token
-                && !(Frame::NewToken { token: &token }).write_within(out, limit)
-            {
+            let Ok(token) = token else {
+                // They only save a round trip: the connection goes on.
+                self.tokens_pending = 0;
+                return;
+            };
+            if !(Frame::NewToken { token: &token }).write_within(out, limit) {
                 return;
             }
             self.tokens_pending -= 1;

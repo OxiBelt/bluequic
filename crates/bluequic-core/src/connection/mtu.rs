@@ -117,7 +117,7 @@ impl Mtu {
         if outcome.largest_acked.is_some_and(|size| size > MIN_MTU) {
             self.suspicious_losses = 0;
         } else if outcome.largest_lost.is_some_and(|size| size > MIN_MTU) {
-            self.suspicious_losses += 1;
+            self.suspicious_losses = self.suspicious_losses.saturating_add(1);
         }
         let is_black_hole =
             self.suspicious_losses >= BLACK_HOLE_THRESHOLD || outcome.persistent_congestion;

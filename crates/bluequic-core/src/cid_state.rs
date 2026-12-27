@@ -249,14 +249,14 @@ impl RemoteIds {
         }
     }
 
-    /// Processes NEW_CONNECTION_ID, and returns the sequence numbers of
-    /// retired connection IDs that paths used. Those paths need another one.
-    pub(crate) fn on_new(&mut self, frame: &NewConnectionId) -> Result<Vec<u64>, TransportError> {
+    /// Processes NEW_CONNECTION_ID. Paths may need another connection ID then:
+    /// [`Self::get`] does not find those that the peer withdrew.
+    pub(crate) fn on_new(&mut self, frame: &NewConnectionId) -> Result<(), TransportError> {
         self.process_new(frame)
             .map_err(|error| error.with_frame_type(ty::NEW_CONNECTION_ID))
     }
 
-    fn process_new(&mut self, frame: &NewConnectionId) -> Result<Vec<u64>, TransportError> {
+    fn process_new(&mut self, frame: &NewConnectionId) -> Result<(), TransportError> {
         if self.is_zero_length() {
             return Err(violation("new connection ID in place of a zero-length one"));
         }
@@ -269,7 +269,6 @@ impl RemoteIds {
             }
         }
 
-        let mut displaced = Vec::new();
         if frame.retire_prior_to > self.retire_prior_to {
             self.retire_prior_to = frame.retire_prior_to;
             self.retired.remove(0..self.retire_prior_to);
@@ -278,8 +277,7 @@ impl RemoteIds {
             self.pending.extend(unused.into_keys());
             let kept = self.used.split_off(&self.retire_prior_to);
             let used = core::mem::replace(&mut self.used, kept);
-            displaced.extend(used.into_keys());
-            self.pending.extend(&displaced);
+            self.pending.extend(used.into_keys());
         }
 
         if frame.sequence < self.retire_prior_to {
@@ -310,7 +308,7 @@ impl RemoteIds {
         if self.retired.range_count() > 2 * self.limit {
             return limit_error("too many sequence numbers left out");
         }
-        Ok(displaced)
+        Ok(())
     }
 
     fn known(&self) -> impl Iterator<Item = (u64, ConnectionId, Option<ResetToken>)> + '_ {

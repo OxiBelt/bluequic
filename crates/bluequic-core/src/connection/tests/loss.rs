@@ -116,6 +116,49 @@ fn lost_flights_do_not_block_the_handshake() {
     }
 }
 
+/// Data of the application may fill the congestion window before the peer can
+/// acknowledge it, but not stop the end of the handshake.
+#[test]
+fn early_data_does_not_stop_the_handshake() {
+    for (seed, from_client) in (0..120).flat_map(|seed| [(seed, true), (seed, false)]) {
+        let mut rng = Rng::new(seed);
+        let loss = [10, 20][seed as usize % 2];
+        let mut network = Network::new(server_config());
+        network.connect(client_config());
+        let mut fate = |_: &mut network::Packet| rng.below(100) >= loss;
+        let mut id = None;
+        let end = network.now + Duration::from_secs(120);
+        network.run_until(end, &mut fate, &mut |network| {
+            let host = if from_client {
+                &mut network.client
+            } else {
+                &mut network.server
+            };
+            if id.is_none() && !host.connections.is_empty() {
+                id = host.conn().open(Dir::Uni);
+                if let Some(id) = id {
+                    host.send(id, pattern(50_000));
+                }
+            }
+            id.is_some_and(|id| {
+                let finished = Event::Stream(StreamEvent::Finished { id });
+                host.events.contains(&finished)
+            })
+        });
+        let receiver = if from_client {
+            &network.server
+        } else {
+            &network.client
+        };
+        let is_complete = receiver.received.values().next() == Some(&(pattern(50_000), true));
+        assert!(
+            is_complete,
+            "{seed} {from_client}: {:?}",
+            (&network.client.events, &network.server.events)
+        );
+    }
+}
+
 #[test]
 fn a_path_that_drops_marked_packets_still_works() {
     let mut network = Network::new(server_config());

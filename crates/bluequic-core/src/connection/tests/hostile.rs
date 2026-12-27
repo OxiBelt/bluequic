@@ -163,6 +163,142 @@ fn any_frames_are_survived() {
     }
 }
 
+/// Whether a timer of the server stays due although it was handled and there
+/// is nothing to send.
+fn is_timer_stuck(network: &mut Network) -> bool {
+    let now = network.now;
+    let server = network.server.conn();
+    server.handle_timeout(now);
+    while server.poll_transmit(now, &mut Vec::new(), 1).is_some() {}
+    server.poll_timeout().is_some_and(|at| at <= now)
+}
+
+/// RFC 9000 §5.1.2: a peer may withdraw what the path in use needs.
+#[test]
+fn a_path_waits_for_a_connection_id() {
+    let new_id = |sequence, retire_prior_to| {
+        frame(&Frame::NewConnectionId(NewConnectionId {
+            sequence,
+            retire_prior_to,
+            id: ConnectionId::new(&[sequence as u8; 8]).unwrap(),
+            reset_token: ResetToken::new([sequence as u8; 16]),
+        }))
+    };
+    let mut network = Network::connected(server_config(), client_config());
+    let client = network.client_address;
+    let level = EncryptionLevel::OneRtt;
+    inject(&mut network, true, level, &new_id(5, 5));
+    inject(&mut network, true, level, &new_id(6, 5));
+    assert_eq!(network.server.conn().path.remote_id, 5);
+    // The other path takes the last one, and gives it to the path in use.
+    network.client_address = address("192.0.2.1:50009");
+    let challenge = frame(&Frame::PathChallenge([7; 8]));
+    inject(&mut network, true, level, &challenge);
+    network.client_address = client;
+    let other = network.server.conn().other.as_ref();
+    assert_eq!(other.map(|path| path.remote_id), Some(6));
+    inject(&mut network, true, level, &new_id(6, 6));
+    assert_eq!(network.server.conn().path.remote_id, 6);
+    assert!(network.server.conn().other.is_none());
+
+    // Number 7 is retired already when number 6 is withdrawn.
+    let ids = &mut network.server.conn().remote_ids;
+    ids.retire(6);
+    inject(&mut network, true, level, &frame(&Frame::Ping));
+    inject(&mut network, true, level, &frame(&Frame::Ping));
+    assert!(!is_timer_stuck(&mut network));
+    inject(&mut network, true, level, &new_id(8, 7));
+    assert_eq!(network.server.conn().path.remote_id, 8);
+    let now = network.now;
+    let server = network.server.conn();
+    assert!(server.poll_transmit(now, &mut Vec::new(), 1).is_some());
+}
+
+#[test]
+fn a_small_budget_leaves_no_timer_due() {
+    let mut network = Network::connected(server_config(), client_config());
+    let elsewhere = address("192.0.2.1:50009");
+    for budget in 0..300 {
+        let now = network.now;
+        let ping = [0x01];
+        let client = network.client.conn();
+        let data = [0; 2].map(|_| client.write_any(now, EncryptionLevel::OneRtt, &ping));
+        let server = network.server.conn();
+        server.path.is_validated = false;
+        server.path.addresses.remote = elsewhere;
+        for data in data {
+            let datagram = Datagram {
+                remote: elsewhere,
+                local_ip: None,
+                ecn: None,
+                data,
+            };
+            server.on_datagram(now, datagram);
+        }
+        server.path.set_budget(budget);
+        assert!(!is_timer_stuck(&mut network), "{budget}");
+    }
+}
+
+#[test]
+fn waiting_datagrams_are_bounded() {
+    let mut network = Network::new(server_config());
+    network.connect(client_config());
+    let mut out = Vec::new();
+    let now = network.now;
+    let connection = network.client.conn();
+    connection.poll_transmit(now, &mut out, 1).unwrap();
+    let mut clients = Vec::new();
+    let server = &mut network.server.endpoint;
+    let mut deliver = |port, data: &[u8]| {
+        let from = SocketAddr::new(address(CLIENT).ip(), port);
+        server.handle_datagram(now, from, None, None, data, &mut Vec::new())
+    };
+    let mut large = out.clone();
+    large.resize(1473, 0);
+    assert!(deliver(1, &large).is_none());
+    large.truncate(1472);
+    for port in 1..=2000 {
+        let event = deliver(port, &out);
+        let Some(DatagramEvent::Incoming(incoming)) = event else {
+            panic!("{event:?}");
+        };
+        clients.push(incoming);
+        for _ in 0..20 {
+            assert!(deliver(port, &large).is_none());
+        }
+    }
+    let waiting = server.waiting_bytes();
+    assert!((16 << 20..20 << 20).contains(&waiting), "{waiting}");
+    for incoming in clients {
+        server.ignore(incoming);
+    }
+    assert_eq!(server.waiting_bytes(), 0);
+}
+
+/// RFC 9002 §5.3: waiting for a slow session is no part of the round trip.
+#[test]
+fn waiting_for_keys_does_not_change_the_rtt() {
+    let mut network = Network::new(server_config());
+    network.connect(client_config());
+    network.run(ms(15));
+    let session: &mut dyn core::any::Any = network.client.conn().session_mut();
+    let session = session.downcast_mut::<crate::testing::TestSession>();
+    session.unwrap().hold();
+    let id = network.server.conn().open(Dir::Uni).unwrap();
+    network.server.send(id, pattern(2000));
+    network.run(ms(2000));
+    let session: &mut dyn core::any::Any = network.client.conn().session_mut();
+    let session = session.downcast_mut::<crate::testing::TestSession>();
+    session.unwrap().release();
+    let now = network.now;
+    network.client.conn().resume_handshake(now);
+    network.run(ms(100));
+    assert_eq!(network.client.received[&id], (pattern(2000), true));
+    let rtt = network.client.conn().rtt();
+    assert!(rtt < ms(30), "{rtt:?}");
+}
+
 /// RFC 9001 §5.7: a packet that overtakes the handshake is not lost.
 #[test]
 fn early_packets_wait_for_their_keys() {

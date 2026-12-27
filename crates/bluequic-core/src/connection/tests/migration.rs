@@ -82,6 +82,25 @@ fn a_spoofed_address_is_given_up() {
     assert_eq!(network.server.received[&id], (pattern(5000), true));
 }
 
+/// RFC 9002 §6.2.4: the client's probes include 1-RTT packets, or the server
+/// would never learn the new address.
+#[test]
+fn a_client_can_be_rebound_before_the_handshake_is_confirmed() {
+    let mut network = Network::new(server_config());
+    network.connect(client_config());
+    let mut lose =
+        |packet: &mut network::Packet| packet.from != address(SERVER) || packet.data[0] & 0x80 != 0;
+    network.run_with(ms(100), &mut lose);
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, pattern(5000));
+    network.run_with(ms(50), &mut lose);
+    assert!(!network.client.events.contains(&Event::HandshakeConfirmed));
+    network.client_address = address(MOVED);
+    network.run(Duration::from_secs(5));
+    assert!(network.client.events.contains(&Event::HandshakeConfirmed));
+    assert_eq!(network.server.conn().remote_address(), address(MOVED));
+}
+
 /// The client is out of reach while the wrong address does not answer.
 #[test]
 fn an_outage_does_not_take_the_way_back() {

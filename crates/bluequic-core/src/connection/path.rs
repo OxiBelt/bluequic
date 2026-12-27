@@ -11,8 +11,9 @@ use crate::time::Instant;
 /// How much larger than what arrived the answer to an address that is not
 /// validated may be (RFC 9000 §8.1).
 const AMPLIFICATION_FACTOR: u64 = 3;
-/// Less than this is not worth a datagram.
-const MIN_DATAGRAM: u64 = 64;
+/// Less than this may be too small for a 1-RTT packet, with its longest header
+/// and room for any frame.
+const MIN_DATAGRAM: u64 = 100;
 
 /// The two addresses of a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +116,13 @@ impl Path {
         let permitted = self.received.saturating_mul(AMPLIFICATION_FACTOR);
         let left = permitted.saturating_sub(self.sent);
         (left >= MIN_DATAGRAM).then_some(left.min(mtu) as usize)
+    }
+
+    /// Sets what may still be sent to an address that is not validated.
+    #[cfg(all(test, feature = "testing"))]
+    pub(super) fn set_budget(&mut self, budget: u64) {
+        self.received = 10_000;
+        self.sent = self.received * AMPLIFICATION_FACTOR - budget;
     }
 
     /// Starts to validate the path. `pto` is the probe timeout of the path in

@@ -182,6 +182,9 @@ Decisions that the RFCs leave open:
 | Reset tokens | Looked up through a pseudorandom function, so the time of a lookup tells nothing about them (RFC 9000 §10.3.1). |
 | Datagram size | Starts at 1200 bytes. Once the path is validated, probes look for a larger size up to `mtu_discovery`; repeated loss of only large packets returns to 1200 bytes (RFC 8899). |
 | Packets without keys | 16 are kept until their keys arrive. |
+| Clients waiting for a decision | `max_incoming` of them, and about 16 MiB of their datagrams |
+| Large datagrams | Dropped if larger than `max_udp_payload_size` (RFC 9000 §18.2). |
+| Full congestion window during the handshake | Handshake data that waits for the window gets a probe timeout as if it were in flight, because the peer may be unable to acknowledge 1-RTT packets before it arrives. |
 | Packet numbers | Some 1-RTT numbers are left out to detect acknowledgments of packets that were never sent (RFC 9000 §21.4). |
 | Spin bit | Disabled: a random value per connection ID (RFC 9000 §17.4). |
 | Preferred address | A client probes it once the handshake is confirmed and moves there when it answers. |

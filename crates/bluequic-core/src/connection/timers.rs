@@ -10,6 +10,10 @@ use crate::time::Instant;
 
 impl Connection {
     /// When to call [`Self::handle_timeout`], if nothing happens before.
+    ///
+    /// The time stays in the past while there is something to send that
+    /// [`Self::poll_transmit`] was not asked for. Whoever cannot send must not
+    /// wait for this alone.
     pub fn poll_timeout(&self) -> Option<Instant> {
         match self.state {
             State::Active => {}
@@ -82,7 +86,7 @@ impl Connection {
             Space::Data => EncryptionLevel::OneRtt,
         };
         let deadline = self.spaces[space as usize].received.deadline()?;
-        let can_send = self.protection.can_seal(level) && !self.is_amplification_limited();
+        let can_send = self.protection.can_seal(level) && !self.is_blocked();
         can_send.then_some(deadline)
     }
 

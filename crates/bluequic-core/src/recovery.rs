@@ -154,11 +154,16 @@ pub(crate) struct Outcome {
 pub(crate) struct TimerContext {
     /// Whether the handshake is confirmed (RFC 9001 §4.1.2).
     pub(crate) handshake_confirmed: bool,
-    /// Whether the anti-amplification limit keeps this server from sending.
+    /// Whether this endpoint cannot send, for example because of the
+    /// anti-amplification limit.
     pub(crate) is_blocked: bool,
     /// The space in which a client sends to unblock the server; `None` once
     /// the server has validated the client's address, and on a server.
     pub(crate) unblock: Option<Space>,
+    /// Which spaces have handshake data to send. Packets that nobody can
+    /// acknowledge before that arrives may fill the congestion window, so it
+    /// needs a timer as if it were in flight.
+    pub(crate) stalled: [bool; 3],
     pub(crate) max_ack_delay: Duration,
 }
 
@@ -426,9 +431,13 @@ impl Recovery {
         let spaces = Space::ALL.into_iter();
         let times = spaces.filter_map(|space| {
             let sent = &self.spaces[space as usize];
-            let is_armed =
-                sent.ack_eliciting > 0 && (space != Space::Data || context.handshake_confirmed);
-            let since = sent.last_ack_eliciting.filter(|_| is_armed)?;
+            let since = if sent.ack_eliciting > 0 {
+                sent.last_ack_eliciting
+            } else {
+                self.idle_since.filter(|_| context.stalled[space as usize])
+            };
+            let is_armed = space != Space::Data || context.handshake_confirmed;
+            let since = since.filter(|_| is_armed)?;
             Some((since + self.pto(space, path, context), space))
         });
         let time = times.min();
@@ -482,10 +491,12 @@ impl Recovery {
             sent.last_ack_eliciting = sent.last_ack_eliciting.map(|_| now);
         }
         self.probes[space as usize] = 2;
-        // The peer may have keys for only one of the handshake levels.
-        for other in [Space::Initial, Space::Handshake] {
+        // The peer may have keys for only some of the levels, and those for
+        // 1-RTT packets have no timer before the handshake is confirmed
+        // (RFC 9002 §6.2.4).
+        for other in Space::ALL {
             let probes = &mut self.probes[other as usize];
-            if self.spaces[other as usize].ack_eliciting > 0 {
+            if self.spaces[other as usize].ack_eliciting > 0 || context.stalled[other as usize] {
                 *probes = (*probes).max(1);
             }
         }
