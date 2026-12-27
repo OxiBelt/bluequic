@@ -40,6 +40,8 @@ jobs:
           cargo clippy -p bluequic --all-targets --no-default-features --features tokio --locked -- -D warnings
           cargo clippy -p bluequic --all-targets --no-default-features --features tls --locked -- -D warnings
           cargo clippy -p bluequic --all-targets --no-default-features --features tls,rustcrypto --locked -- -D warnings
+          cargo clippy -p bluequic --all-targets --no-default-features --features ocsp --locked -- -D warnings
+          cargo clippy -p bluequic-tokio --all-targets --features tls --locked -- -D warnings
           cargo clippy -p bluequic-core --all-targets --no-default-features --locked -- -D warnings
       - name: Build the Sans-IO crates without an operating system
         run: cargo build -p bluequic-core -p bluequic-tls --no-default-features --target x86_64-unknown-none --locked
@@ -78,6 +80,9 @@ jobs:
           # Fail instead of skipping the IPv6 tests of `bluequic-tokio`.
           BLUEQUIC_REQUIRE_IPV6: '1'
         run: cargo test --workspace --all-features --locked
+      # `ocsp` replaces code that is there without it.
+      - name: Test TLS I/O without certificate status lookups
+        run: cargo test -p bluequic-tokio --features tls --test revocation --locked
 
   dependencies:
     name: Dependency policy (cargo-deny)

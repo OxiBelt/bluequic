@@ -23,6 +23,9 @@ tls = ["dep:bluequic-tls", "bluequic-tokio?/tls"]
 # Asynchronous endpoints for Tokio: `bluequic::tokio` (`bluequic-tokio`).
 tokio = ["std", "dep:bluequic-tokio"]
 
+# Features of `bluequic-tokio`; they enable `tokio`.
+ocsp = ["tokio", "tls", "bluequic-tokio/ocsp"]
+
 # Features of the crates behind the facade.
 std = ["alloc", "bluequic-core/std", "bluequic-tls?/std"]
 alloc = ["bluequic-core/alloc", "bluequic-tls?/alloc"]

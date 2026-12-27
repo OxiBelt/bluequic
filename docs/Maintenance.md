@@ -29,7 +29,7 @@ cargo-vet audits exist.
 
 | Crate | Used by | Why |
 |---|---|---|
-| `browntls` | `bluequic-tls` | [TLS](#browntls). |
+| `browntls` | `bluequic-tls`; `bluequic-tokio` with `ocsp` | [TLS](#browntls). |
 | `tokio` | `bluequic-tokio` | The runtime this crate is for. Its floor is the LTS line that browntls uses. |
 | `nix` | `bluequic-tokio`, Linux only | Safe `sendmsg` and `recvmsg` with control messages: the ECN field, the local address and segmentation offload. The alternative is `unsafe` code of our own. |
 | `rustix` | `bluequic-tokio`, Linux only | Safe access to `IP_MTU_DISCOVER`, which sets the Don't Fragment bit and which neither `nix` nor `socket2` offers. |
@@ -50,9 +50,12 @@ independent assurance. The default features of `bluequic` enable its `native`
 provider, whose cryptography is browntls's own; the `rustcrypto` feature adds
 the RustCrypto crates.
 
-The tests of `bluequic-tls` add `hex` and `rcgen`, which generates certificates
-at run time and signs them with `ring`. `ring` builds C and assembly code and is
-no dependency of the library.
+The `ocsp` feature of `bluequic-tokio` turns on `browntls-tokio` for its fetcher of
+certificate status responses.
+
+The tests of `bluequic-tls` and `bluequic-tokio` use `rcgen`, which generates
+certificates at run time and signs them with `ring`. `ring` builds C and assembly
+code and is no dependency of the library. `bluequic-tls` also tests with `hex`.
 
 Besides Apache-2.0, MIT and Unicode-3.0, the graph with all features has crates
 under BSD-3-Clause (`curve25519-dalek`, `ed25519-dalek`, `subtle`, `x25519-dalek`),
