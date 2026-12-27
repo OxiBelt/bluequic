@@ -9,6 +9,7 @@ use crate::testing::*;
 use crate::{ClientConfig, ServerConfig};
 
 mod compression;
+mod connection;
 mod protected;
 mod revocation;
 
