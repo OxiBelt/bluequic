@@ -1,7 +1,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use browntls::CertificateCompressionAlgorithm;
 use browntls::compress::{CompressionFailed, CompressionLevel};
+use titanium_press::deflate::DecodeError;
 
 use super::*;
 
@@ -125,4 +127,82 @@ fn corrupt_data_fails_or_fills_the_output() {
             }
         }
     }
+}
+
+/// A decoder stops at the limit, rather than being caught by its length.
+#[test]
+fn the_decoders_stop_at_the_limit() {
+    let bomb = vec![0; 1 << 20];
+    for (compressor, _) in algorithms() {
+        let bomb = compressor
+            .compress(bomb.clone(), CompressionLevel::Interactive)
+            .unwrap();
+        let decoded = match compressor.algorithm() {
+            #[cfg(feature = "brotli")]
+            CertificateCompressionAlgorithm::Brotli => brotli::decode(&bomb, 1000),
+            #[cfg(feature = "zlib")]
+            CertificateCompressionAlgorithm::Zlib => zlib::decode(&bomb, 1000),
+            #[cfg(feature = "zstd")]
+            CertificateCompressionAlgorithm::Zstd => zstd::decode(&bomb, 1000),
+            other => unreachable!("{other:?}"),
+        };
+        assert!(matches!(decoded, Err(DecodeError::OutputLimit)));
+    }
+}
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstandard_data_is_exactly_one_frame() {
+    let half = |message: &[u8]| {
+        ZSTD.compress(message.to_vec(), CompressionLevel::Interactive)
+            .unwrap()
+    };
+    let message = message();
+    let (first, second) = message.split_at(message.len() / 2);
+    let skippable = [0x50, 0x2a, 0x4d, 0x18, 2, 0, 0, 0, 1, 2];
+    // One segment without content.
+    let empty = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 0, 1, 0, 0];
+    let mut output = vec![0; message.len()];
+    let whole = half(&message);
+    ZSTD.decompress(&whole, &mut output).unwrap();
+    ZSTD.decompress(&empty, &mut []).unwrap();
+    for frames in [
+        [&whole[..], &skippable],
+        [&skippable, &whole],
+        [&whole, &empty],
+        [&empty, &whole],
+        [&half(first), &half(second)],
+    ] {
+        let frames = frames.concat();
+        assert!(ZSTD.decompress(&frames, &mut output).is_err());
+    }
+}
+
+#[cfg(feature = "zstd")]
+#[test]
+fn a_large_zstandard_window_is_refused() {
+    // Five stored bytes in a frame with a window descriptor.
+    let frame = |window: u8| {
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0, window, 0x29, 0, 0];
+        frame.extend_from_slice(b"hello");
+        frame
+    };
+    let mut output = [0; 5];
+    // 8 MiB, and the next larger one.
+    ZSTD.decompress(&frame(13 << 3), &mut output).unwrap();
+    assert_eq!(&output, b"hello");
+    assert!(ZSTD.decompress(&frame(13 << 3 | 1), &mut output).is_err());
+}
+
+#[cfg(feature = "zlib")]
+#[test]
+fn a_zlib_preset_dictionary_is_refused() {
+    let message = message();
+    let compressed = ZLIB
+        .compress(message.clone(), CompressionLevel::Interactive)
+        .unwrap();
+    let mut with_dictionary = vec![0x78, 0x20, 0, 0, 0, 1];
+    with_dictionary.extend_from_slice(&compressed[2..]);
+    let mut output = vec![0; message.len()];
+    assert!(ZLIB.decompress(&with_dictionary, &mut output).is_err());
 }

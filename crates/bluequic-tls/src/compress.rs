@@ -78,6 +78,6 @@ static DECOMPRESSORS: &[&dyn CertDecompressor] = &[
     &ZSTD,
 ];
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "zlib", feature = "brotli", feature = "zstd")))]
 #[allow(clippy::unwrap_used)]
 mod tests;

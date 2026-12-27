@@ -7,6 +7,7 @@ use browntls::compress::{
     CertCompressor, CertDecompressor, CompressionFailed, CompressionLevel, DecompressionFailed,
 };
 use titanium_press::brotli::{DecodeOptions, Level, compress, decompress};
+use titanium_press::deflate::DecodeError;
 
 use super::util::{fill, if_shorter};
 
@@ -25,7 +26,10 @@ impl CertCompressor for Brotli {
     ) -> Result<Vec<u8>, CompressionFailed> {
         let level = match level {
             CompressionLevel::Interactive => Level::FASTEST,
-            CompressionLevel::Amortized => Level::BEST,
+            // The best level costs far more and gains almost nothing. A client
+            // can cause this work: it picks the algorithm, and the cache of
+            // browntls is small.
+            CompressionLevel::Amortized => Level::DEFAULT,
         };
         if_shorter(&input, compress(&input, level))
     }
@@ -37,13 +41,18 @@ impl CertCompressor for Brotli {
 
 impl CertDecompressor for Brotli {
     fn decompress(&self, input: &[u8], output: &mut [u8]) -> Result<(), DecompressionFailed> {
-        let options = DecodeOptions {
-            max_output: Some(output.len() as u64),
-        };
-        fill(output, decompress(input, &options))
+        fill(output, decode(input, output.len()))
     }
 
     fn algorithm(&self) -> CertificateCompressionAlgorithm {
         CertificateCompressionAlgorithm::Brotli
     }
+}
+
+/// Decodes `input`, and stops once that gives more than `limit` bytes.
+pub(super) fn decode(input: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError> {
+    let options = DecodeOptions {
+        max_output: Some(limit as u64),
+    };
+    decompress(input, &options)
 }
