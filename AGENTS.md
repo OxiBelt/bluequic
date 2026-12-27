@@ -2,8 +2,8 @@
 
 ## Project Structure & Module Organization
 
-bluequic is an independent Rust QUIC library project with planned browntls TLS
-integration, under construction. [Architecture](docs/Architecture.md) describes the
+bluequic is an independent Rust QUIC library project that uses browntls for TLS,
+under construction. [Architecture](docs/Architecture.md) describes the
 design and lists what is implemented. Current layout:
 
 - `crates/bluequic-core/`: the Sans-IO transport (`no_std` with `alloc`) and the

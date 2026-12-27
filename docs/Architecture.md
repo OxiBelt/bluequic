@@ -49,10 +49,27 @@ to the facade in the change that adds it to one of those crates;
 | `alloc` | `bluequic-core`, `bluequic-tls` | Gates nothing: `alloc` is always used |
 | `tls` (default) | facade, `bluequic-tokio` | `bluequic::tls`, and the I/O crate's `tls` module |
 | `tokio` | facade | `bluequic::tokio` |
+| `native` (default) | `bluequic-tls` | browntls's own cryptography provider |
+| `rustcrypto` | `bluequic-tls` | browntls's provider backed by the RustCrypto crates |
+| `logging` (default) | `bluequic-tls` | Log messages of browntls |
+| `key-log` | `bluequic-tls` | Session secrets for diagnostics; not for production |
 | `testing` | `bluequic-core` only | The session without security; the facade does not offer it |
 
 `tls` is a default because QUIC cannot run without a cryptographic handshake
 (RFC 9000 §7). An application with its own session turns the defaults off.
+
+`native`, `rustcrypto`, `logging` and `key-log` turn on the browntls feature of
+the same name. Three groups of browntls features are left out: `tls12`, because
+QUIC uses TLS 1.3 only (RFC 9001 §4.2), `dtls`, and the certificate compression
+features, because this project uses titanium-press for compression.
+
+`bluequic-core` and `bluequic-tls` build without an operating system. The
+providers of browntls need one for random numbers, so an application without
+it supplies its own provider.
+
+browntls builds for x86-64 only with the instructions of x86-64-v3.
+`.cargo/config.toml` sets that inside this repository; an application sets
+`-C target-cpu=x86-64-v3` itself.
 
 ## The TLS mount point
 
@@ -83,14 +100,36 @@ The work divides as follows:
 A session may wait for an answer from outside, such as an OCSP response. The
 transport keeps receiving, acknowledging and running timers meanwhile. The I/O
 layer reaches the concrete session by downcasting (`Session` has `Any` as a
-supertrait), and the transport then asks it for output again although no
-CRYPTO data arrived. That call, `write_handshake`, may fail, which closes the
-connection as an error from `read_handshake` does.
+supertrait) to `bluequic_tls::TlsSession`, and the transport then asks it for
+output again although no CRYPTO data arrived. That call, `write_handshake`, may
+fail, which closes the connection as an error from `read_handshake` does.
 
 Whether a server accepts 0-RTT is a decision of its TLS session: the ticket
 keeps the transport parameters of the earlier connection, and
 `TransportParameters::permits_zero_rtt_under` compares them. A client session
 gives the remembered parameters and those of the current handshake separately.
+
+## The browntls session
+
+`bluequic_tls::ClientConfig` and `ServerConfig` wrap a browntls configuration
+after checking what QUIC requires of it: TLS 1.3, the cipher suite of Initial
+packets, an application protocol, and a permitted 0-RTT limit.
+
+- **Encryption levels.** browntls reads handshake bytes without their level. So
+  `TlsSession` takes everything TLS has to send right after each input. The key
+  changes in it tell the level that TLS reads at from then on, and data at any
+  other level is a PROTOCOL_VIOLATION (RFC 9001 §4.1.3). Initial packets can be
+  forged, so none of their data may reach TLS as Handshake data.
+- **Errors.** A TLS alert becomes CRYPTO_ERROR with its number (RFC 9001 §4.8).
+  A message that QUIC forbids but TLS has no alert for is a
+  PROTOCOL_VIOLATION. The peer sees a generic reason; the application can read
+  the browntls error from the session.
+- **0-RTT.** A server stores its transport parameters with each ticket. It
+  refuses 0-RTT if one went down that the client may have relied on (RFC 9000
+  §7.4.1).
+- **Tokens.** `ResetKey` and `TokenKey` derive from secrets of the application,
+  which servers behind one address share. Every address validation token has a
+  key of its own, from a random 256-bit salt.
 
 ## The planned transport interface
 
@@ -142,6 +181,7 @@ contradiction.
 | Streams, flow control, connection IDs | Not implemented |
 | Loss detection and congestion control | Not implemented |
 | Packet protection state (`PacketProtection`) | Implemented; no connection uses it yet |
-| browntls session | Not implemented |
+| browntls session, reset tokens and address validation tokens | Implemented; no connection uses them yet |
+| Certificate compression (RFC 8879) with titanium-press | Not implemented |
 | Endpoint and connection | Not implemented |
 | Tokio endpoints, TLS I/O | Not implemented |

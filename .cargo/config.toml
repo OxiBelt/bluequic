@@ -1,0 +1,11 @@
+# browntls builds for x86-64 only with the instructions of x86-64-v3 (AVX2,
+# BMI1/2, FMA, MOVBE, ...). This applies to builds inside this repository only;
+# applications that depend on bluequic set the same flag themselves.
+#
+# An explicit RUSTFLAGS (or CARGO_ENCODED_RUSTFLAGS) replaces this setting:
+# include `-C target-cpu=x86-64-v3` (or a later level) in it. Conversely, this
+# setting makes Cargo ignore any `build.rustflags` (for example in
+# ~/.cargo/config.toml) for x86-64 builds in this repository. Soft-float
+# targets (no SSE2, such as x86_64-unknown-none) are left alone.
+[target.'cfg(all(target_arch = "x86_64", target_feature = "sse2"))']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

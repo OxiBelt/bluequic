@@ -1,0 +1,196 @@
+//! Configurations and in-memory handshakes for the unit tests.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::any::Any;
+
+use bluequic_core::crypto::{ClientCrypto, EncryptionLevel, KeyChange, ServerCrypto, Session};
+use bluequic_core::{Side, TransportError, TransportParameters, Version};
+use browntls::RootCertStore;
+use browntls::crypto::{CryptoProvider, native};
+use browntls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+
+use crate::{ClientConfig, ServerConfig, TlsSession};
+
+pub(crate) const ALPN: &[u8] = b"test/1";
+
+/// A CA and a certificate for `localhost` under it, fresh for each test.
+pub(crate) struct Identity {
+    ca: CertificateDer<'static>,
+    leaf: CertificateDer<'static>,
+    key: Vec<u8>,
+}
+
+pub(crate) fn identity() -> Identity {
+    identity_under("bluequic test CA")
+}
+
+pub(crate) fn identity_under(ca_name: &str) -> Identity {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.distinguished_name
+        .push(DnType::CommonName, String::from(ca_name));
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca, ca_key);
+    let key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec![String::from("localhost")])
+        .unwrap()
+        .signed_by(&key, &issuer)
+        .unwrap();
+    Identity {
+        ca: CertificateDer::from(ca_cert.der().to_vec()),
+        leaf: CertificateDer::from(leaf.der().to_vec()),
+        key: key.serialize_der(),
+    }
+}
+
+pub(crate) fn roots(id: &Identity) -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots.add(id.ca.clone()).unwrap();
+    roots
+}
+
+pub(crate) fn tls_client(id: &Identity, provider: CryptoProvider) -> browntls::ClientConfig {
+    let mut config = browntls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&browntls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots(id))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    config
+}
+
+pub(crate) fn tls_server(id: &Identity, provider: CryptoProvider) -> browntls::ServerConfig {
+    let mut config = browntls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&browntls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![id.leaf.clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(id.key.clone())),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    config
+}
+
+pub(crate) fn configs() -> (ClientConfig, ServerConfig) {
+    let id = identity();
+    (
+        ClientConfig::new(Arc::new(tls_client(&id, native::default_provider()))).unwrap(),
+        ServerConfig::new(Arc::new(tls_server(&id, native::default_provider()))).unwrap(),
+    )
+}
+
+/// Configurations whose tickets allow 0-RTT.
+pub(crate) fn zero_rtt_configs() -> (ClientConfig, ServerConfig) {
+    let id = identity();
+    let mut client = tls_client(&id, native::default_provider());
+    client.enable_early_data = true;
+    let mut server = tls_server(&id, native::default_provider());
+    server.max_early_data_size = u32::MAX;
+    (
+        ClientConfig::new(Arc::new(client)).unwrap(),
+        ServerConfig::new(Arc::new(server)).unwrap(),
+    )
+}
+
+/// Parameters with this `initial_max_data`.
+pub(crate) fn params(max_data: u64) -> Vec<u8> {
+    let mut params = TransportParameters::default();
+    params.initial_max_data = max_data;
+    params.encode(Side::Server).unwrap()
+}
+
+/// The `initial_max_data` of [`client`] and [`server`].
+pub(crate) const CLIENT_MAX_DATA: u64 = 100;
+pub(crate) const SERVER_MAX_DATA: u64 = 200;
+
+fn concrete(session: Box<dyn Session>) -> TlsSession {
+    let session: Box<dyn Any> = session;
+    *session.downcast().unwrap()
+}
+
+pub(crate) fn client(config: &ClientConfig) -> Peer {
+    let params = params(CLIENT_MAX_DATA);
+    let session = config.start_session(Version::V1, "localhost", params);
+    Peer::new(concrete(session.unwrap()))
+}
+
+pub(crate) fn server_with(config: &ServerConfig, params: Vec<u8>) -> Peer {
+    Peer::new(concrete(config.start_session(Version::V1, params).unwrap()))
+}
+
+pub(crate) fn server(config: &ServerConfig) -> Peer {
+    server_with(config, params(SERVER_MAX_DATA))
+}
+
+/// Handshake bytes and the level they are sent at.
+pub(crate) type Message = (EncryptionLevel, Vec<u8>);
+
+/// A session with what a transport keeps next to it.
+pub(crate) struct Peer {
+    pub(crate) session: TlsSession,
+    /// The level to send at.
+    level: EncryptionLevel,
+    /// The levels of the bytes and the key changes put out, in order.
+    pub(crate) log: Vec<String>,
+}
+
+impl Peer {
+    fn new(session: TlsSession) -> Self {
+        Self {
+            session,
+            level: EncryptionLevel::Initial,
+            log: Vec::new(),
+        }
+    }
+
+    /// Takes all handshake bytes there are, and the key changes.
+    pub(crate) fn take_output(&mut self) -> (Vec<Message>, Vec<KeyChange>) {
+        let (mut flights, mut changes) = (Vec::new(), Vec::new());
+        loop {
+            let mut bytes = Vec::new();
+            let change = self.session.write_handshake(&mut bytes).unwrap();
+            if !bytes.is_empty() {
+                self.log.push(format!("{:?} data", self.level));
+                flights.push((self.level, bytes));
+            }
+            let Some(change) = change else {
+                return (flights, changes);
+            };
+            self.level = match change {
+                KeyChange::Handshake(_) => EncryptionLevel::Handshake,
+                KeyChange::OneRtt { .. } => EncryptionLevel::OneRtt,
+            };
+            self.log.push(format!("{:?} keys", self.level));
+            changes.push(change);
+        }
+    }
+
+    pub(crate) fn read(&mut self, flights: &[Message]) -> Result<(), TransportError> {
+        flights
+            .iter()
+            .try_for_each(|(level, data)| self.session.read_handshake(*level, data))
+    }
+}
+
+/// Moves handshake bytes both ways until neither side has any.
+pub(crate) fn run(client: &mut Peer, server: &mut Peer) -> Result<(), TransportError> {
+    loop {
+        let (from_client, _) = client.take_output();
+        server.read(&from_client)?;
+        let (from_server, _) = server.take_output();
+        client.read(&from_server)?;
+        if from_client.is_empty() && from_server.is_empty() {
+            return Ok(());
+        }
+    }
+}
