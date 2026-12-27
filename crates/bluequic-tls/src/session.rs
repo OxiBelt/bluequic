@@ -264,6 +264,8 @@ impl Session for TlsSession {
     }
 
     fn peer_transport_parameters(&self) -> Option<&[u8]> {
+        // TLS may have failed halfway through the message that has them.
+        self.check_usable().ok()?;
         match &self.conn {
             // Those of a ClientHello that a HelloRetryRequest answers are not
             // final.
@@ -297,6 +299,8 @@ impl Session for TlsSession {
     }
 
     fn alpn_protocol(&self) -> Option<&[u8]> {
+        // TLS notes a protocol before it refuses it.
+        self.check_usable().ok()?;
         self.conn.alpn_protocol()
     }
 

@@ -283,6 +283,61 @@ fn handshake_data_does_not_run_on_into_the_one_rtt_level() {
     assert_eq!(c.read(&flights).unwrap_err().code, PROTOCOL_VIOLATION);
 }
 
+/// The message at the front of `data`, with its header.
+fn split_message(data: &[u8]) -> (&[u8], &[u8]) {
+    let len = u32::from_be_bytes([0, data[1], data[2], data[3]]);
+    data.split_at(4 + len as usize)
+}
+
+#[test]
+fn a_client_learns_of_zero_rtt_from_the_encrypted_extensions() {
+    let (client_config, server_config) = zero_rtt_configs();
+    for (max_data, accepted) in [(SERVER_MAX_DATA, true), (SERVER_MAX_DATA - 1, false)] {
+        completed(&client_config, &server_config);
+        let mut c = client(&client_config);
+        let mut s = server_with(&server_config, params(max_data));
+        s.read(&c.take_output().0).unwrap();
+        let (flights, _) = s.take_output();
+        c.read(&flights[..1]).unwrap();
+        assert_eq!(c.session.zero_rtt_accepted(), None);
+        assert_eq!(peer_max_data(&c, Side::Server), None);
+
+        let (level, data) = &flights[1];
+        let (extensions, rest) = split_message(data);
+        assert_eq!(extensions[0], 8, "not EncryptedExtensions");
+        c.session.read_handshake(*level, extensions).unwrap();
+        assert!(c.session.is_handshaking());
+        assert_eq!(c.session.zero_rtt_accepted(), Some(accepted));
+        assert_eq!(peer_max_data(&c, Side::Server), Some(max_data));
+        c.session.read_handshake(*level, rest).unwrap();
+        assert!(!c.session.is_handshaking());
+    }
+}
+
+/// A server that selects a protocol nobody offered: what the failed message
+/// said, and what the client remembered, is not the server's answer.
+#[test]
+fn a_refused_message_leaves_no_results() {
+    let (client_config, server_config) = zero_rtt_configs();
+    completed(&client_config, &server_config);
+    let (mut c, mut s) = (client(&client_config), server(&server_config));
+    s.read(&c.take_output().0).unwrap();
+    let (flights, _) = s.take_output();
+    c.read(&flights[..1]).unwrap();
+
+    let (level, data) = &flights[1];
+    let mut extensions = split_message(data).0.to_vec();
+    let at = extensions
+        .windows(ALPN.len())
+        .position(|bytes| bytes == ALPN)
+        .unwrap();
+    extensions[at] ^= 1;
+    let error = c.session.read_handshake(*level, &extensions).unwrap_err();
+    assert_eq!(error.code, alert(AlertDescription::IllegalParameter));
+    assert_eq!(c.session.alpn_protocol(), None);
+    assert_eq!(c.session.peer_transport_parameters(), None);
+}
+
 /// RFC 9000 §7.4.1.
 #[test]
 fn zero_rtt_is_refused_if_a_limit_went_down() {
