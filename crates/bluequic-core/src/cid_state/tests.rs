@@ -50,6 +50,8 @@ fn issues_up_to_the_limit_and_replaces_retired_ones() {
     ids.issue(cid(1), token(1));
     ids.issue(cid(2), token(2));
     assert_eq!(ids.wanted(), 0);
+    // The peer cannot retire what it was not told.
+    assert_eq!(code(ids.on_retire(1, &cid(0))), VIOLATION);
 
     let mut sent = Vec::new();
     ids.write_frames(&mut Vec::new(), 1000, &mut sent);
@@ -154,4 +156,18 @@ fn a_peer_cannot_make_us_track_endless_retirements() {
         result.map(|_| ())
     });
     assert_eq!(code(result), LIMIT);
+}
+
+#[test]
+fn left_out_sequence_numbers_are_limited() {
+    let mut ids = remote(2);
+    let results = (1..20).map(|i| {
+        let result = ids.on_new(&new(2 * i, 0));
+        if let Some(remote) = ids.take() {
+            ids.retire(remote.sequence);
+        }
+        ids.pending.clear();
+        code(result)
+    });
+    assert_eq!(results.collect::<Vec<_>>()[4..6], [None, LIMIT]);
 }

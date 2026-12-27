@@ -21,6 +21,8 @@ fn violation(reason: &'static str) -> TransportError {
 pub(crate) struct LocalIds {
     active: BTreeMap<u64, (ConnectionId, ResetToken)>,
     next_sequence: u64,
+    /// The peer cannot know of this sequence number and those above.
+    first_unsent: u64,
     /// How many the peer stores.
     limit: usize,
     /// The sequence numbers to put into NEW_CONNECTION_ID frames.
@@ -37,6 +39,7 @@ impl LocalIds {
         Self {
             active: BTreeMap::from([(0, (handshake_id, token))]),
             next_sequence: 1,
+            first_unsent: 1,
             limit: 1,
             pending: BTreeSet::new(),
         }
@@ -72,6 +75,7 @@ impl LocalIds {
     pub(crate) fn issue_preferred(&mut self, id: ConnectionId, token: ResetToken) {
         debug_assert_eq!(self.next_sequence, 1);
         self.add(id, token);
+        self.first_unsent = self.next_sequence;
     }
 
     fn add(&mut self, id: ConnectionId, token: ResetToken) {
@@ -90,7 +94,7 @@ impl LocalIds {
         if self.is_zero_length() {
             return error("retired a zero-length connection ID");
         }
-        if sequence >= self.next_sequence {
+        if sequence >= self.first_unsent {
             return error("retired a connection ID that was not issued");
         }
         match self.active.get(&sequence) {
@@ -131,6 +135,7 @@ impl LocalIds {
                     return;
                 }
                 sent.push(SentFrame::NewConnectionId { sequence });
+                self.first_unsent = self.first_unsent.max(sequence + 1);
             }
             self.pending.pop_first();
         }
@@ -304,6 +309,11 @@ impl RemoteIds {
         // Twice the limit is the least to allow (RFC 9000 §5.1.2).
         if self.pending.len() + self.unacknowledged.len() > 4 * self.limit {
             return limit_error("too many connection IDs to retire");
+        }
+        // Sequence numbers have no gaps, and what is missing between retired
+        // ones counts toward the limit until it arrives.
+        if self.retired.range_count() > 2 * self.limit {
+            return limit_error("too many sequence numbers left out");
         }
         Ok(displaced)
     }

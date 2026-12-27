@@ -16,7 +16,8 @@ impl Streams {
         }
     }
 
-    /// Whether [`Self::write_frames`] has anything to write.
+    /// Whether to call [`Self::write_frames`]. It may still write nothing, if
+    /// all that was pending is a report that has become pointless.
     pub(crate) fn has_pending(&self) -> bool {
         self.max_data_pending
             || self.blocked_pending

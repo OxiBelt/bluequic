@@ -1,29 +1,26 @@
 //! Puts received data back in order.
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 
-use crate::range_set::RangeSet;
+/// How many pieces may wait for the data between them, besides one for every
+/// [`BYTES_PER_PIECE`] of the buffer's extent.
+const MIN_PIECES: usize = 256;
+/// A piece takes about this many bytes more than its data.
+const BYTES_PER_PIECE: u64 = 64;
 
-/// More gaps than this in one stream are not the result of packet loss, but an
-/// attempt to use memory: each gap costs more than the byte that makes it.
-const MAX_RANGES: usize = 8192;
-
-/// Too many gaps; see [`MAX_RANGES`].
+/// The data came in so many pieces that keeping them would take much more
+/// memory than flow control accounts for. Packet loss does not do that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TooManyGaps;
 
 /// Incoming bytes of a stream or of CRYPTO data at one level.
-///
-/// The buffer extends from the first unread byte to the last received one, so
-/// the flow control limit bounds it.
 #[derive(Debug, Default)]
 pub(crate) struct Assembler {
-    /// The bytes from `offset` on; those not received yet are zero.
-    data: VecDeque<u8>,
-    /// How much was read.
+    /// Pieces of data that do not touch, by their offset. Memory follows the
+    /// bytes received, not the offsets a peer claims.
+    pieces: BTreeMap<u64, VecDeque<u8>>,
+    /// How much was read. No piece starts below.
     offset: u64,
-    /// What was received from `offset` on.
-    received: RangeSet,
 }
 
 impl Assembler {
@@ -34,10 +31,7 @@ impl Assembler {
 
     /// How many bytes can be read now.
     pub(crate) fn readable(&self) -> usize {
-        match self.received.first() {
-            Some(range) if range.start == self.offset => (range.end - range.start) as usize,
-            _ => 0,
-        }
+        self.pieces.get(&self.offset).map_or(0, VecDeque::len)
     }
 
     /// Whether every byte below `end` was received.
@@ -56,24 +50,32 @@ impl Assembler {
             return Ok(());
         }
         let start = offset.max(self.offset);
-        let index = (start - self.offset) as usize;
-        let end = index + data.len();
-        if end > self.data.len() {
-            self.data.resize(end, 0);
+        let end = start + data.len() as u64;
+
+        let before = self.pieces.range(..=start).next_back();
+        let key = before
+            .filter(|(at, piece)| *at + piece.len() as u64 >= start)
+            .map_or(start, |(at, _)| *at);
+        let mut piece = self.pieces.remove(&key).unwrap_or_default();
+        loop {
+            let piece_end = key + piece.len() as u64;
+            let next = self.pieces.range(key..).next().map(|(at, _)| *at);
+            let fill_end = next.map_or(end, |next| next.min(end));
+            if piece_end < fill_end {
+                let range = (piece_end - start) as usize..(fill_end - start) as usize;
+                piece.extend(&data[range]);
+            }
+            let piece_end = key + piece.len() as u64;
+            match next.filter(|next| *next == piece_end) {
+                Some(next) => piece = join(piece, self.pieces.remove(&next).unwrap_or_default()),
+                None => break,
+            }
         }
-        // Rewriting bytes received before is harmless: whichever copy wins,
-        // the peer sent it.
-        let (front, back) = self.data.as_mut_slices();
-        let split = front.len();
-        if index < split {
-            let in_front = data.len().min(split - index);
-            front[index..index + in_front].copy_from_slice(&data[..in_front]);
-            back[..data.len() - in_front].copy_from_slice(&data[in_front..]);
-        } else {
-            back[index - split..end - split].copy_from_slice(data);
-        }
-        self.received.insert(start..start + data.len() as u64);
-        if self.received.range_count() > MAX_RANGES {
+        self.pieces.insert(key, piece);
+
+        let last = self.pieces.last_key_value();
+        let extent = last.map_or(0, |(at, piece)| at + piece.len() as u64 - self.offset);
+        if self.pieces.len() as u64 > MIN_PIECES as u64 + extent / BYTES_PER_PIECE {
             return Err(TooManyGaps);
         }
         Ok(())
@@ -81,17 +83,36 @@ impl Assembler {
 
     /// Copies the next bytes in order to `out`, and returns how many.
     pub(crate) fn read(&mut self, out: &mut [u8]) -> usize {
-        let len = self.readable().min(out.len());
+        let Some(mut piece) = self.pieces.remove(&self.offset) else {
+            return 0;
+        };
+        let len = piece.len().min(out.len());
         let out = &mut out[..len];
-        let (front, back) = self.data.as_slices();
+        let (front, back) = piece.as_slices();
         let in_front = len.min(front.len());
         out[..in_front].copy_from_slice(&front[..in_front]);
         out[in_front..].copy_from_slice(&back[..len - in_front]);
-        self.data.drain(..len);
-        self.received.remove(self.offset..self.offset + len as u64);
+        piece.drain(..len);
         self.offset += len as u64;
+        if !piece.is_empty() {
+            self.pieces.insert(self.offset, piece);
+        }
         len
     }
+}
+
+/// Appends `second` to `first` by moving the shorter one, so that a byte moves
+/// only a few times however the data arrives.
+fn join(mut first: VecDeque<u8>, mut second: VecDeque<u8>) -> VecDeque<u8> {
+    if first.len() >= second.len() {
+        first.append(&mut second);
+        return first;
+    }
+    second.reserve(first.len());
+    for byte in first.into_iter().rev() {
+        second.push_front(byte);
+    }
+    second
 }
 
 #[cfg(test)]
@@ -152,15 +173,38 @@ mod tests {
     }
 
     #[test]
-    fn gaps_are_limited() {
+    fn gaps_are_limited_by_the_extent() {
+        let count = |distance: u64| {
+            let mut assembler = Assembler::default();
+            (0..)
+                .take_while(|i| assembler.insert(1 + distance * i, b"x").is_ok())
+                .count()
+        };
+        // Two bytes for each piece give credit for a 32nd of another one.
+        assert_eq!(count(2), 264);
+        // Losses at the size of packets are never too many.
         let mut assembler = Assembler::default();
-        let mut inserts = (0..).map(|i| assembler.insert(1 + 2 * i, b"x"));
-        assert!(
-            inserts
-                .by_ref()
-                .take(MAX_RANGES)
-                .all(|result| result.is_ok())
-        );
-        assert_eq!(inserts.next(), Some(Err(TooManyGaps)));
+        for i in 0..10_000 {
+            assert_eq!(assembler.insert(1200 * i + 1, &[0; 1000]), Ok(()));
+        }
+    }
+
+    #[test]
+    fn memory_follows_the_data_and_not_its_offset() {
+        let mut assembler = Assembler::default();
+        assembler.insert(1 << 40, b"x").unwrap();
+        assert_eq!(assembler.readable(), 0);
+        assert!(assembler.pieces.values().all(|piece| piece.capacity() < 64));
+    }
+
+    #[test]
+    fn touching_pieces_become_one() {
+        let mut assembler = Assembler::default();
+        for i in (0..100u8).rev() {
+            assembler.insert(i.into(), &[i]).unwrap();
+            assert_eq!(assembler.pieces.len(), 1);
+        }
+        assert_eq!(read(&mut assembler, 200), (0..100).collect::<Vec<u8>>());
+        assert!(assembler.pieces.is_empty());
     }
 }

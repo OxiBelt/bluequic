@@ -71,7 +71,9 @@ pub enum StreamEvent {
 /// The limits this endpoint sets.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StreamConfig {
-    /// How many streams of a kind the peer may have open, by [`Dir`].
+    /// How many streams of a kind the peer may have open, by [`Dir`]. One
+    /// frame for the last of them opens all (RFC 9000 §3.2), so this bounds the
+    /// state that a packet can create.
     pub(crate) max_concurrent: [u64; 2],
     /// The flow control window of a stream.
     pub(crate) stream_window: u64,
@@ -234,7 +236,12 @@ impl Streams {
     ///
     /// `sends` says whether the frame belongs to a part on which the peer
     /// sends data.
-    fn check_id(&mut self, id: StreamId, sends: bool) -> Result<(), TransportError> {
+    fn check_id(&mut self, id: StreamId, sends: bool, ty: u64) -> Result<(), TransportError> {
+        self.open_from_peer(id, sends)
+            .map_err(|error| error.with_frame_type(ty))
+    }
+
+    fn open_from_peer(&mut self, id: StreamId, sends: bool) -> Result<(), TransportError> {
         let state_error = |reason| {
             Err(TransportError::new(
                 TransportErrorCode::STREAM_STATE_ERROR,
@@ -287,7 +294,7 @@ impl Streams {
                 data,
                 fin,
             } => {
-                self.check_id(id, true)?;
+                self.check_id(id, true, ty::STREAM)?;
                 self.receive(id, |recv, credit| recv.on_data(offset, data, fin, credit))
                     .map_err(|error| error.with_frame_type(ty::STREAM))
             }
@@ -296,20 +303,20 @@ impl Streams {
                 error_code,
                 final_size,
             } => {
-                self.check_id(id, true)?;
+                self.check_id(id, true, ty::RESET_STREAM)?;
                 self.receive(id, |recv, credit| {
                     recv.on_reset(error_code, final_size, credit)
                 })
                 .map_err(|error| error.with_frame_type(ty::RESET_STREAM))
             }
-            Frame::StreamDataBlocked { id, .. } => self.check_id(id, true),
+            Frame::StreamDataBlocked { id, .. } => self.check_id(id, true, ty::STREAM_DATA_BLOCKED),
             Frame::StopSending { id, error_code } => {
-                self.check_id(id, false)?;
+                self.check_id(id, false, ty::STOP_SENDING)?;
                 self.on_stop_sending(id, error_code);
                 Ok(())
             }
             Frame::MaxStreamData { id, max } => {
-                self.check_id(id, false)?;
+                self.check_id(id, false, ty::MAX_STREAM_DATA)?;
                 self.raise_send_limit(id, max);
                 Ok(())
             }
