@@ -1,8 +1,7 @@
 # Contributing to bluequic
 
-bluequic is an independent Rust QUIC library project with planned browntls TLS
-integration. It is under construction, with no external dependencies and no
-stable API or support commitment. This document governs contribution
+bluequic is an independent Rust QUIC library project that uses browntls for TLS.
+It is under construction, with no stable API or support commitment. This document governs contribution
 workflow; [AGENTS.md](AGENTS.md) provides concise orientation.
 
 ## Repository layout

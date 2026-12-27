@@ -2,9 +2,10 @@
 
 ## Current baseline
 
-The only Cargo graph is the root workspace and committed `Cargo.lock`. Its four
-crates depend on each other alone, with no external dependencies. Rust 1.101.0 is both the minimum supported compiler and
-pinned development/CI toolchain. Keep version changes explicit and qualify them
+The only Cargo graph is the root workspace and committed `Cargo.lock`.
+`bluequic-tls` depends on [browntls](#browntls), the only external dependency.
+Rust 1.101.0 is both the minimum supported compiler and pinned development/CI
+toolchain. Keep version changes explicit and qualify them
 with the documented checks. Dependabot checks Cargo and GitHub Actions weekly.
 
 CI uses native x86-64, aarch64, and riscv64 Linux runners. This does not
@@ -30,9 +31,25 @@ cargo-deny and cargo-vet admission with real evidence before introducing runtime
 dependencies; never fabricate audits or use wildcard exemptions. Exceptions need
 an exact scope, owner, justification, tracking issue, and expiry.
 
-browntls is the intended TLS integration, not a current Cargo dependency. Select
-and qualify its version and interface during implementation design. Add fuzzing,
-interoperability, and relevant platform checks with the implemented surfaces.
+Add fuzzing, interoperability, and relevant platform checks with the
+implemented surfaces.
+
+### browntls
+
+`bluequic-tls` uses the release of browntls on crates.io without its default
+features. browntls belongs to the same organization, so its use is no
+independent assurance. The default features of `bluequic` enable its `native`
+provider, whose cryptography is browntls's own; the `rustcrypto` feature adds
+the RustCrypto crates.
+
+The tests of `bluequic-tls` add `hex` and `rcgen`, which generates certificates
+at run time and signs them with `ring`. `ring` builds C and assembly code and is
+no dependency of the library.
+
+Besides Apache-2.0, MIT and Unicode-3.0, the graph with all features has crates
+under BSD-3-Clause (`curve25519-dalek`, `ed25519-dalek`, `subtle`, `x25519-dalek`),
+MIT-0 (`borrow-or-share`) and ISC (`ring`, `untrusted`). `Cargo.lock` is the full
+list.
 
 ## Release prerequisites
 

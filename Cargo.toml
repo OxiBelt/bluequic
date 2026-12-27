@@ -19,6 +19,7 @@ publish = false
 bluequic-core = { path = "crates/bluequic-core", version = "=0.1.0-dev", default-features = false }
 bluequic-tls = { path = "crates/bluequic-tls", version = "=0.1.0-dev", default-features = false }
 bluequic-tokio = { path = "crates/bluequic-tokio", version = "=0.1.0-dev", default-features = false }
+browntls = { version = "0.1.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

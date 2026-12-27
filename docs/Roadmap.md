@@ -10,9 +10,8 @@ interoperability, performance, or production claims follow from them.
 
 ## Design before implementation
 
-Design an independent QUIC implementation with browntls providing TLS integration.
-Before adding it as a dependency, qualify an immutable upstream revision or
-reviewed release.
+Design an independent QUIC implementation with browntls providing TLS, from its
+releases on crates.io.
 
 QUIC version 1, Tokio as the first runtime, and a `no_std` core with `alloc` are
 selected. The public API of endpoints and connections, platform support and

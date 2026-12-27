@@ -1,7 +1,7 @@
 # bluequic
 
-An independent Rust QUIC library project with planned
-[browntls](https://github.com/OxiBelt/browntls) TLS integration.
+An independent Rust QUIC library project that uses
+[browntls](https://github.com/OxiBelt/browntls) for TLS.
 
 The project is under construction and cannot open a connection yet. It has a
 Sans-IO transport core (`bluequic-core`), a browntls session for it
@@ -22,6 +22,9 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked
 ```
+
+On x86-64 the build needs a CPU with x86-64-v3 (AVX2), and an explicit
+`RUSTFLAGS` must keep the flag in `.cargo/config.toml`.
 
 There is no executable to run. Maintenance tooling has its own regression tests.
 

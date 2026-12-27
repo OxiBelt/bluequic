@@ -16,7 +16,7 @@ publish.workspace = true
 [features]
 # QUIC cannot run without a cryptographic handshake (RFC 9000 §7), so the TLS
 # session is on by default. Turn it off to supply another one.
-default = ["std", "tls"]
+default = ["std", "tls", "native", "logging"]
 
 # The browntls session: `bluequic::tls` (`bluequic-tls`).
 tls = ["dep:bluequic-tls", "bluequic-tokio?/tls"]
@@ -26,6 +26,10 @@ tokio = ["std", "dep:bluequic-tokio"]
 # Features of the crates behind the facade.
 std = ["alloc", "bluequic-core/std", "bluequic-tls?/std"]
 alloc = ["bluequic-core/alloc", "bluequic-tls?/alloc"]
+native = ["bluequic-tls?/native"]
+rustcrypto = ["bluequic-tls?/rustcrypto"]
+logging = ["bluequic-tls?/logging"]
+key-log = ["bluequic-tls?/key-log"]
 
 [dependencies]
 bluequic-core = { workspace = true }
