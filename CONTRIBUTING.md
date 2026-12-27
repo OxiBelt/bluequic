@@ -30,7 +30,8 @@ edit does not imply permission to commit, push, or publish.
 
 ## Local checks
 
-Run from the root with Rust 1.101.0, Python 3.10+, Git, and upstream
+Run from the root with Rust 1.101.0, Python 3.10+, Git,
+[cargo-deny](https://github.com/EmbarkStudios/cargo-deny) 0.22.3, and upstream
 [actionlint](https://github.com/rhysd/actionlint) 1.7.12:
 
 ```sh
@@ -40,6 +41,7 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy -p bluequic --no-default-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked
+cargo deny --locked --all-features check
 python3 -B -m unittest discover -s tests/scripts -p 'test_*.py'
 python3 -B tests/scripts/check_markdown_links.py --repo-root .
 python3 -B tests/scripts/check_rust_line_count.py --repo-root .
@@ -59,6 +61,9 @@ pyflakes integrations are disabled for reproducibility.
 
 Every tracked Rust file is limited to 1,000 lines, counting comments, blanks,
 tests, and generated content without exceptions. CI enforces this separately.
+
+The IPv6 tests of `bluequic-tokio` skip on a host without IPv6 unless
+`BLUEQUIC_REQUIRE_IPV6` is set, as CI does. Say so when they were skipped.
 
 Rust uses Cargo's test harness. Python uses `unittest` and `test_*.py` filenames. Add descriptive regression and negative
 tests alongside new behavior, using crate-local integration tests where

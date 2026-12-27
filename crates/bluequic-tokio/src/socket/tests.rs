@@ -1,0 +1,230 @@
+#![allow(clippy::unwrap_used, reason = "tests")]
+
+use std::future::poll_fn;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
+
+use super::*;
+
+fn localhost_v4() -> SocketAddr {
+    (Ipv4Addr::LOCALHOST, 0).into()
+}
+
+async fn recv(socket: &UdpSocket) -> (Received, Vec<u8>) {
+    let mut buf = vec![0; MAX_UDP_PAYLOAD];
+    let received = tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_fn(|cx| socket.poll_recv(cx, &mut buf)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    buf.truncate(received.len);
+    (received, buf)
+}
+
+/// Waits for the socket's first readiness report, then sends.
+async fn send(socket: &UdpSocket, transmit: &Transmit, contents: &[u8]) {
+    loop {
+        match socket.try_send(transmit, contents) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                socket.io.writable().await.unwrap();
+            }
+            other => return other.unwrap(),
+        }
+    }
+}
+
+async fn send_plain(socket: &UdpSocket, to: SocketAddr, contents: &[u8]) {
+    send(socket, &Transmit::new(to, contents.len()), contents).await;
+}
+
+/// Sends over `from` to `to_addr` with every codepoint and checks what `to`
+/// sees.
+async fn exchange(from: &UdpSocket, to: &UdpSocket, to_addr: SocketAddr, seen_as: IpAddr) {
+    for ecn in [
+        None,
+        Some(EcnCodepoint::Ect0),
+        Some(EcnCodepoint::Ect1),
+        Some(EcnCodepoint::Ce),
+    ] {
+        let mut transmit = Transmit::new(to_addr, 8);
+        transmit.ecn = ecn;
+        send(from, &transmit, b"datagram, cut to size").await;
+        let (received, data) = recv(to).await;
+        assert_eq!(data, b"datagram");
+        assert_eq!(received.stride, 8);
+        assert_eq!(received.remote.ip(), seen_as);
+        assert_eq!(received.remote.port(), from.local_addr().unwrap().port());
+        if cfg!(target_os = "linux") {
+            assert_eq!(received.ecn, ecn);
+            assert_eq!(received.local_ip, Some(to_addr.ip()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn ipv4_datagrams_keep_ecn_and_local_address() {
+    let a = UdpSocket::bind(localhost_v4()).unwrap();
+    let b = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
+    let to = (Ipv4Addr::LOCALHOST, b.local_addr().unwrap().port()).into();
+    exchange(&a, &b, to, Ipv4Addr::LOCALHOST.into()).await;
+}
+
+/// `None` on a host without IPv6, unless `BLUEQUIC_REQUIRE_IPV6` is set, as
+/// in CI.
+fn bind_v6(ip: Ipv6Addr) -> Option<UdpSocket> {
+    match std::net::UdpSocket::bind((ip, 0)) {
+        Ok(socket) => Some(UdpSocket::from_std(socket).unwrap()),
+        Err(err) => {
+            let required = std::env::var_os("BLUEQUIC_REQUIRE_IPV6").is_some();
+            assert!(!required, "IPv6 is required: {err}");
+            None
+        }
+    }
+}
+
+#[tokio::test]
+async fn ipv6_datagrams_keep_ecn_and_local_address() {
+    let (Some(a), Some(b)) = (bind_v6(Ipv6Addr::LOCALHOST), bind_v6(Ipv6Addr::UNSPECIFIED)) else {
+        eprintln!("skipped: no IPv6 loopback");
+        return;
+    };
+    let to = (Ipv6Addr::LOCALHOST, b.local_addr().unwrap().port()).into();
+    exchange(&a, &b, to, Ipv6Addr::LOCALHOST.into()).await;
+}
+
+#[tokio::test]
+async fn dual_stack_socket_exchanges_ipv4_under_ipv4_addresses() {
+    let v4 = UdpSocket::bind(localhost_v4()).unwrap();
+    let Some(dual) = bind_v6(Ipv6Addr::UNSPECIFIED) else {
+        eprintln!("skipped: no IPv6");
+        return;
+    };
+    let to = (Ipv4Addr::LOCALHOST, dual.local_addr().unwrap().port()).into();
+    exchange(&v4, &dual, to, Ipv4Addr::LOCALHOST.into()).await;
+    let to = v4.local_addr().unwrap();
+    exchange(&dual, &v4, to, Ipv4Addr::LOCALHOST.into()).await;
+
+    if cfg!(target_os = "linux") {
+        let source = IpAddr::from([127, 0, 0, 2]);
+        let mut transmit = Transmit::new(to, 1);
+        transmit.source_ip = Some(source);
+        send(&dual, &transmit, b"x").await;
+        assert_eq!(recv(&v4).await.0.remote.ip(), source);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sends_from_the_chosen_local_address() {
+    let a = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
+    let b = UdpSocket::bind(localhost_v4()).unwrap();
+    let source = IpAddr::from([127, 0, 0, 2]);
+    let mut transmit = Transmit::new(b.local_addr().unwrap(), 1);
+    transmit.source_ip = Some(source);
+    send(&a, &transmit, b"x").await;
+    assert_eq!(recv(&b).await.0.remote.ip(), source);
+}
+
+#[tokio::test]
+async fn segments_arrive_as_separate_datagrams() {
+    let a = UdpSocket::bind(localhost_v4()).unwrap();
+    let b = UdpSocket::bind(localhost_v4()).unwrap();
+    let contents: Vec<u8> = (0..3_100u32).map(|i| (i / 1_000) as u8).collect();
+    let mut transmit = Transmit::new(b.local_addr().unwrap(), contents.len());
+    transmit.segment_size = Some(1_000);
+    send(&a, &transmit, &contents).await;
+    let mut sizes = Vec::new();
+    let mut all = Vec::new();
+    while all.len() < contents.len() {
+        let (received, data) = recv(&b).await;
+        sizes.extend(data.chunks(received.stride).map(<[u8]>::len));
+        all.extend(data);
+    }
+    assert_eq!(sizes, [1_000, 1_000, 1_000, 100]);
+    assert_eq!(all, contents);
+}
+
+#[tokio::test]
+async fn empty_datagram_is_discarded() {
+    let a = std::net::UdpSocket::bind(localhost_v4()).unwrap();
+    let b = UdpSocket::bind(localhost_v4()).unwrap();
+    a.send_to(b"", b.local_addr().unwrap()).unwrap();
+    a.send_to(b"after", b.local_addr().unwrap()).unwrap();
+    assert_eq!(recv(&b).await.1, b"after");
+}
+
+#[tokio::test]
+async fn truncated_datagram_is_discarded() {
+    let a = UdpSocket::bind(localhost_v4()).unwrap();
+    let b = UdpSocket::bind(localhost_v4()).unwrap();
+    let to = b.local_addr().unwrap();
+    send_plain(&a, to, &[1; 100]).await;
+    send_plain(&a, to, &[2; 10]).await;
+    let mut buf = [0; 50];
+    let received = poll_fn(|cx| b.poll_recv(cx, &mut buf)).await.unwrap();
+    assert_eq!(received.len, 10);
+    assert_eq!(buf[..10], [2; 10]);
+}
+
+#[test]
+fn only_errors_that_a_peer_can_cause_are_ignored() {
+    for kind in [
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionRefused,
+        io::ErrorKind::HostUnreachable,
+        io::ErrorKind::NetworkUnreachable,
+    ] {
+        assert!(is_peer_error(&kind.into()), "{kind}");
+    }
+    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::NotConnected] {
+        assert!(!is_peer_error(&kind.into()), "{kind}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_reports_dont_fragment() {
+    assert!(!UdpSocket::bind(localhost_v4()).unwrap().may_fragment());
+}
+
+#[tokio::test]
+async fn short_buffer_and_empty_datagram_are_refused() {
+    let a = UdpSocket::bind(localhost_v4()).unwrap();
+    for size in [0, 2] {
+        let transmit = Transmit::new(a.local_addr().unwrap(), size);
+        let err = a.try_send(&transmit, b"x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[tokio::test]
+async fn oversized_datagram_is_refused_and_the_socket_goes_on() {
+    let a = UdpSocket::bind(localhost_v4()).unwrap();
+    let b = UdpSocket::bind(localhost_v4()).unwrap();
+    let to = b.local_addr().unwrap();
+    send_plain(&a, to, b"first").await;
+    assert_eq!(recv(&b).await.1, b"first");
+    let big = vec![0; MAX_UDP_PAYLOAD];
+    let err = a.try_send(&Transmit::new(to, big.len()), &big).unwrap_err();
+    assert_ne!(err.kind(), io::ErrorKind::WouldBlock);
+    send_plain(&a, to, b"second").await;
+    assert_eq!(recv(&b).await.1, b"second");
+}
+
+#[test]
+fn needs_a_runtime() {
+    assert!(UdpSocket::bind(localhost_v4()).is_err());
+}
+
+#[test]
+fn addresses_convert_between_families() {
+    let v4: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let mapped = to_family(v4, true);
+    assert_eq!(mapped, "[::ffff:192.0.2.1]:443".parse().unwrap());
+    assert_eq!(canonical(mapped), v4);
+    assert_eq!(to_family(v4, false), v4);
+    let scoped: SocketAddr = SocketAddrV6::new("fe80::1".parse().unwrap(), 1, 0, 3).into();
+    assert_eq!(canonical(scoped), scoped);
+}

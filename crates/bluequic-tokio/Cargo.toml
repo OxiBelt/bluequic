@@ -16,9 +16,20 @@ tls = ["dep:bluequic-tls"]
 [dependencies]
 bluequic-core = { workspace = true, features = ["std"] }
 bluequic-tls = { workspace = true, optional = true, features = ["std"] }
+# UDP sockets; the runtime is the caller's.
+tokio = { workspace = true, features = ["net", "rt"] }
+
+# Safe wrappers of the system calls, as this crate forbids unsafe code.
+[target.'cfg(target_os = "linux")'.dependencies]
+# `sendmsg` and `recvmsg` with control messages: the ECN field, the local
+# address and segmentation offload.
+nix = { version = "0.32", default-features = false, features = ["net", "socket", "uio"] }
+# `IP_MTU_DISCOVER`, which `nix` does not have.
+rustix = { version = "1.1.7", default-features = false, features = ["net", "std"] }
 
 [dev-dependencies]
 bluequic-core = { workspace = true, features = ["std", "testing"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "time"] }
 
 [lints]
 workspace = true
