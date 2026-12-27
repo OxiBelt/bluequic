@@ -2,7 +2,7 @@
 
 ## Scope and support
 
-qquic is an independent Rust QUIC library project with planned browntls TLS
+bluequic is an independent Rust QUIC library project with planned browntls TLS
 integration. It currently contains an empty, dependency-free library and
 repository tooling. No QUIC implementation, stable API, release, audit,
 cryptographic certification, or production-readiness claim exists.
@@ -43,7 +43,7 @@ findings. A dependency issue matters when the project's actual use is affected.
 
 ## Private reporting
 
-Use [GitHub private vulnerability reporting](https://github.com/OxiBelt/qquic/security/advisories/new)
+Use [GitHub private vulnerability reporting](https://github.com/OxiBelt/bluequic/security/advisories/new)
 when enabled. Repository documentation alone does not enable this GitHub setting.
 If the private route is unavailable, wait for maintainers to restore it; do not
 substitute a public issue, PR, discussion, commit, or CI artifact containing

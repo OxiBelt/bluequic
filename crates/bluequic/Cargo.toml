@@ -1,5 +1,5 @@
 [package]
-name = "qquic"
+name = "bluequic"
 description = "Foundation for an independent QUIC library with planned browntls integration"
 version.workspace = true
 edition.workspace = true

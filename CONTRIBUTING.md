@@ -1,13 +1,13 @@
-# Contributing to qquic
+# Contributing to bluequic
 
-qquic is an independent Rust QUIC library project with planned browntls TLS
+bluequic is an independent Rust QUIC library project with planned browntls TLS
 integration. It currently contains one empty library, no external dependencies,
 and no stable API or support commitment. This document governs contribution
 workflow; [AGENTS.md](AGENTS.md) provides concise orientation.
 
 ## Repository layout
 
-Rust code lives in `crates/qquic/`, design and maintenance guidance in `docs/`,
+Rust code lives in `crates/bluequic/`, design and maintenance guidance in `docs/`,
 repository checkers and their regression tests in `tests/scripts/`, CI helpers
 in `scripts/ci/`, and automation and templates in `.github/`. The canonical
 [delegation skill](.agents/skills/subagent-delegation/SKILL.md) lives in

@@ -2,7 +2,7 @@
 
 ## Present foundation
 
-The workspace contains one empty, unpublished `qquic` library. Repository checks
+The workspace contains one empty, unpublished `bluequic` library. Repository checks
 and native Linux CI validate the scaffold, not QUIC correctness. No protocol,
 cryptographic, interoperability, performance, or production claims follow from
 those checks.
