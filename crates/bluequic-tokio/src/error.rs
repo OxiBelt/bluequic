@@ -2,11 +2,16 @@
 
 use std::fmt;
 use std::io;
+#[cfg(feature = "tls")]
+use std::{any::Any, sync::Arc};
 
+use bluequic_core::crypto::Session;
 use bluequic_core::{ConnectionError as Lost, VarInt};
+#[cfg(feature = "tls")]
+use bluequic_tls::{TlsSession, browntls};
 
 /// Why a connection ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ConnectionError {
     /// The connection ended as QUIC connections do: one side closed it, it
@@ -17,6 +22,21 @@ pub enum ConnectionError {
     /// [`Endpoint::close`](crate::Endpoint::close), and dropping every
     /// handle.
     Lost(Lost),
+    /// TLS failed on this side, for example because it does not trust the
+    /// certificate of the peer.
+    ///
+    /// If TLS fails on the other side, this side gets
+    /// [`ClosedByPeer`](Lost::ClosedByPeer) with the
+    /// [alert](bluequic_core::TransportErrorCode::alert) instead. What QUIC
+    /// itself finds wrong with a handshake, such as missing transport
+    /// parameters, is [`Lost`](Self::Lost), even if its code is an alert.
+    #[cfg(feature = "tls")]
+    Tls {
+        /// What the peer is told.
+        error: bluequic_core::TransportError,
+        /// What happened, with details that the peer does not get.
+        reason: Arc<browntls::Error>,
+    },
     /// The endpoint's task ended: its socket failed or its runtime shut
     /// down.
     EndpointStopped,
@@ -29,9 +49,30 @@ impl fmt::Display for ConnectionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Lost(err) => err.fmt(f),
+            #[cfg(feature = "tls")]
+            Self::Tls { error, reason } => write!(f, "{}: {reason}", error.code),
             Self::EndpointStopped => f.write_str("the endpoint stopped"),
             Self::TaskFailed => f.write_str("the connection's task failed"),
         }
+    }
+}
+
+impl ConnectionError {
+    /// The error for `lost`, which ended the connection of `session`.
+    #[cfg_attr(not(feature = "tls"), allow(unused_variables))]
+    pub(crate) fn new(lost: Lost, session: &dyn Session) -> Self {
+        #[cfg(feature = "tls")]
+        if let Lost::Transport(error) = &lost {
+            let session: &dyn Any = session;
+            let session = session.downcast_ref::<TlsSession>();
+            if let Some(reason) = session.and_then(TlsSession::tls_error) {
+                return Self::Tls {
+                    error: error.clone(),
+                    reason: Arc::new(reason.clone()),
+                };
+            }
+        }
+        Self::Lost(lost)
     }
 }
 
@@ -39,7 +80,9 @@ impl std::error::Error for ConnectionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Lost(err) => Some(err),
-            _ => None,
+            #[cfg(feature = "tls")]
+            Self::Tls { reason, .. } => Some(&**reason),
+            Self::EndpointStopped | Self::TaskFailed => None,
         }
     }
 }
@@ -51,7 +94,7 @@ impl From<Lost> for ConnectionError {
 }
 
 /// Why nothing can be read from a stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ReadError {
     /// The peer abandoned the stream with this code. Data that was not read
@@ -66,7 +109,7 @@ pub enum ReadError {
 }
 
 /// Why nothing can be written to a stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum WriteError {
     /// The peer no longer reads the stream and gave this code.
@@ -160,5 +203,47 @@ impl std::error::Error for ConnectError {
             Self::EndpointStopped => None,
             Self::Refused(err) => Some(err),
         }
+    }
+}
+
+#[cfg(all(test, feature = "tls"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use bluequic_core::crypto::{ClientCrypto, EncryptionLevel};
+    use bluequic_core::{TransportError, TransportErrorCode, Version};
+    use bluequic_tls::ClientConfig;
+    use browntls::crypto::native;
+
+    use super::*;
+
+    #[test]
+    fn only_a_failure_of_tls_is_labelled_so() {
+        let provider = Arc::new(native::default_provider());
+        let mut config = browntls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&browntls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(browntls::RootCertStore::empty())
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"test/1".to_vec()];
+        let config = ClientConfig::new(Arc::new(config)).unwrap();
+        let mut session = config
+            .start_session(Version::V1, "localhost", Vec::new())
+            .unwrap();
+
+        // An alert that the transport raises on its own.
+        let missing = TransportError::new(TransportErrorCode::crypto(109), "none");
+        for lost in [Lost::Transport(missing), Lost::TimedOut] {
+            let error = ConnectionError::new(lost.clone(), &*session);
+            assert_eq!(error, ConnectionError::Lost(lost));
+        }
+
+        // A client gets no ClientHello.
+        let hello = [1, 0, 0, 0];
+        let error = session.read_handshake(EncryptionLevel::Initial, &hello);
+        let error = error.unwrap_err();
+        let labelled = ConnectionError::new(Lost::Transport(error.clone()), &*session);
+        assert!(matches!(labelled, ConnectionError::Tls { error: told, .. } if told == error));
+        let error = ConnectionError::new(Lost::TimedOut, &*session);
+        assert_eq!(error, ConnectionError::Lost(Lost::TimedOut));
     }
 }
