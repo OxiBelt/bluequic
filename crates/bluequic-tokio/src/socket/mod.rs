@@ -1,0 +1,216 @@
+//! The datagram layer under an endpoint.
+//!
+//! [`DatagramSocket`] is what an endpoint needs from its transport, and
+//! [`UdpSocket`] implements it for a Tokio UDP socket. On Linux it reads
+//! and writes the ECN field (RFC 9000 §13.4) and the local address of each
+//! datagram, sets the Don't Fragment bit (RFC 9000 §14) and uses segmentation
+//! offload in both directions. On other systems it moves payloads and
+//! addresses only: received datagrams then report no ECN field and no local
+//! address, and [`DatagramSocket::may_fragment`] tells the transport not to
+//! probe for a larger path MTU.
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use bluequic_core::{EcnCodepoint, Transmit};
+use tokio::io::Interest;
+
+#[cfg(not(target_os = "linux"))]
+#[path = "fallback.rs"]
+mod imp;
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod imp;
+
+/// The largest payload of an ordinary UDP datagram, and the size a receive
+/// buffer needs so that no datagram or coalesced batch is cut short.
+pub const MAX_UDP_PAYLOAD: usize = 65_535;
+
+/// What a receive put into the buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Received {
+    /// The sender. An IPv4-mapped IPv6 address is reported as IPv4.
+    pub remote: SocketAddr,
+    /// The local address the datagrams were sent to, where the system
+    /// reports it.
+    pub local_ip: Option<IpAddr>,
+    /// The ECN codepoint of the datagrams, where the system reports it.
+    pub ecn: Option<EcnCodepoint>,
+    /// The number of bytes received.
+    pub len: usize,
+    /// The size of each datagram except the last, which may be shorter.
+    /// Equal to `len` when one datagram was received.
+    pub stride: usize,
+}
+
+/// A future that resolves once a send is worth trying again.
+pub type Writable = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+/// The datagram transport of an endpoint.
+///
+/// One task receives and any number of tasks send. An implementation other
+/// than [`UdpSocket`] can carry QUIC over another datagram service, or drop
+/// and reorder datagrams in a test.
+pub trait DatagramSocket: fmt::Debug + Send + Sync + 'static {
+    /// Sends the first [`Transmit::size`] bytes of `buf` as `transmit` says,
+    /// without waiting, or fails with [`io::ErrorKind::WouldBlock`].
+    ///
+    /// Success means that the system took the datagrams, not that they
+    /// arrive. Any other error concerns these datagrams alone, and part of
+    /// them may have been sent.
+    fn try_send(&self, transmit: &Transmit, buf: &[u8]) -> io::Result<()>;
+
+    /// Waits until [`try_send`](Self::try_send) may succeed again. Each
+    /// future has its own wakeup, so several tasks can wait at once.
+    fn writable(self: Arc<Self>) -> Writable;
+
+    /// Receives one datagram, or a batch of equal size from one sender.
+    ///
+    /// Only the last task to call this is woken. `buf` should hold
+    /// [`MAX_UDP_PAYLOAD`] bytes; a datagram that does not fit is discarded.
+    fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<Received>>;
+
+    /// The address the socket is bound to.
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+
+    /// The most datagrams one [`Transmit`] may hold at present. Together they
+    /// must still fit into one UDP payload.
+    fn max_segments(&self) -> usize {
+        1
+    }
+
+    /// Whether the network may fragment what this socket sends, in which
+    /// case path MTU discovery would measure nothing.
+    fn may_fragment(&self) -> bool {
+        true
+    }
+}
+
+/// A [`DatagramSocket`] over a Tokio UDP socket.
+#[derive(Debug)]
+pub struct UdpSocket {
+    io: tokio::net::UdpSocket,
+    ipv6: bool,
+    state: imp::State,
+}
+
+impl UdpSocket {
+    /// Binds a socket to `addr`.
+    ///
+    /// Fails outside a Tokio runtime with I/O enabled.
+    pub fn bind(addr: SocketAddr) -> io::Result<Self> {
+        Self::from_std(std::net::UdpSocket::bind(addr)?)
+    }
+
+    /// Takes over a bound, unconnected socket, for options that
+    /// [`bind`](Self::bind) does not set (a dual-stack socket, buffer sizes).
+    ///
+    /// Fails outside a Tokio runtime with I/O enabled.
+    pub fn from_std(socket: std::net::UdpSocket) -> io::Result<Self> {
+        // `UdpSocket::from_std` panics without a runtime.
+        tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+        socket.set_nonblocking(true)?;
+        Self::new(tokio::net::UdpSocket::from_std(socket)?)
+    }
+
+    /// Takes over a bound, unconnected Tokio socket.
+    pub fn new(io: tokio::net::UdpSocket) -> io::Result<Self> {
+        let ipv6 = io.local_addr()?.is_ipv6();
+        let state = imp::State::new(&io, ipv6)?;
+        Ok(Self { io, ipv6, state })
+    }
+}
+
+impl DatagramSocket for UdpSocket {
+    fn try_send(&self, transmit: &Transmit, buf: &[u8]) -> io::Result<()> {
+        let contents = buf.get(..transmit.size).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the buffer is shorter than the datagrams to send",
+            )
+        })?;
+        let mut transmit = *transmit;
+        transmit.destination = to_family(transmit.destination, self.ipv6);
+        self.io.try_io(Interest::WRITABLE, || {
+            self.state.send(&self.io, &transmit, contents)
+        })
+    }
+
+    fn writable(self: Arc<Self>) -> Writable {
+        Box::pin(async move { self.io.writable().await })
+    }
+
+    fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<Received>> {
+        loop {
+            match self.io.poll_recv_ready(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Pending,
+            }
+            let received = self
+                .io
+                .try_io(Interest::READABLE, || self.state.recv(&self.io, &mut *buf));
+            match received {
+                Ok(Some(received)) => return Poll::Ready(Ok(received)),
+                // A datagram without a usable sender or cut short.
+                Ok(None) => {}
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) if is_peer_error(&err) => {}
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.io.local_addr()
+    }
+
+    fn max_segments(&self) -> usize {
+        self.state.max_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.state.may_fragment()
+    }
+}
+
+/// Whether a receive error reports an earlier send that some host refused.
+/// An unauthenticated ICMP message causes it, so it must not end the
+/// endpoint (RFC 9000 §14.2.1).
+fn is_peer_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::Interrupted
+    )
+}
+
+/// An IPv6 socket reaches IPv4 destinations through mapped addresses.
+fn to_family(addr: SocketAddr, ipv6: bool) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) if ipv6 => {
+            SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0).into()
+        }
+        other => other,
+    }
+}
+
+/// Undoes [`to_family`], so that one host has one address. The scope of a
+/// link-local address is kept.
+fn canonical(addr: SocketAddr) -> SocketAddr {
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => SocketAddr::new(ip.into(), addr.port()),
+        IpAddr::V6(_) => addr,
+    }
+}
+
+#[cfg(test)]
+mod tests;

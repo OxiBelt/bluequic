@@ -151,6 +151,28 @@ The items here do not exist yet; names may change when they are implemented.
   streams available, and connection lost.
 - Stream reads and writes return at once and report that they would block.
 
+## The Tokio I/O layer
+
+`bluequic_tokio::socket` is the datagram layer. `DatagramSocket` is the trait an
+endpoint sends and receives through; a test or another datagram service can
+implement it. `UdpSocket` implements it for Tokio's socket.
+
+| | Linux | Other systems |
+|---|---|---|
+| ECN field (RFC 9000 §13.4) | Read and set for each datagram | Not available: received datagrams report none, sent ones are Not-ECT |
+| Local address of a datagram | Read and set | Not available |
+| Don't Fragment (RFC 9000 §14) | Set | Not set; `may_fragment` tells the transport not to probe the path MTU |
+| Segmentation offload | Both directions; sending falls back to single datagrams where the device refuses it | None |
+
+CI runs on Linux only. Three rules hold for every implementation:
+
+- A send error other than `WouldBlock` concerns the datagrams sent, not the
+  endpoint. The transport's loss detection handles them as lost.
+- Errors that an ICMP message can cause never end the endpoint, because anyone
+  can forge one.
+- An IPv4 peer has an IPv4 address, also on a dual-stack IPv6 socket, so one
+  peer has one address.
+
 ## Standards baseline
 
 Where two RFCs conflict, the most recent one applies. Verified RFC errata, as
@@ -184,4 +206,5 @@ contradiction.
 | browntls session, reset tokens and address validation tokens | Implemented; no connection uses them yet |
 | Certificate compression (RFC 8879) with titanium-press | Not implemented |
 | Endpoint and connection | Not implemented |
+| Tokio datagram sockets | Implemented |
 | Tokio endpoints, TLS I/O | Not implemented |

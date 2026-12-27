@@ -3,9 +3,8 @@
 ## Current baseline
 
 The only Cargo graph is the root workspace and committed `Cargo.lock`.
-`bluequic-tls` depends on [browntls](#browntls), the only external dependency.
-Rust 1.101.0 is both the minimum supported compiler and pinned development/CI
-toolchain. Keep version changes explicit and qualify them
+[Dependencies](#dependencies) lists the external crates. Rust 1.101.0 is both the
+minimum supported compiler and pinned development/CI toolchain. Keep version changes explicit and qualify them
 with the documented checks. Dependabot checks Cargo and GitHub Actions weekly.
 
 CI uses native x86-64, aarch64, and riscv64 Linux runners. This does not
@@ -22,17 +21,26 @@ Tool downloads are version-pinned and checksum-verified. Actions use immutable
 commit pins. Review pins and checksums together during updates. actionlint is
 upstream 1.7.12; a fork with the same executable name is not equivalent evidence.
 
-## Adding dependencies and implementation
+## Dependencies
 
-Inventory every new manifest, lockfile, vendored source, native dependency, build
-script and feature. Review provenance, licenses, maintenance, unsafe code, and
-security effects for direct and transitive dependencies. Define cargo-audit,
-cargo-deny and cargo-vet admission with real evidence before introducing runtime
-dependencies; never fabricate audits or use wildcard exemptions. Exceptions need
-an exact scope, owner, justification, tracking issue, and expiry.
+`deny.toml` is the admission policy, and CI checks it with cargo-deny: advisories
+(the RustSec database that cargo-audit reads), licenses, sources, and bans. No
+cargo-vet audits exist.
 
-Add fuzzing, interoperability, and relevant platform checks with the
-implemented surfaces.
+| Crate | Used by | Why |
+|---|---|---|
+| `browntls` | `bluequic-tls` | [TLS](#browntls). |
+| `tokio` | `bluequic-tokio` | The runtime this crate is for. Its floor is the LTS line that browntls uses. |
+| `nix` | `bluequic-tokio`, Linux only | Safe `sendmsg` and `recvmsg` with control messages: the ECN field, the local address and segmentation offload. The alternative is `unsafe` code of our own. |
+| `rustix` | `bluequic-tokio`, Linux only | Safe access to `IP_MTU_DISCOVER`, which sets the Don't Fragment bit and which neither `nix` nor `socket2` offers. |
+
+`tokio`, `nix` and `rustix` contain `unsafe` code. On Linux they bring in
+`libc`, `mio`, `socket2`, `bitflags`, `cfg-if`, `memoffset`, `linux-raw-sys` and
+`pin-project-lite`, and to build them `cfg_aliases` and `autocfg`. `nix`,
+`rustix`, `libc` and `memoffset` have build scripts. Other systems add `errno`,
+`wasi`, `windows-sys` and `windows-link`; the tests add `tokio-macros` with
+`proc-macro2`, `quote`, `syn` and `unicode-ident`. `Cargo.lock` is the full
+list.
 
 ### browntls
 
@@ -50,6 +58,18 @@ Besides Apache-2.0, MIT and Unicode-3.0, the graph with all features has crates
 under BSD-3-Clause (`curve25519-dalek`, `ed25519-dalek`, `subtle`, `x25519-dalek`),
 MIT-0 (`borrow-or-share`) and ISC (`ring`, `untrusted`). `Cargo.lock` is the full
 list.
+
+## Adding dependencies and implementation
+
+Inventory every new manifest, lockfile, vendored source, native dependency, build
+script and feature. Review provenance, licenses, maintenance, unsafe code, and
+security effects for direct and transitive dependencies. Define cargo-audit,
+cargo-deny and cargo-vet admission with real evidence before introducing runtime
+dependencies; never fabricate audits or use wildcard exemptions. Exceptions need
+an exact scope, owner, justification, tracking issue, and expiry.
+
+Add fuzzing, interoperability, and relevant platform checks with the
+implemented surfaces.
 
 ## Release prerequisites
 
