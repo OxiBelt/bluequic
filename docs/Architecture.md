@@ -49,6 +49,7 @@ to the facade in the change that adds it to one of those crates;
 | `alloc` | `bluequic-core`, `bluequic-tls` | Gates nothing: `alloc` is always used |
 | `tls` (default) | facade, `bluequic-tokio` | `bluequic::tls`, and the I/O crate's `tls` module |
 | `tokio` | facade | `bluequic::tokio` |
+| `ocsp` | `bluequic-tokio` | Certificate status lookups through an HTTP callback of the application; turns on `tls` and, in the facade, `tokio` |
 | `native` (default) | `bluequic-tls` | browntls's own cryptography provider |
 | `rustcrypto` | `bluequic-tls` | browntls's provider backed by the RustCrypto crates |
 | `logging` (default) | `bluequic-tls` | Log messages of browntls |
@@ -131,6 +132,25 @@ packets, an application protocol, and a permitted 0-RTT limit.
   which servers behind one address share. Every address validation token has a
   key of its own, from a random 256-bit salt.
 
+## Certificate status lookups
+
+`bluequic_tokio::tls::revocation` answers the queries that stop a session. Each
+connection has a `RevocationAnswers`, which the connection's task polls next to
+its socket and timers. It spawns no task. The lookup ends when the session no
+longer has the query, at the lookup's deadline, or when the `RevocationAnswers`
+is dropped.
+
+- **Lookups** are made by the `RevocationFetcher` of `browntls-tokio`, behind the
+  `ocsp` feature. The application makes the HTTP request and decides which
+  responder may be asked, because the peer's certificate names the URLs.
+- **Without a fetcher** a query is answered as unavailable at once.
+- **The verdict** is the verifier's in every case. If it refuses, the connection
+  closes with CRYPTO_ERROR.
+
+browntls-tokio has no public call to drop a refused response from the fetcher's
+cache. Until its cache time ends (60 seconds by default), other connections that
+ask for the same certificate get it again and are refused too.
+
 ## The planned transport interface
 
 The items here do not exist yet; names may change when they are implemented.
@@ -210,4 +230,5 @@ contradiction.
 | Certificate compression (RFC 8879) with titanium-press | Not implemented |
 | Endpoint and connection | Not implemented |
 | Tokio datagram sockets | Implemented |
-| Tokio endpoints, TLS I/O | Not implemented |
+| Certificate status lookups (`ocsp`) | Implemented; no connection uses them yet |
+| Tokio endpoints and the rest of TLS I/O | Not implemented |
