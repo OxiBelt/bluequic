@@ -11,7 +11,7 @@
 //! bytes and returns handshake bytes and keys. The transport does what
 //! RFC 9001 assigns to QUIC: it orders and retransmits CRYPTO data, chooses
 //! which packets carry which [`EncryptionLevel`], numbers packets, and
-//! discards keys.
+//! discards keys. [`PacketProtection`] is the part of it that holds the keys.
 //!
 //! # A handshake
 //!
@@ -46,11 +46,13 @@ use crate::error::TransportError;
 use crate::types::{Side, Version};
 
 mod keys;
+mod protection;
 
 pub use keys::{
     DirectionalKeys, HeaderKey, KeyChange, KeyUpdate, Keys, PacketKey, PacketKeys, SAMPLE_LEN,
     TAG_LEN,
 };
+pub use protection::{OpenError, OpenedPacket, PacketProtection, SealError, UnprotectedHeader};
 
 /// The keys that protect a packet (RFC 9001 §2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

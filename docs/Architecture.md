@@ -70,7 +70,7 @@ module documentation gives the order of the calls.
 The work divides as follows:
 
 - **TLS** (`bluequic-tls`): everything that names browntls.
-- **Packet protection state** (`bluequic_core::crypto`): which keys exist, key
+- **Packet protection state** (`crypto::PacketProtection`): which keys exist, key
   phases and updates, AEAD usage limits and key discard. It is written against
   the traits, not against browntls. Opening a packet has two steps: removing
   header protection, then the AEAD, because the transport must recover the
@@ -136,6 +136,7 @@ contradiction.
 | Packets, frames, transport parameters | Not implemented |
 | Streams, flow control, connection IDs | Not implemented |
 | Loss detection and congestion control | Not implemented |
-| Packet protection state, browntls session | Not implemented |
+| Packet protection state (`PacketProtection`) | Implemented; no connection uses it yet |
+| browntls session | Not implemented |
 | Endpoint and connection | Not implemented |
 | Tokio endpoints, TLS I/O | Not implemented |
