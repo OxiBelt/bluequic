@@ -21,8 +21,8 @@
 //! * [`TransportParameters`]: what each endpoint declares in the handshake
 //!   (RFC 9000 §18).
 //!
-//! Loss recovery and connections are not implemented yet, so nothing uses the
-//! state of streams and connection IDs that exists.
+//! Connections are not implemented yet, so nothing uses the state of streams,
+//! connection IDs and loss recovery that exists.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -44,6 +44,8 @@ mod frame;
 mod packet;
 #[allow(dead_code, reason = "the connection will use it")]
 mod range_set;
+#[allow(dead_code, unused_imports, reason = "the connection will use it")]
+mod recovery;
 #[allow(dead_code, unused_imports, reason = "the connection will use it")]
 mod streams;
 #[cfg(feature = "testing")]
