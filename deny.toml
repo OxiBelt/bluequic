@@ -1,0 +1,40 @@
+# cargo-deny policy (https://embarkstudios.github.io/cargo-deny/), after the
+# one of browntls. Exceptions must be exact, justified and time-bounded
+# (CONTRIBUTING.md).
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# Report unmaintained crates anywhere in the graph, not only direct
+# dependencies of workspace crates.
+unmaintained = "all"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+  "Apache-2.0",
+  # The RustCrypto provider of browntls (feature `rustcrypto`).
+  "BSD-3-Clause",
+  # `ring`, which signs the certificates of the tests.
+  "ISC",
+  "MIT",
+  # MIT without the notice condition: a dependency of browntls's URI parser.
+  "MIT-0",
+  "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
