@@ -2,9 +2,9 @@
 
 ## Project Structure & Module Organization
 
-qquic is an independent Rust QUIC library project with planned browntls TLS
+bluequic is an independent Rust QUIC library project with planned browntls TLS
 integration. The compiling scaffold has no transport implementation or public API.
-`crates/qquic/` holds the library; `docs/` holds roadmap and maintenance guidance;
+`crates/bluequic/` holds the library; `docs/` holds roadmap and maintenance guidance;
 `tests/scripts/` contains repository checks and their Python regression tests;
 `scripts/ci/` contains toolchain setup; `.github/` contains workflows and templates.
 No runtime assets exist yet. Add protocol tests alongside future implementation.

@@ -1,10 +1,10 @@
-# qquic
+# bluequic
 
 An independent Rust QUIC library project with planned
 [browntls](https://github.com/OxiBelt/browntls) TLS integration.
 
 This repository is a compiling foundation, not a QUIC implementation. The single
-`crates/qquic` library has no protocol APIs, external dependencies, or transport
+`crates/bluequic` library has no protocol APIs, external dependencies, or transport
 functionality. Architecture, asynchronous runtime, supported deployment platforms,
 and TLS integration interfaces remain to be designed. There are no releases,
 stable API guarantees, audits, or production-readiness claims.

@@ -1,6 +1,6 @@
 ---
 name: subagent-delegation
-description: Delegate bounded qquic engineering work to suitable available GPT or Claude workers when parallel investigation, isolated implementation, or independent review improves confidence or efficiency. Keep trivial and tightly coupled work local.
+description: Delegate bounded bluequic engineering work to suitable available GPT or Claude workers when parallel investigation, isolated implementation, or independent review improves confidence or efficiency. Keep trivial and tightly coupled work local.
 ---
 
 # Subagent delegation
@@ -156,5 +156,5 @@ routing, shared GPT/Claude use, permitted models, mandatory sensitive-change
 review, and TLS/PKI/backend-specific evidence. Licensed under
 [Apache-2.0](../../../LICENSE).
 
-Further adapted for qquic from browntls revision
+Further adapted for bluequic from browntls revision
 `e04e51cffc22ba17ffd03a78a3b59b9f93e78ea2`: QUIC orientation and transport-state review.

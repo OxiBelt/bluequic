@@ -1,13 +1,13 @@
 ---
 name: Bug report
-about: Report a non-security defect in qquic
+about: Report a non-security defect in bluequic
 title: ''
 labels: ''
 assignees: ''
 ---
 
 Do not post undisclosed vulnerabilities here. Use
-[private vulnerability reporting](https://github.com/OxiBelt/qquic/security/advisories/new).
+[private vulnerability reporting](https://github.com/OxiBelt/bluequic/security/advisories/new).
 
 ## Problem
 
