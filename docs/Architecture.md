@@ -148,6 +148,8 @@ is dropped.
 - **Without a fetcher** a query is answered as unavailable at once.
 - **The verdict** is the verifier's in every case. If it refuses, the connection
   closes with CRYPTO_ERROR.
+- **Resumption.** A browntls client whose verifier checks the status resumes no
+  session, so it sends no 0-RTT data either.
 
 browntls-tokio has no public call to drop a refused response from the fetcher's
 cache. Until its cache time ends (60 seconds by default), other connections that
@@ -218,7 +220,9 @@ lock that nobody holds while waiting.
   `ZeroRttRejected`, and their handles cannot reach new streams with the same
   IDs.
 - **TLS.** A `SessionDriver` answers what a session waits for. With the `tls`
-  feature the default one is `RevocationAnswers`.
+  feature the default one is `RevocationAnswers`, `Connection::with_tls` reads
+  what TLS negotiated, and a failure of TLS on this side is a
+  `ConnectionError::Tls` with the browntls error. The peer gets only the alert.
 
 An endpoint keeps the socket it started with. It follows peers that move, but
 offers no call to move its own connections to another socket, and it receives
@@ -285,4 +289,5 @@ contradiction.
 | Tokio datagram sockets | Implemented |
 | Tokio endpoints, connections and streams | Implemented; tested on a simulated network and on loopback, there also by hand against quinn 0.11 |
 | Certificate status lookups (`ocsp`) | Implemented |
-| The rest of TLS I/O | Not implemented |
+| TLS failures and session data in `bluequic-tokio` | Implemented |
+| Choosing a server's TLS configuration by ClientHello | Not implemented |

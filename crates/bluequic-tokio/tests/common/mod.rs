@@ -71,7 +71,8 @@ impl ServerCertVerifier for Asking {
     }
 
     fn revocation_enabled(&self) -> bool {
-        true
+        // TLS resumes no session with this on.
+        self.queries > 0
     }
 
     fn verify_tls12_signature(
@@ -97,7 +98,8 @@ impl ServerCertVerifier for Asking {
     }
 }
 
-/// Configurations with a certificate for `localhost` of their own.
+/// Configurations with a certificate for `localhost` of their own, whose tickets
+/// allow 0-RTT.
 pub(crate) fn configs(queries: u8) -> (ClientConfig, ServerConfig) {
     let ca_key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -131,6 +133,7 @@ pub(crate) fn configs(queries: u8) -> (ClientConfig, ServerConfig) {
         .dangerous()
         .set_certificate_verifier(Arc::new(verifier));
     client.alpn_protocols = vec![b"test/1".to_vec()];
+    client.enable_early_data = true;
 
     let mut server = browntls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&version::TLS13])
@@ -142,6 +145,7 @@ pub(crate) fn configs(queries: u8) -> (ClientConfig, ServerConfig) {
         )
         .unwrap();
     server.alpn_protocols = vec![b"test/1".to_vec()];
+    server.max_early_data_size = u32::MAX;
     (
         ClientConfig::new(Arc::new(client)).unwrap(),
         ServerConfig::new(Arc::new(server)).unwrap(),

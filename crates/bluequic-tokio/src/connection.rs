@@ -208,7 +208,10 @@ impl Shared {
                 state.tokens.push_back(token);
                 self.token.notify_waiters();
             }
-            Event::Lost(error) => self.end(state, error.into()),
+            Event::Lost(error) => {
+                let error = ConnectionError::new(error, state.transport.session());
+                self.end(state, error);
+            }
             _ => {}
         }
     }
@@ -444,8 +447,8 @@ impl Connection {
         self.0.0.lock().connected
     }
 
-    /// Reads from the TLS session, for example the application protocol or
-    /// the peer's certificates.
+    /// Reads from the TLS session, for example the application protocol. With
+    /// the `tls` feature, `with_tls` gives access to all of it.
     ///
     /// The connection stands still meanwhile, so `read` must not block or
     /// use this connection.
