@@ -1,12 +1,39 @@
 [package]
 name = "bluequic"
-description = "Foundation for an independent QUIC library with planned browntls integration"
+description = "An independent QUIC library with browntls as its TLS implementation"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+# The library holds no code of its own: it re-exports `bluequic-core` and, by
+# feature, `bluequic-tls` (`bluequic::tls`) and `bluequic-tokio`
+# (`bluequic::tokio`). Every feature below turns on the feature of the same
+# name in the crates that have it; `tests/scripts/check_facade_features.py`
+# keeps the tables in step.
+[features]
+# QUIC cannot run without a cryptographic handshake (RFC 9000 §7), so the TLS
+# session is on by default. Turn it off to supply another one.
+default = ["std", "tls"]
+
+# The browntls session: `bluequic::tls` (`bluequic-tls`).
+tls = ["dep:bluequic-tls", "bluequic-tokio?/tls"]
+# Asynchronous endpoints for Tokio: `bluequic::tokio` (`bluequic-tokio`).
+tokio = ["std", "dep:bluequic-tokio"]
+
+# Features of the crates behind the facade.
+std = ["alloc", "bluequic-core/std", "bluequic-tls?/std"]
+alloc = ["bluequic-core/alloc", "bluequic-tls?/alloc"]
+
+[dependencies]
+bluequic-core = { workspace = true }
+bluequic-tls = { workspace = true, optional = true }
+bluequic-tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+bluequic-core = { workspace = true }
 
 [lints]
 workspace = true

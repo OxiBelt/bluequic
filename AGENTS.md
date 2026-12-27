@@ -3,11 +3,19 @@
 ## Project Structure & Module Organization
 
 bluequic is an independent Rust QUIC library project with planned browntls TLS
-integration. The compiling scaffold has no transport implementation or public API.
-`crates/bluequic/` holds the library; `docs/` holds roadmap and maintenance guidance;
+integration, under construction. [Architecture](docs/Architecture.md) describes the
+design and lists what is implemented. Current layout:
+
+- `crates/bluequic-core/`: the Sans-IO transport (`no_std` with `alloc`) and the
+  `crypto` traits that TLS plugs into. It has no dependencies.
+- `crates/bluequic-tls/`: the browntls session behind those traits, Sans-IO.
+- `crates/bluequic-tokio/`: Tokio endpoints; its `tls` module is the TLS I/O.
+- `crates/bluequic/`: the facade applications depend on; it holds no code.
+
+`docs/` holds architecture, roadmap and maintenance guidance;
 `tests/scripts/` contains repository checks and their Python regression tests;
 `scripts/ci/` contains toolchain setup; `.github/` contains workflows and templates.
-No runtime assets exist yet. Add protocol tests alongside future implementation.
+No runtime assets exist yet. Add protocol tests alongside the implementation.
 
 ## Build, Test, and Development Commands
 
@@ -21,7 +29,7 @@ cargo test --workspace --all-features --locked
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked
 ```
 
-These build, format-check, lint, test, and document the scaffold. Nothing is
+These build, format-check, lint, test, and document the workspace. Nothing is
 executable yet. See [CONTRIBUTING.md](CONTRIBUTING.md#local-checks) for Python,
 Markdown, module-size, whitespace, and pinned actionlint checks.
 
@@ -34,10 +42,11 @@ and TOML. Use `snake_case` modules/functions, `UpperCamelCase` types, and
 
 ## Testing Guidelines
 
-Rust uses Cargo's test harness; currently it has zero tests. Python checks use
-`unittest` with `test_*.py` names. Add descriptive regression and negative tests
-for implemented behavior. No numerical coverage target exists. Passing scaffold
-CI does not establish QUIC correctness.
+Rust uses Cargo's test harness. Python checks use `unittest` with `test_*.py`
+names. Add descriptive regression and negative tests for implemented behavior;
+the `testing` feature of `bluequic-core` has a TLS session without security for
+them. No numerical coverage target exists. Passing CI does not establish QUIC
+correctness.
 
 ## Commit & Pull Request Guidelines
 

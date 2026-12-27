@@ -1,13 +1,14 @@
 # Contributing to bluequic
 
 bluequic is an independent Rust QUIC library project with planned browntls TLS
-integration. It currently contains one empty library, no external dependencies,
-and no stable API or support commitment. This document governs contribution
+integration. It is under construction, with no external dependencies and no
+stable API or support commitment. This document governs contribution
 workflow; [AGENTS.md](AGENTS.md) provides concise orientation.
 
 ## Repository layout
 
-Rust code lives in `crates/bluequic/`, design and maintenance guidance in `docs/`,
+Rust code lives in `crates/` ([Architecture](docs/Architecture.md) says what goes
+into which crate), design and maintenance guidance in `docs/`,
 repository checkers and their regression tests in `tests/scripts/`, CI helpers
 in `scripts/ci/`, and automation and templates in `.github/`. The canonical
 [delegation skill](.agents/skills/subagent-delegation/SKILL.md) lives in
@@ -37,11 +38,13 @@ Run from the root with Rust 1.101.0, Python 3.10+, Git, and upstream
 cargo build --workspace --all-targets --all-features --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy -p bluequic --no-default-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked
 python3 -B -m unittest discover -s tests/scripts -p 'test_*.py'
 python3 -B tests/scripts/check_markdown_links.py --repo-root .
 python3 -B tests/scripts/check_rust_line_count.py --repo-root .
+python3 -B tests/scripts/check_facade_features.py --repo-root .
 actionlint -shellcheck= -pyflakes=
 git diff --check
 git diff --cached --check
@@ -58,11 +61,10 @@ pyflakes integrations are disabled for reproducibility.
 Every tracked Rust file is limited to 1,000 lines, counting comments, blanks,
 tests, and generated content without exceptions. CI enforces this separately.
 
-Rust uses Cargo's test harness and currently runs zero tests. Python uses
-`unittest` and `test_*.py` filenames. Add descriptive regression and negative
-tests alongside future behavior, using crate-local integration tests where
+Rust uses Cargo's test harness. Python uses `unittest` and `test_*.py` filenames. Add descriptive regression and negative
+tests alongside new behavior, using crate-local integration tests where
 appropriate. No numerical coverage threshold is established. Passing maintenance
-or empty-crate checks is not evidence of QUIC correctness.
+or build checks is not evidence of QUIC correctness.
 
 ## Style
 

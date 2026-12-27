@@ -1,0 +1,188 @@
+//! A handshake and packet protection without any security, for tests.
+//!
+//! [`TestCrypto`] implements every trait of [`crypto`](crate::crypto) so that
+//! the transport and the I/O layers can be tested without a TLS library. The
+//! handshake is three cleartext messages in the shape of a TLS 1.3 one, and
+//! the "AEAD" leaves the payload readable and appends a checksum. The checksum
+//! covers the key, the packet number, the header and the payload, so a packet
+//! opened with the wrong one of these fails as it would with a real AEAD.
+//!
+//! **Never use this module outside tests.** Anyone can forge its packets.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::cid::{ConnectionId, ResetToken};
+use crate::crypto::{
+    AddressTokenKey, ClientCrypto, CryptoError, InitialCrypto, Keys, RandomSource, ResetTokenKey,
+    ServerCrypto, Session, TAG_LEN,
+};
+use crate::types::{Side, Version};
+
+mod keys;
+mod session;
+
+use keys::{checksum, keys};
+pub use session::TestSession;
+
+/// The length of the nonce in front of a sealed address token.
+const NONCE_LEN: usize = 8;
+
+/// The test implementation of the traits of [`crypto`](crate::crypto).
+///
+/// Its randomness is a counter-based generator with a fixed seed, so a test
+/// that uses one instance from one thread is reproducible.
+#[derive(Debug)]
+pub struct TestCrypto {
+    alpn_protocols: Vec<Vec<u8>>,
+    seed: u64,
+    drawn: AtomicU64,
+}
+
+impl TestCrypto {
+    /// Creates an instance whose randomness and keys depend on `seed`.
+    pub fn new(seed: u64) -> Self {
+        Self {
+            alpn_protocols: Vec::new(),
+            seed,
+            drawn: AtomicU64::new(0),
+        }
+    }
+
+    /// Sets the application protocols, by descending preference.
+    ///
+    /// If either side has any, the handshake fails unless both share one.
+    #[must_use]
+    pub fn with_alpn_protocols<P: AsRef<[u8]>>(mut self, protocols: &[P]) -> Self {
+        self.alpn_protocols = protocols.iter().map(|p| p.as_ref().to_vec()).collect();
+        self
+    }
+
+    fn session(
+        &self,
+        side: Side,
+        version: Version,
+        server_name: &str,
+        params: Vec<u8>,
+    ) -> Result<Box<dyn Session>, CryptoError> {
+        if version != Version::V1 {
+            return Err(CryptoError::UnsupportedVersion(version));
+        }
+        let alpn = self.alpn_protocols.clone();
+        Ok(Box::new(TestSession::new(side, server_name, params, alpn)))
+    }
+}
+
+impl InitialCrypto for TestCrypto {
+    fn initial_keys(
+        &self,
+        version: Version,
+        client_dst_cid: &ConnectionId,
+        side: Side,
+    ) -> Result<Keys, CryptoError> {
+        if version != Version::V1 {
+            return Err(CryptoError::UnsupportedVersion(version));
+        }
+        Ok(keys(
+            checksum(&[b"initial", client_dst_cid.as_slice()]),
+            side,
+        ))
+    }
+
+    fn retry_integrity_tag(
+        &self,
+        version: Version,
+        original_dst_cid: &ConnectionId,
+        retry: &[u8],
+    ) -> Result<[u8; TAG_LEN], CryptoError> {
+        if version != Version::V1 {
+            return Err(CryptoError::UnsupportedVersion(version));
+        }
+        Ok(checksum(&[b"retry", original_dst_cid.as_slice(), retry]))
+    }
+}
+
+impl ClientCrypto for TestCrypto {
+    fn start_session(
+        &self,
+        version: Version,
+        server_name: &str,
+        transport_parameters: Vec<u8>,
+    ) -> Result<Box<dyn Session>, CryptoError> {
+        if server_name.is_empty() {
+            return Err(CryptoError::InvalidServerName);
+        }
+        self.session(Side::Client, version, server_name, transport_parameters)
+    }
+}
+
+impl ServerCrypto for TestCrypto {
+    fn start_session(
+        &self,
+        version: Version,
+        transport_parameters: Vec<u8>,
+    ) -> Result<Box<dyn Session>, CryptoError> {
+        self.session(Side::Server, version, "", transport_parameters)
+    }
+}
+
+impl RandomSource for TestCrypto {
+    fn fill(&self, out: &mut [u8]) -> Result<(), CryptoError> {
+        for chunk in out.chunks_mut(TAG_LEN) {
+            let count = self.drawn.fetch_add(1, Ordering::Relaxed);
+            let block = checksum(&[b"random", &self.seed.to_be_bytes(), &count.to_be_bytes()]);
+            chunk.copy_from_slice(&block[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+impl ResetTokenKey for TestCrypto {
+    fn reset_token(&self, cid: &ConnectionId) -> ResetToken {
+        ResetToken::new(checksum(&[
+            b"reset",
+            &self.seed.to_be_bytes(),
+            cid.as_slice(),
+        ]))
+    }
+}
+
+impl AddressTokenKey for TestCrypto {
+    fn seal(
+        &self,
+        plaintext: &[u8],
+        associated_data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        let mut nonce = [0; NONCE_LEN];
+        self.fill(&mut nonce)?;
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(plaintext);
+        out.extend_from_slice(&self.token_tag(&nonce, plaintext, associated_data));
+        Ok(())
+    }
+
+    fn open(&self, sealed: &[u8], associated_data: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let (nonce, rest) = sealed
+            .split_at_checked(NONCE_LEN)
+            .ok_or(CryptoError::AuthenticationFailed)?;
+        let (plaintext, tag) = rest
+            .split_last_chunk::<TAG_LEN>()
+            .ok_or(CryptoError::AuthenticationFailed)?;
+        if *tag != self.token_tag(nonce, plaintext, associated_data) {
+            return Err(CryptoError::AuthenticationFailed);
+        }
+        Ok(plaintext.to_vec())
+    }
+}
+
+impl TestCrypto {
+    fn token_tag(&self, nonce: &[u8], plaintext: &[u8], associated_data: &[u8]) -> [u8; TAG_LEN] {
+        let seed = self.seed.to_be_bytes();
+        checksum(&[b"token", &seed, nonce, associated_data, plaintext])
+    }
+}
+
+#[cfg(test)]
+mod tests;

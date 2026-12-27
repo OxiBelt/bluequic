@@ -1,0 +1,87 @@
+//! Small types every part of the transport shares.
+
+use core::fmt;
+use core::ops::Not;
+
+/// Which end of the connection this endpoint is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Side {
+    /// The endpoint that sent the first Initial packet.
+    Client,
+    /// The endpoint that accepted the connection.
+    Server,
+}
+
+impl Side {
+    /// Whether this is the client.
+    pub const fn is_client(self) -> bool {
+        matches!(self, Self::Client)
+    }
+
+    /// Whether this is the server.
+    pub const fn is_server(self) -> bool {
+        matches!(self, Self::Server)
+    }
+}
+
+impl Not for Side {
+    type Output = Self;
+
+    fn not(self) -> Self {
+        match self {
+            Self::Client => Self::Server,
+            Self::Server => Self::Client,
+        }
+    }
+}
+
+/// A QUIC version number as the wire carries it (RFC 8999 §5.1).
+///
+/// Any 32-bit value can appear in a packet, so this is not an enum. The
+/// transport implements [`Version::V1`] only.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Version(pub u32);
+
+impl Version {
+    /// The value that marks a Version Negotiation packet (RFC 8999 §6).
+    pub const NEGOTIATION: Self = Self(0);
+    /// QUIC version 1 (RFC 9000 §15).
+    pub const V1: Self = Self(1);
+
+    /// Whether the transport implements this version.
+    pub const fn is_supported(self) -> bool {
+        self.0 == Self::V1.0
+    }
+
+    /// Whether the version is reserved to exercise version negotiation: the
+    /// pattern `0x?a?a?a?a` (RFC 9000 §15).
+    pub const fn is_reserved(self) -> bool {
+        self.0 & 0x0f0f_0f0f == 0x0a0a_0a0a
+    }
+}
+
+impl fmt::Debug for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Version({:#010x})", self.0)
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#010x}", self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_versions_match_the_pattern() {
+        assert!(Version(0x0a0a_0a0a).is_reserved());
+        assert!(Version(0x1a2a_3afa).is_reserved());
+        assert!(!Version::V1.is_reserved());
+        assert!(!Version::NEGOTIATION.is_reserved());
+        assert!(!Version(0x0a0a_0a0b).is_reserved());
+    }
+}

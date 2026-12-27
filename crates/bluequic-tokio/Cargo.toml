@@ -1,0 +1,24 @@
+[package]
+name = "bluequic-tokio"
+description = "Asynchronous QUIC endpoints for Tokio, built on bluequic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# The I/O side of the TLS session (`bluequic_tokio::tls`).
+tls = ["dep:bluequic-tls"]
+
+[dependencies]
+bluequic-core = { workspace = true, features = ["std"] }
+bluequic-tls = { workspace = true, optional = true, features = ["std"] }
+
+[dev-dependencies]
+bluequic-core = { workspace = true, features = ["std", "testing"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "bluequic-core"
+description = "The Sans-IO QUIC transport of bluequic, with a pluggable TLS session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["std"]
+std = ["alloc"]
+# The crate always uses `alloc`; the feature exists so that dependents can
+# name it, as in `browntls-core`. It gates nothing.
+alloc = []
+# A cleartext handshake and checksum "protection" for tests of the transport
+# and of the I/O layers without a TLS library. It provides no security, so
+# the facade does not offer it.
+testing = []
+
+[lints]
+workspace = true

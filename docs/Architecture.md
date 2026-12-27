@@ -1,0 +1,141 @@
+# Architecture
+
+This document describes the design of bluequic: a QUIC library in Rust with
+browntls as its TLS implementation. It follows the structure of
+[browntls](https://github.com/OxiBelt/browntls): a Sans-IO core with a mount
+point for its provider, an I/O crate on top, and a facade without code.
+[Status](#status) lists what exists.
+
+## Crates
+
+```text
+bluequic-core     the Sans-IO transport; no_std + alloc; no dependencies
+  crypto            (mount point of the TLS session and the packet keys)
+  testing           (a session without security; feature "testing")
+       ^
+       |
+bluequic-tls      the browntls session behind that mount point; Sans-IO
+       ^
+       | (feature "tls")
+bluequic-tokio    UDP sockets, timers and streams for Tokio over bluequic-core;
+                  its module tls is the I/O side of the TLS session
+       ^
+       | (features "tls", default, and "tokio"; bluequic-core always)
+bluequic          the crate applications depend on; no code of its own
+```
+
+| Crate | Standards | I/O |
+|---|---|---|
+| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, and the transport's part of RFC 9001 | None: time, randomness and datagrams come from the caller |
+| `bluequic-tls` | RFC 9001 and RFC 9846, through browntls | None |
+| `bluequic-tokio` | The I/O of the same standards | Sockets and timers at the root; files and network for TLS in `tls` |
+| `bluequic` | None of its own | None |
+
+All first-party code forbids `unsafe`. New transport code goes into
+`bluequic-core`, code that names browntls into `bluequic-tls`, and code that
+needs a runtime into `bluequic-tokio`. The facade changes only when one of them
+gains or loses a feature.
+
+## Features
+
+A feature of a crate behind the facade exists in the facade under the same
+name and turns on that feature in every crate that has it. A feature is added
+to the facade in the change that adds it to one of those crates;
+`tests/scripts/check_facade_features.py` checks this.
+
+| Feature | Crates | Effect |
+|---|---|---|
+| `std` (default) | all but `bluequic-tokio`, which needs `std` | Links the standard library |
+| `alloc` | `bluequic-core`, `bluequic-tls` | Gates nothing: `alloc` is always used |
+| `tls` (default) | facade, `bluequic-tokio` | `bluequic::tls`, and the I/O crate's `tls` module |
+| `tokio` | facade | `bluequic::tokio` |
+| `testing` | `bluequic-core` only | The session without security; the facade does not offer it |
+
+`tls` is a default because QUIC cannot run without a cryptographic handshake
+(RFC 9000 §7). An application with its own session turns the defaults off.
+
+## The TLS mount point
+
+`bluequic_core::crypto` holds the traits between the transport and TLS. Its
+module documentation gives the order of the calls.
+
+| Trait | Role |
+|---|---|
+| `InitialCrypto` | Initial keys and the Retry integrity tag |
+| `ClientCrypto`, `ServerCrypto` | A side's TLS configuration, which starts sessions |
+| `Session` | One TLS handshake: bytes in, bytes and keys out |
+| `PacketKey`, `HeaderKey`, `KeyUpdate` | Packet protection and later key phases |
+| `RandomSource`, `ResetTokenKey`, `AddressTokenKey` | The other cryptography the transport needs |
+
+The work divides as follows:
+
+- **TLS** (`bluequic-tls`): everything that names browntls.
+- **Packet protection state** (`bluequic_core::crypto`): which keys exist, key
+  phases and updates, AEAD usage limits and key discard. It is written against
+  the traits, not against browntls. Opening a packet has two steps: removing
+  header protection, then the AEAD, because the transport must recover the
+  full packet number in between.
+- **Transport**: header and frame codecs, packet numbers, ordering and
+  retransmission of CRYPTO data, the transport parameters codec, handshake
+  confirmation and all timers. The probe timeout that key discard needs is an
+  argument.
+
+A session may wait for an answer from outside, such as an OCSP response. The
+transport keeps receiving, acknowledging and running timers meanwhile. The I/O
+layer reaches the concrete session by downcasting (`Session` has `Any` as a
+supertrait), and the transport then asks it for output again although no
+CRYPTO data arrived. An error in that step closes the connection as one from
+`read_handshake` does.
+
+## The planned transport interface
+
+The items here do not exist yet; names may change when they are implemented.
+
+- `Endpoint` owns the connection IDs of all connections. It takes a datagram
+  with its time, remote address, local address and ECN codepoint, and returns
+  an event for an existing connection, a new connection attempt, a datagram to
+  send at once (Version Negotiation, Retry, stateless reset), or nothing.
+- `Connection` is one connection, `Send`, and independent of the endpoint. The
+  two exchange event values (connection IDs issued and retired, connection
+  drained), so a connection can run in a task of its own.
+- Time enters as `Instant` with every call. `poll_timeout` returns the next
+  deadline and `handle_timeout` acts on it.
+- `poll_transmit` fills the caller's buffer and returns a `Transmit`, which may
+  describe several datagrams of equal size for segmentation offload.
+- `poll` returns application events: handshake completed, handshake confirmed,
+  0-RTT rejected, streams opened, readable, writable, finished or stopped, more
+  streams available, and connection lost.
+- Stream reads and writes return at once and report that they would block.
+
+## Standards baseline
+
+Where two RFCs conflict, the most recent one applies. Verified RFC errata, as
+of 2026-12-27, apply too, as do errata held for an update where they resolve a
+contradiction.
+
+| Subject | Rule that applies |
+|---|---|
+| Version negotiation | RFC 9368, which updates RFC 8999: the `version_information` transport parameter and its downgrade checks. Version 1 is the only version implemented. |
+| TLS 1.3 | RFC 9846, which obsoletes RFC 8446, the version RFC 9001 cites. |
+| Sequence number of the first NEW_CONNECTION_ID | 2 if `preferred_address` was sent, otherwise 1 (RFC 9000 erratum 6811) |
+| Unreadable tokens | Only a token recognisable as a Retry token is an INVALID_TOKEN error; any other is ignored (RFC 9000 erratum 7861) |
+| CONNECTION_CLOSE and congestion control | Packets with only ACK and CONNECTION_CLOSE frames do not count as in flight (RFC 9000 erratum 8240) |
+| RETIRE_CONNECTION_ID | Permitted in 1-RTT packets only (RFC 9000 erratum 7365) |
+| Packet number length | `floor(min_bits / 8) + 1` bytes (RFC 9000 erratum 9281) |
+| Initial packets in small datagrams | Discarded, and the connection does not close (RFC 9000 erratum 9282) |
+| PATH_CHALLENGE floods | Queued responses are bounded (RFC 9000 erratum 8875) |
+| Skipping path validation | Only for addresses validated recently (RFC 9000 erratum 9283) |
+| RTT variance | Computed before `smoothed_rtt` changes (RFC 9002 erratum 7539) |
+| Loss timer selection | Spaces without a loss time do not take part (RFC 9002 erratum 9169) |
+
+## Status
+
+| Part | State |
+|---|---|
+| Crate layout, features, `crypto` traits, `testing` session | Implemented |
+| Packets, frames, transport parameters | Not implemented |
+| Streams, flow control, connection IDs | Not implemented |
+| Loss detection and congestion control | Not implemented |
+| Packet protection state, browntls session | Not implemented |
+| Endpoint and connection | Not implemented |
+| Tokio endpoints, TLS I/O | Not implemented |
