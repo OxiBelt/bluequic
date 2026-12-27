@@ -16,7 +16,8 @@
 //! A client resumes and sends 0-RTT data if its browntls configuration has
 //! `enable_early_data`, keeps its session store between connections and has a
 //! verifier that asks for no certificate status. The server's needs a
-//! `max_early_data_size` of `u32::MAX`. Then
+//! `max_early_data_size` of `u32::MAX` and, if it verifies clients, a verifier
+//! of that kind too. Then
 //! [`Connecting::into_early`](crate::Connecting::into_early) gives a connection
 //! that sends at once.
 

@@ -148,8 +148,8 @@ is dropped.
 - **Without a fetcher** a query is answered as unavailable at once.
 - **The verdict** is the verifier's in every case. If it refuses, the connection
   closes with CRYPTO_ERROR.
-- **Resumption.** A browntls client whose verifier checks the status resumes no
-  session, so it sends no 0-RTT data either.
+- **Resumption.** browntls resumes no session on a side whose verifier checks
+  the status, so there is no 0-RTT data either.
 
 browntls-tokio has no public call to drop a refused response from the fetcher's
 cache. Until its cache time ends (60 seconds by default), other connections that

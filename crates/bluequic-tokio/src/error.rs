@@ -27,7 +27,9 @@ pub enum ConnectionError {
     ///
     /// If TLS fails on the other side, this side gets
     /// [`ClosedByPeer`](Lost::ClosedByPeer) with the
-    /// [alert](bluequic_core::TransportErrorCode::alert) instead.
+    /// [alert](bluequic_core::TransportErrorCode::alert) instead. What QUIC
+    /// itself finds wrong with a handshake, such as missing transport
+    /// parameters, is [`Lost`](Self::Lost), even if its code is an alert.
     #[cfg(feature = "tls")]
     Tls {
         /// What the peer is told.
@@ -201,5 +203,47 @@ impl std::error::Error for ConnectError {
             Self::EndpointStopped => None,
             Self::Refused(err) => Some(err),
         }
+    }
+}
+
+#[cfg(all(test, feature = "tls"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use bluequic_core::crypto::{ClientCrypto, EncryptionLevel};
+    use bluequic_core::{TransportError, TransportErrorCode, Version};
+    use bluequic_tls::ClientConfig;
+    use browntls::crypto::native;
+
+    use super::*;
+
+    #[test]
+    fn only_a_failure_of_tls_is_labelled_so() {
+        let provider = Arc::new(native::default_provider());
+        let mut config = browntls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&browntls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(browntls::RootCertStore::empty())
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"test/1".to_vec()];
+        let config = ClientConfig::new(Arc::new(config)).unwrap();
+        let mut session = config
+            .start_session(Version::V1, "localhost", Vec::new())
+            .unwrap();
+
+        // An alert that the transport raises on its own.
+        let missing = TransportError::new(TransportErrorCode::crypto(109), "none");
+        for lost in [Lost::Transport(missing), Lost::TimedOut] {
+            let error = ConnectionError::new(lost.clone(), &*session);
+            assert_eq!(error, ConnectionError::Lost(lost));
+        }
+
+        // A client gets no ClientHello.
+        let hello = [1, 0, 0, 0];
+        let error = session.read_handshake(EncryptionLevel::Initial, &hello);
+        let error = error.unwrap_err();
+        let labelled = ConnectionError::new(Lost::Transport(error.clone()), &*session);
+        assert!(matches!(labelled, ConnectionError::Tls { error: told, .. } if told == error));
+        let error = ConnectionError::new(Lost::TimedOut, &*session);
+        assert_eq!(error, ConnectionError::Lost(Lost::TimedOut));
     }
 }

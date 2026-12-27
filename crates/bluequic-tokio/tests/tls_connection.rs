@@ -133,7 +133,7 @@ async fn the_reason_of_a_tls_failure_stays_on_this_side() {
     let peers = peers(0, |builder| builder);
     let told = assert_refused(&peers, "other.test", CertificateError::NotValidForName).await;
     assert!(told.code.alert().is_some());
-    assert!(!told.reason.contains("name"), "{}", told.reason);
+    assert_eq!(told.reason, "TLS alert");
 }
 
 #[tokio::test(start_paused = true)]
