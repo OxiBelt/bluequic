@@ -6,6 +6,9 @@ use crate::frame::EcnCounts;
 /// How many packets test a path (RFC 9000 §13.4.2).
 const TESTING_PACKETS: u64 = 10;
 
+/// After how many probe timeouts in a row the marking counts as the reason.
+const MAX_TIMEOUTS: u8 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     /// The first packets are marked.
@@ -24,20 +27,25 @@ enum State {
 
 /// Whether a path carries ECN markings.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Ecn(State);
+pub(crate) struct Ecn {
+    state: State,
+    /// Probe timeouts while nothing says that marked packets arrive.
+    timeouts: u8,
+}
 
 impl Ecn {
     pub(crate) const fn new(enabled: bool) -> Self {
-        Self(if enabled {
+        let state = if enabled {
             State::Testing { marked: 0, lost: 0 }
         } else {
             State::Failed
-        })
+        };
+        Self { state, timeouts: 0 }
     }
 
     /// The marking of the next datagram.
     pub(crate) const fn codepoint(&self) -> Option<EcnCodepoint> {
-        match self.0 {
+        match self.state {
             State::Testing { .. } | State::Capable => Some(EcnCodepoint::Ect0),
             State::Unknown { .. } | State::Failed => None,
         }
@@ -45,9 +53,9 @@ impl Ecn {
 
     /// Notes a packet sent with a marking.
     pub(super) fn on_marked_sent(&mut self) {
-        if let State::Testing { marked, lost } = self.0 {
+        if let State::Testing { marked, lost } = self.state {
             let marked = marked + 1;
-            self.0 = if marked < TESTING_PACKETS {
+            self.state = if marked < TESTING_PACKETS {
                 State::Testing { marked, lost }
             } else {
                 State::Unknown { marked, lost }
@@ -58,10 +66,23 @@ impl Ecn {
     /// Notes the loss of a marked packet. If all of them are lost, the marking
     /// is the likely reason.
     pub(super) fn on_marked_lost(&mut self) {
-        if let State::Testing { marked, lost } | State::Unknown { marked, lost } = &mut self.0 {
+        if let State::Testing { marked, lost } | State::Unknown { marked, lost } = &mut self.state {
             *lost += 1;
             if *lost >= *marked && *marked >= TESTING_PACKETS {
-                self.0 = State::Failed;
+                self.state = State::Failed;
+            }
+        }
+    }
+
+    /// Notes a probe timeout. Packets are lost only once others are
+    /// acknowledged, so a path that drops all marked ones shows in this alone.
+    pub(super) fn on_probe_timeout(&mut self) {
+        if let State::Testing { marked, .. } | State::Unknown { marked, .. } = self.state
+            && marked > 0
+        {
+            self.timeouts += 1;
+            if self.timeouts >= MAX_TIMEOUTS {
+                self.state = State::Failed;
             }
         }
     }
@@ -79,12 +100,12 @@ impl Ecn {
         newly_acked: u64,
         sent: u64,
     ) -> bool {
-        if self.0 == State::Failed {
+        if self.state == State::Failed {
             return false;
         }
         let Some(counts) = counts else {
             if newly_acked > 0 {
-                self.0 = State::Failed;
+                self.state = State::Failed;
             }
             return false;
         };
@@ -97,12 +118,12 @@ impl Ecn {
             || counts.ect0 > sent
             || marks.saturating_add(congestion) < newly_acked
         {
-            self.0 = State::Failed;
+            self.state = State::Failed;
             return false;
         }
         *last = counts;
         if newly_acked > 0 {
-            self.0 = State::Capable;
+            self.state = State::Capable;
         }
         congestion > 0
     }
@@ -149,7 +170,7 @@ mod tests {
         ] {
             let mut ecn = tested();
             assert!(!ecn.on_ack(counts, &mut EcnCounts::default(), newly_acked, 10));
-            assert_eq!(ecn.0, State::Failed, "{counts:?}");
+            assert_eq!(ecn.state, State::Failed, "{counts:?}");
         }
         let mut ecn = tested();
         ecn.on_ack(counts(2, 0, 1), &mut EcnCounts::default(), 0, 10);
@@ -165,10 +186,19 @@ mod tests {
     fn a_path_that_drops_marked_packets_gets_no_more() {
         let mut ecn = tested();
         for _ in 0..TESTING_PACKETS {
-            assert_ne!(ecn.0, State::Failed);
+            assert_ne!(ecn.state, State::Failed);
             ecn.on_marked_lost();
         }
-        assert_eq!(ecn.0, State::Failed);
+        assert_eq!(ecn.state, State::Failed);
+
+        let mut ecn = Ecn::new(true);
+        ecn.on_probe_timeout();
+        ecn.on_marked_sent();
+        ecn.on_probe_timeout();
+        assert_eq!(ecn.codepoint(), Some(EcnCodepoint::Ect0));
+        ecn.on_marked_sent();
+        ecn.on_probe_timeout();
+        assert_eq!(ecn.codepoint(), None);
     }
 
     #[test]

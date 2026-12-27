@@ -30,7 +30,7 @@ const PACKET_THRESHOLD: u64 = 3;
 /// How many probe timeouts of only losses are persistent congestion
 /// (RFC 9002 §7.6.1).
 const PERSISTENT_CONGESTION_THRESHOLD: u32 = 3;
-/// Backoff beyond this only lets the timer overflow.
+/// Backoff beyond this is longer than any idle timeout.
 const MAX_BACKOFF: u32 = 16;
 
 /// A packet number space (RFC 9000 §12.3).
@@ -57,6 +57,10 @@ impl From<EncryptionLevel> for Space {
 }
 
 /// What recovery knows of the path in use.
+///
+/// The calls of [`Recovery`] take the path in use at the time. Packets sent on
+/// a path that is not in use any more do not leave its count of bytes in
+/// flight, so [`Self::restart`] must be called to use it again.
 #[derive(Clone, Debug)]
 pub(crate) struct PathState {
     /// Tells this path from earlier ones, whose packets do not count for it
@@ -65,6 +69,15 @@ pub(crate) struct PathState {
     pub(crate) rtt: Rtt,
     pub(crate) congestion: Congestion,
     pub(crate) ecn: Ecn,
+}
+
+impl PathState {
+    /// Prepares a path that was in use before for being used again, as
+    /// `generation`.
+    pub(crate) fn restart(&mut self, generation: u64) {
+        self.generation = generation;
+        self.congestion.restart();
+    }
 }
 
 /// A sent packet that is not acknowledged.
@@ -89,13 +102,14 @@ pub(crate) struct SentPacket {
 struct SentPackets {
     next_number: u64,
     /// A packet number left out, whose acknowledgment proves that the peer
-    /// acknowledges what it did not receive (RFC 9000 §21.4).
+    /// acknowledges what it did not receive (RFC 9000 §21.4). Only the last
+    /// one counts.
     skipped: Option<u64>,
     /// Packets in flight.
     packets: BTreeMap<u64, SentPacket>,
     /// Lost packets, kept for a while in case they were only late.
     lost: BTreeMap<u64, (Instant, Vec<SentFrame>)>,
-    /// What the peer acknowledged, as far as `packets` still needs it.
+    /// What the peer acknowledged after the first of `packets`.
     acked: RangeSet,
     largest_acked: Option<u64>,
     /// When a packet sent before an acknowledged one becomes lost.
@@ -207,6 +221,7 @@ impl Recovery {
         let Some(packet) = packet else {
             return;
         };
+        debug_assert_eq!((packet.path, packet.marked), (path.generation, marked));
         path.congestion.on_sent(packet.size.into());
         if packet.ack_eliciting {
             sent.last_ack_eliciting = Some(packet.time);
@@ -245,6 +260,10 @@ impl Recovery {
         let mut newly_marked = 0;
         let mut newest: Option<(u64, Instant, u64)> = None;
         let mut any_ack_eliciting = false;
+        // The window grows only after it is known whether there is congestion.
+        let mut growth = Vec::new();
+        let first = sent.packets.first_key_value();
+        let first = first.map_or(sent.next_number, |(number, _)| *number);
         for range in ack.ranges() {
             let numbers: Vec<_> = sent.packets.range(range.clone()).map(|(n, _)| *n).collect();
             for number in numbers {
@@ -258,7 +277,8 @@ impl Recovery {
                 }
                 if packet.path == path.generation {
                     newly_marked += u64::from(packet.marked);
-                    path.congestion.on_ack(packet.time, packet.size.into());
+                    path.congestion.remove(packet.size.into());
+                    growth.push((packet.time, packet.size));
                 }
                 if packet.mtu_probe {
                     outcome.acked_probe = Some(packet.size);
@@ -272,7 +292,8 @@ impl Recovery {
                     outcome.acked.extend(frames);
                 }
             }
-            sent.acked.insert(*range.start()..range.end() + 1);
+            sent.acked
+                .insert(first.max(*range.start())..range.end() + 1);
         }
 
         let Some((number, time, generation)) = newest else {
@@ -290,6 +311,9 @@ impl Recovery {
             }
         }
         self.detect_lost(space, now, path, context.max_ack_delay, &mut outcome);
+        for (time, size) in growth {
+            path.congestion.on_ack(time, size.into());
+        }
         if context.unblock.is_none() {
             self.pto_count = 0;
         }
@@ -329,8 +353,11 @@ impl Recovery {
         // A run of losses without an acknowledgment in between (RFC 9002
         // §7.6.2): its first packet and the last number so far.
         let mut run: Option<(Instant, u64)> = None;
-        let duration =
-            path.rtt.pto_base().saturating_add(max_ack_delay) * PERSISTENT_CONGESTION_THRESHOLD;
+        let duration = path
+            .rtt
+            .pto_base()
+            .saturating_add(max_ack_delay)
+            .saturating_mul(PERSISTENT_CONGESTION_THRESHOLD);
         let mut last_time = None;
         for number in numbers {
             let Some(packet) = sent.remove(number) else {
@@ -413,8 +440,7 @@ impl Recovery {
             let space = context.unblock?;
             Some((self.idle_since? + self.pto(space, path, context), space))
         };
-        let handshake_in_flight = self.spaces[..2].iter().any(|sent| sent.ack_eliciting > 0);
-        time.or_else(|| if handshake_in_flight { None } else { unblock() })
+        time.or_else(unblock)
     }
 
     /// When [`Self::on_timeout`] is due.
@@ -428,7 +454,8 @@ impl Recovery {
     ///
     /// On a probe timeout, the outcome's lost frames are those of the oldest
     /// packets in flight. The packets are not lost, but sending their content
-    /// again is the best probe if there is nothing new to send.
+    /// again is the best probe if there is nothing new to send. They may come
+    /// again, and may still be acknowledged.
     pub(crate) fn on_timeout(
         &mut self,
         now: Instant,
@@ -449,7 +476,12 @@ impl Recovery {
             return outcome;
         };
         self.pto_count = self.pto_count.saturating_add(1);
+        path.ecn.on_probe_timeout();
+        // The next timeout counts from here, even if no probe can be sent.
         self.idle_since = Some(now);
+        for sent in &mut self.spaces {
+            sent.last_ack_eliciting = sent.last_ack_eliciting.map(|_| now);
+        }
         self.probes[space as usize] = 2;
         // The peer may have keys for only one of the handshake levels.
         for other in [Space::Initial, Space::Handshake] {
@@ -486,7 +518,8 @@ impl Recovery {
         self.idle_since = Some(now);
     }
 
-    /// Forgets 0-RTT packets after the server refused them.
+    /// Forgets 0-RTT packets after the server refused them. Whatever they
+    /// carried is for the caller to send again or to drop.
     pub(crate) fn discard_zero_rtt(&mut self, path: &mut PathState) {
         let sent = &mut self.spaces[Space::Data as usize];
         let packets = sent.packets.iter();

@@ -11,6 +11,10 @@ const INITIAL_WINDOW: u64 = 14_720;
 /// overflow.
 const MAX_WINDOW: u64 = 1 << 40;
 
+/// How much sending time the pacer saves up. It is more than the granularity
+/// of timers, or they would limit the rate.
+const BURST: Duration = Duration::from_millis(2);
+
 /// The congestion controller of a path.
 #[derive(Clone, Debug)]
 pub(crate) struct Congestion {
@@ -73,7 +77,11 @@ impl Congestion {
 
     /// When a datagram may leave: `None` for now (RFC 9002 §7.7).
     pub(crate) fn pacing_delay(&mut self, now: Instant, rtt: &Rtt) -> Option<Instant> {
-        let burst = initial_window(self.max_datagram_size);
+        // A fast path needs more than an initial window between two timers.
+        let rtt_nanos = rtt.smoothed().as_nanos().max(1);
+        let between_timers = u128::from(self.window) * BURST.as_nanos() / rtt_nanos;
+        let between_timers = u64::try_from(between_timers).unwrap_or(u64::MAX);
+        let burst = initial_window(self.max_datagram_size).max(between_timers.min(self.window));
         self.pacer.refill(now, self.window, rtt.smoothed(), burst);
         self.pacer
             .wait(now, self.max_datagram_size, self.window, rtt.smoothed())
@@ -84,7 +92,7 @@ impl Congestion {
         self.pacer.credit = self.pacer.credit.saturating_sub(size);
     }
 
-    /// Takes a packet out of flight that is neither acknowledged nor lost.
+    /// Takes a packet out of flight.
     pub(super) fn remove(&mut self, size: u64) {
         self.in_flight = self.in_flight.saturating_sub(size);
     }
@@ -93,8 +101,10 @@ impl Congestion {
         self.recovery_start.is_some_and(|start| sent <= start)
     }
 
+    /// Grows the window for an acknowledged packet, which [`Self::remove`] took
+    /// out of flight. If the same ACK frame shows congestion,
+    /// [`Self::on_congestion`] comes first.
     pub(super) fn on_ack(&mut self, sent: Instant, size: u64) {
-        self.remove(size);
         if self.app_limited || self.in_recovery(sent) {
             return;
         }
@@ -120,6 +130,12 @@ impl Congestion {
         self.threshold = self.window / 2;
         self.window = self.threshold.max(self.min_window());
         self.acked = 0;
+    }
+
+    /// Forgets the packets in flight, which do not count on return to a path.
+    pub(super) fn restart(&mut self) {
+        self.in_flight = 0;
+        self.app_limited = true;
     }
 
     pub(super) fn on_persistent_congestion(&mut self) {
@@ -198,11 +214,16 @@ mod tests {
         assert_eq!(congestion.window(), 14_000);
     }
 
+    fn ack(congestion: &mut Congestion, sent: Instant, size: u64) {
+        congestion.remove(size);
+        congestion.on_ack(sent, size);
+    }
+
     #[test]
     fn slow_start_doubles_and_loss_halves_once_per_round_trip() {
         let mut congestion = sending(12_000);
         assert!(!congestion.permits(1));
-        congestion.on_ack(at(0), 12_000);
+        ack(&mut congestion, at(0), 12_000);
         assert_eq!(congestion.window(), 24_000);
         congestion.on_sent(24_000);
 
@@ -210,13 +231,13 @@ mod tests {
         congestion.on_congestion(at(21), at(15));
         assert_eq!(congestion.window(), 12_000);
         // Acknowledgments of packets from before the recovery do not count.
-        congestion.on_ack(at(20), 1200);
+        ack(&mut congestion, at(20), 1200);
         assert_eq!(congestion.window(), 12_000);
         for _ in 0..9 {
-            congestion.on_ack(at(21), 1200);
+            ack(&mut congestion, at(21), 1200);
         }
         assert_eq!(congestion.window(), 12_000);
-        congestion.on_ack(at(21), 1200);
+        ack(&mut congestion, at(21), 1200);
         assert_eq!(congestion.window(), 13_200);
         congestion.on_congestion(at(40), at(30));
         assert_eq!(congestion.window(), 6_600);
@@ -226,7 +247,7 @@ mod tests {
     fn an_unused_window_does_not_grow() {
         let mut congestion = sending(1200);
         congestion.app_limited = true;
-        congestion.on_ack(at(0), 1200);
+        ack(&mut congestion, at(0), 1200);
         assert_eq!(congestion.window(), 12_000);
         assert_eq!(congestion.in_flight(), 0);
     }
@@ -237,7 +258,7 @@ mod tests {
         congestion.on_congestion(at(20), at(10));
         congestion.on_persistent_congestion();
         assert_eq!(congestion.window(), 2_400);
-        congestion.on_ack(at(5), 1200);
+        ack(&mut congestion, at(5), 1200);
         assert_eq!(congestion.window(), 3_600);
     }
 
@@ -256,5 +277,25 @@ mod tests {
         // Idle time gives no more than a burst.
         assert_eq!(congestion.pacing_delay(at(10_000), &rtt), None);
         assert_eq!(congestion.pacer.credit, 12_000);
+    }
+
+    #[test]
+    fn timers_do_not_limit_the_rate() {
+        let rtt = Rtt::new(Some(Duration::from_millis(10)));
+        let mut congestion = sending(0);
+        congestion.window = 12_000_000;
+        let mut now = at(0);
+        let mut sent = 0;
+        while now < at(100) {
+            match congestion.pacing_delay(now, &rtt) {
+                None => {
+                    congestion.on_sent(1200);
+                    sent += 1200;
+                }
+                Some(next) => now = next,
+            }
+        }
+        // 5/4 of ten windows, less what the first full bucket holds back.
+        assert!(sent > 130_000_000, "{sent}");
     }
 }

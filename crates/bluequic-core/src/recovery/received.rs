@@ -117,7 +117,10 @@ impl ReceivedPackets {
         delay_exponent: u8,
         sent: &mut Vec<SentFrame>,
     ) {
-        let Some((largest, received)) = self.largest else {
+        let Some((largest, received)) = self.largest.filter(|_| !self.numbers.is_empty()) else {
+            // The peer knows of all that arrived.
+            self.unacknowledged = 0;
+            self.deadline = None;
             return;
         };
         let delay = now.saturating_duration_since(received).as_micros() >> delay_exponent;
@@ -231,5 +234,12 @@ mod tests {
         assert!(received.is_duplicate(189));
         assert_eq!(ack(&mut received, 0, 100).0.len(), 4);
         assert_eq!(received.largest(), Some(198));
+
+        receive(&mut received, 200, 0);
+        received.on_ack_acked(200);
+        let mut out = Vec::new();
+        received.write_ack(&mut out, 100, at(0), 3, &mut Vec::new());
+        assert!(out.is_empty());
+        assert_eq!(received.deadline(), None);
     }
 }

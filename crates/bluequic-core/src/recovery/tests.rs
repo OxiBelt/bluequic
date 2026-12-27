@@ -247,7 +247,45 @@ fn losses_over_a_long_time_are_persistent_congestion() {
         let outcome = f.ack(Space::Data, &[8..=8, 0..=0], 1320).unwrap();
         assert_eq!(outcome.persistent_congestion, expected);
         let window = f.path.congestion.window();
-        assert_eq!(window == 2400, expected, "{window}");
+        // The minimum, and slow start for the packet that arrived.
+        assert_eq!(window == 2400 + 1000, expected, "{window}");
+    }
+}
+
+/// What an ACK frame acknowledges does not hide the loss it shows.
+#[test]
+fn a_loss_reduces_the_window_before_acknowledgments_count() {
+    let mut f = Fixture::new(CONFIRMED);
+    for _ in 0..12 {
+        f.send(Space::Data, 0);
+    }
+    let outcome = f.ack(Space::Data, &[1..=11], 100).unwrap();
+    assert_eq!(numbers(&outcome.lost), [0]);
+    assert_eq!(f.path.congestion.window(), 6000);
+    assert_eq!(f.path.congestion.in_flight(), 0);
+}
+
+#[test]
+fn repeated_acknowledgments_take_no_memory() {
+    let mut f = Fixture::new(CONFIRMED);
+    for _ in 0..100 {
+        f.send(Space::Data, 0);
+    }
+    f.ack(Space::Data, &[0..=98], 100).unwrap();
+    let old: Vec<_> = (0..40).rev().map(|i| 2 * i..=2 * i).collect();
+    f.ack(Space::Data, &old, 101).unwrap();
+    let sent = &f.recovery.spaces[Space::Data as usize];
+    assert_eq!(sent.acked.range_count(), 0);
+}
+
+#[test]
+fn the_timer_moves_on_even_without_probes() {
+    let mut f = Fixture::new(CONFIRMED);
+    f.send(Space::Data, 0);
+    for _ in 0..40 {
+        let due = f.timeout().unwrap();
+        f.fire(due.since_origin().as_millis() as u64 + 1);
+        assert!(f.timeout().unwrap() > due);
     }
 }
 
