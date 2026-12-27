@@ -61,6 +61,10 @@ pub enum SealError {
     TooShort,
     /// The keys have protected as many packets as they may (RFC 9001 §6.6).
     LimitReached,
+    /// The packet number is not above the ones sent before in its packet
+    /// number space. Another packet with a number would reuse the AEAD nonce
+    /// (RFC 9000 §12.3, RFC 9001 §5.3).
+    PacketNumberReused,
     /// The implementation of the keys failed.
     Crypto(CryptoError),
 }
@@ -71,6 +75,7 @@ impl fmt::Display for SealError {
             Self::NoKeys => f.write_str("no keys to send with at this encryption level"),
             Self::TooShort => f.write_str("the packet is too short to be protected"),
             Self::LimitReached => f.write_str("the keys reached their usage limit"),
+            Self::PacketNumberReused => f.write_str("the packet number was used before"),
             Self::Crypto(error) => error.fmt(f),
         }
     }
@@ -227,6 +232,8 @@ pub struct PacketProtection {
     /// The integrity limit was exceeded: nothing is opened any more.
     exhausted: bool,
     discarded: [bool; 3],
+    /// The highest packet number sealed in each packet number space.
+    highest_sealed: [Option<u64>; 3],
 }
 
 impl PacketProtection {
@@ -244,6 +251,7 @@ impl PacketProtection {
             failed: 0,
             exhausted: false,
             discarded: [false; 3],
+            highest_sealed: [None; 3],
         }
     }
 
@@ -261,9 +269,12 @@ impl PacketProtection {
     /// Installs the 0-RTT keys: a client's to send with, a server's to
     /// receive with.
     ///
-    /// Does nothing once a client has 1-RTT keys, which rule out further
-    /// 0-RTT packets (RFC 9001 §5.6).
+    /// Does nothing if they are installed already, or once a client has 1-RTT
+    /// keys, which rule out further 0-RTT packets (RFC 9001 §5.6).
     pub fn install_zero_rtt_keys(&mut self, keys: DirectionalKeys) {
+        if self.zero_rtt.is_some() {
+            return;
+        }
         self.zero_rtt = match self.side {
             Side::Client if self.one_rtt.is_some() => None,
             Side::Client => Some(ZeroRttKeys::Client(SealingKeys::new(keys))),
@@ -328,8 +339,10 @@ impl PacketProtection {
     /// A level whose keys were discarded since the last call that returned
     /// it.
     ///
-    /// The transport then abandons what it still had in flight at the level,
-    /// and its loss recovery state (RFC 9001 §4.9.1, RFC 9002 §6.4).
+    /// After Initial and Handshake the transport abandons what it still had in
+    /// flight at the level, and its loss recovery state (RFC 9001 §4.9.1, RFC
+    /// 9002 §6.4). After 0-RTT it does so only if the server refused 0-RTT:
+    /// 0-RTT packets that it accepted are acknowledged in 1-RTT packets.
     pub fn next_discarded(&mut self) -> Option<EncryptionLevel> {
         const LEVELS: [EncryptionLevel; 3] = [
             EncryptionLevel::Initial,
@@ -358,6 +371,10 @@ impl PacketProtection {
     /// for the tag, which a long header's Length field already counts. The
     /// Key Phase bit of a 1-RTT packet is set here.
     ///
+    /// Packet numbers must increase in each packet number space, which 0-RTT
+    /// and 1-RTT packets share (RFC 9000 §12.3). They go on after a Retry
+    /// (§17.2.5.3).
+    ///
     /// A 1-RTT packet may start a key update on its own when the keys near
     /// their usage limit. A client's first Handshake packet discards the
     /// Initial keys (RFC 9001 §4.9.1).
@@ -368,8 +385,16 @@ impl PacketProtection {
         packet: &mut [u8],
         pn_offset: usize,
     ) -> Result<(), SealError> {
-        if packet.len() < pn_offset.saturating_add(MAX_PN_LEN + SAMPLE_LEN) {
+        if pn_offset == 0 || packet.len() < pn_offset.saturating_add(MAX_PN_LEN + SAMPLE_LEN) {
             return Err(SealError::TooShort);
+        }
+        let space = match level {
+            EncryptionLevel::Initial => 0,
+            EncryptionLevel::Handshake => 1,
+            EncryptionLevel::ZeroRtt | EncryptionLevel::OneRtt => 2,
+        };
+        if self.highest_sealed[space].is_some_and(|highest| packet_number <= highest) {
+            return Err(SealError::PacketNumberReused);
         }
         if let (EncryptionLevel::OneRtt, Some(keys)) = (level, &mut self.one_rtt) {
             if self.confirmed {
@@ -406,6 +431,7 @@ impl PacketProtection {
             }
         };
         tag.copy_from_slice(&sealed);
+        self.highest_sealed[space] = Some(packet_number);
 
         let (first, pn, sample) = header_parts(packet, pn_offset).ok_or(SealError::TooShort)?;
         header_key

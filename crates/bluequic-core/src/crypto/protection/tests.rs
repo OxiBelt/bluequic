@@ -434,3 +434,154 @@ fn keys_without_updates_stop_at_the_confidentiality_limit() {
     );
     assert!(!p.server.is_seal_limit_near());
 }
+
+/// RFC 9001 §5.3, RFC 9000 §12.3.
+#[test]
+fn a_packet_number_is_sealed_once_per_space() {
+    let mut client = PacketProtection::new(Side::Client, initial(Side::Client));
+    client.install_zero_rtt_keys(zero_rtt().0);
+    seal(&mut client, Initial, 5).unwrap();
+    seal(&mut client, ZeroRtt, 5).unwrap();
+    // Not even with other keys: numbers go on after a Retry.
+    client.replace_initial_keys(initial(Side::Client));
+    let [changes, _] = key_changes();
+    changes
+        .into_iter()
+        .for_each(|change| client.install_keys(change));
+    for level in [Initial, OneRtt] {
+        for number in [4, 5] {
+            assert_eq!(
+                seal(&mut client, level, number).err(),
+                Some(SealError::PacketNumberReused)
+            );
+        }
+        seal(&mut client, level, 6).unwrap();
+    }
+    seal(&mut client, Handshake, 0).unwrap();
+}
+
+#[test]
+fn a_packet_without_a_first_byte_is_refused_before_it_is_sealed() {
+    let mut p = pair();
+    let mut bytes = vec![0; 64];
+    let result = p.client.seal(Initial, 0, &mut bytes, 0);
+    assert_eq!(result, Err(SealError::TooShort));
+    assert_eq!(bytes, [0; 64]);
+    seal(&mut p.client, Initial, 0).unwrap();
+}
+
+/// RFC 9001 §5.7: a client has to verify the server's Finished first.
+#[test]
+fn a_client_waits_for_the_handshake_to_complete_too() {
+    let mut p = pair();
+    let packet = seal(&mut p.server, OneRtt, 0).unwrap();
+    assert_eq!(open(&mut p.client, &packet), Err(OpenError::KeysNotReady));
+    p.client.on_handshake_complete();
+    open(&mut p.client, &packet).unwrap();
+}
+
+#[test]
+fn zero_rtt_keys_can_be_dropped_and_are_installed_once() {
+    let mut client = PacketProtection::new(Side::Client, initial(Side::Client));
+    client.install_zero_rtt_keys(zero_rtt().0);
+    client.discard_zero_rtt_keys();
+    assert!(!client.can_seal(ZeroRtt));
+    assert_eq!(client.next_discarded(), Some(ZeroRtt));
+
+    let mut p = pair();
+    p.server.install_zero_rtt_keys(zero_rtt().1);
+    p.server.on_handshake_complete();
+    let packet = seal(&mut p.client, OneRtt, 0).unwrap();
+    let mut forged = packet.clone();
+    *forged.bytes.last_mut().unwrap() ^= 1;
+    assert!(open(&mut p.server, &forged).is_err());
+    assert_eq!(
+        p.server.poll_timeout(),
+        None,
+        "a forged packet proves nothing"
+    );
+    open(&mut p.server, &packet).unwrap();
+    // Installing them again does not prolong them.
+    p.server.install_zero_rtt_keys(zero_rtt().1);
+    assert_eq!(p.server.poll_timeout(), Some(at(300)));
+}
+
+/// RFC 9001 §6.4, §6.5.
+#[test]
+fn old_one_rtt_keys_stay_for_three_ptos_after_an_update() {
+    let mut p = confirmed_pair();
+    let late = seal(&mut p.client, OneRtt, 0).unwrap();
+    let too_late = seal(&mut p.client, OneRtt, 1).unwrap();
+    assert!(p.client.update_keys(at(0), PTO));
+    let updated = seal(&mut p.client, OneRtt, 2).unwrap();
+    open_at(&mut p.server, &updated, at(10)).unwrap();
+    // A duplicate changes nothing.
+    open_at(&mut p.server, &updated, at(20)).unwrap();
+    assert_eq!(p.server.poll_timeout(), Some(at(310)));
+    p.server.handle_timeout(at(309));
+    assert_eq!(open(&mut p.server, &late).unwrap().key_generation, 0);
+    p.server.handle_timeout(at(310));
+    assert_eq!(p.server.poll_timeout(), None);
+    assert_eq!(
+        open(&mut p.server, &too_late),
+        Err(OpenError::AuthenticationFailed)
+    );
+}
+
+/// RFC 9001 §6.2.
+#[test]
+fn a_second_update_before_an_acknowledgment_ends_the_connection() {
+    let mut p = confirmed_pair();
+    assert!(p.client.update_keys(at(0), PTO));
+    let first = seal(&mut p.client, OneRtt, 0).unwrap();
+    // A client that does not wait for the acknowledgment.
+    p.client.one_rtt.as_mut().unwrap().phases.update();
+    let second = seal(&mut p.client, OneRtt, 1).unwrap();
+    open(&mut p.server, &first).unwrap();
+    assert_eq!(
+        code(open(&mut p.server, &second).unwrap_err()),
+        TransportErrorCode::KEY_UPDATE_ERROR
+    );
+}
+
+/// RFC 9001 §6.1, §6.6.
+#[test]
+fn no_update_starts_by_itself_before_confirmation() {
+    let mut p = pair();
+    p.client.on_handshake_complete();
+    p.server.on_handshake_complete();
+    // The confidentiality limit of the test keys is 2^23.
+    let almost = (1 << 23) - 1;
+    let phases = |p: &mut PacketProtection, packets| {
+        p.one_rtt.as_mut().unwrap().phases.set_sealed(packets);
+    };
+    phases(&mut p.server, almost);
+    assert!(p.server.is_seal_limit_near());
+    let packet = seal(&mut p.server, OneRtt, 0).unwrap();
+    assert_eq!(open(&mut p.client, &packet).unwrap().key_generation, 0);
+    assert_eq!(
+        seal(&mut p.server, OneRtt, 1).err(),
+        Some(SealError::LimitReached)
+    );
+
+    p.server.on_handshake_confirmed();
+    assert!(!p.server.is_seal_limit_near());
+    let packet = seal(&mut p.server, OneRtt, 1).unwrap();
+    assert_eq!(open(&mut p.client, &packet).unwrap().key_generation, 1);
+}
+
+/// RFC 9001 §6.6: the integrity limit counts packets under all keys.
+#[test]
+fn forged_packets_count_at_every_level() {
+    let mut p = pair();
+    p.server.on_handshake_complete();
+    for (count, level) in [(1, Initial), (2, Handshake), (3, OneRtt)] {
+        let mut forged = seal(&mut p.client, level, 0).unwrap();
+        *forged.bytes.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            open(&mut p.server, &forged),
+            Err(OpenError::AuthenticationFailed)
+        );
+        assert_eq!(p.server.failed, count);
+    }
+}

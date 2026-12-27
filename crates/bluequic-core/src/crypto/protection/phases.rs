@@ -166,6 +166,12 @@ impl KeyPhases {
             && !(confirmed && self.peer_has_keys())
     }
 
+    /// Pretends that the current keys sealed this many packets.
+    #[cfg(test)]
+    pub(super) fn set_sealed(&mut self, packets: u64) {
+        self.sending.packets = packets;
+    }
+
     /// The integrity limit of the AEAD.
     pub(super) fn integrity_limit(&self) -> u64 {
         self.receiving.key.integrity_limit()
