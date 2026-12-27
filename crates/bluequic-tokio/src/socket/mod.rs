@@ -41,10 +41,10 @@ pub struct Received {
     pub local_ip: Option<IpAddr>,
     /// The ECN codepoint of the datagrams, where the system reports it.
     pub ecn: Option<EcnCodepoint>,
-    /// The number of bytes received.
+    /// The number of bytes received, at least one.
     pub len: usize,
     /// The size of each datagram except the last, which may be shorter.
-    /// Equal to `len` when one datagram was received.
+    /// Never zero, and equal to `len` when one datagram was received.
     pub stride: usize,
 }
 
@@ -58,7 +58,8 @@ pub type Writable = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 /// and reorder datagrams in a test.
 pub trait DatagramSocket: fmt::Debug + Send + Sync + 'static {
     /// Sends the first [`Transmit::size`] bytes of `buf` as `transmit` says,
-    /// without waiting, or fails with [`io::ErrorKind::WouldBlock`].
+    /// without waiting, or fails with [`io::ErrorKind::WouldBlock`]. An empty
+    /// datagram is refused, as no QUIC packet is empty.
     ///
     /// Success means that the system took the datagrams, not that they
     /// arrive. Any other error concerns these datagrams alone, and part of
@@ -72,7 +73,8 @@ pub trait DatagramSocket: fmt::Debug + Send + Sync + 'static {
     /// Receives one datagram, or a batch of equal size from one sender.
     ///
     /// Only the last task to call this is woken. `buf` should hold
-    /// [`MAX_UDP_PAYLOAD`] bytes; a datagram that does not fit is discarded.
+    /// [`MAX_UDP_PAYLOAD`] bytes; a datagram that does not fit is discarded,
+    /// and so is an empty one.
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<Received>>;
 
     /// The address the socket is bound to.
@@ -128,16 +130,23 @@ impl UdpSocket {
 
 impl DatagramSocket for UdpSocket {
     fn try_send(&self, transmit: &Transmit, buf: &[u8]) -> io::Result<()> {
-        let contents = buf.get(..transmit.size).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the buffer is shorter than the datagrams to send",
-            )
-        })?;
+        let contents = buf
+            .get(..transmit.size)
+            .filter(|contents| !contents.is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no datagram to send, or a buffer shorter than the datagrams",
+                )
+            })?;
+        let segment = transmit
+            .segment_size
+            .filter(|&segment| segment > 0)
+            .map_or(contents.len(), |segment| segment.min(contents.len()));
         let mut transmit = *transmit;
         transmit.destination = to_family(transmit.destination, self.ipv6);
         self.io.try_io(Interest::WRITABLE, || {
-            self.state.send(&self.io, &transmit, contents)
+            self.state.send(&self.io, &transmit, contents, segment)
         })
     }
 
@@ -156,9 +165,9 @@ impl DatagramSocket for UdpSocket {
                 .io
                 .try_io(Interest::READABLE, || self.state.recv(&self.io, &mut *buf));
             match received {
-                Ok(Some(received)) => return Poll::Ready(Ok(received)),
-                // A datagram without a usable sender or cut short.
-                Ok(None) => {}
+                Ok(Some(received)) if received.len > 0 => return Poll::Ready(Ok(received)),
+                // Empty, cut short or without usable metadata.
+                Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                 Err(err) if is_peer_error(&err) => {}
                 Err(err) => return Poll::Ready(Err(err)),
@@ -179,10 +188,15 @@ impl DatagramSocket for UdpSocket {
     }
 }
 
-/// Whether a receive error reports an earlier send that some host refused.
-/// An unauthenticated ICMP message causes it, so it must not end the
-/// endpoint (RFC 9000 §14.2.1).
+/// Whether a receive error is one that a peer or an unauthenticated ICMP
+/// message can cause, so that it must not end the endpoint (RFC 9000
+/// §14.2.1).
 fn is_peer_error(err: &io::Error) -> bool {
+    // `WSAENETRESET`, for an ICMP Time Exceeded message, and `WSAEMSGSIZE`,
+    // for a datagram larger than the buffer, have no kind of their own.
+    if cfg!(windows) && matches!(err.raw_os_error(), Some(10_052 | 10_040)) {
+        return true;
+    }
     matches!(
         err.kind(),
         io::ErrorKind::ConnectionReset

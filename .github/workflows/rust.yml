@@ -74,6 +74,9 @@ jobs:
       - name: Build
         run: cargo build --workspace --all-targets --all-features --locked
       - name: Test
+        env:
+          # Fail instead of skipping the IPv6 tests of `bluequic-tokio`.
+          BLUEQUIC_REQUIRE_IPV6: '1'
         run: cargo test --workspace --all-features --locked
 
   dependencies:

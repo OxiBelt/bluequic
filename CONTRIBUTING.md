@@ -62,6 +62,9 @@ pyflakes integrations are disabled for reproducibility.
 Every tracked Rust file is limited to 1,000 lines, counting comments, blanks,
 tests, and generated content without exceptions. CI enforces this separately.
 
+The IPv6 tests of `bluequic-tokio` skip on a host without IPv6 unless
+`BLUEQUIC_REQUIRE_IPV6` is set, as CI does. Say so when they were skipped.
+
 Rust uses Cargo's test harness. Python uses `unittest` and `test_*.py` filenames. Add descriptive regression and negative
 tests alongside new behavior, using crate-local integration tests where
 appropriate. No numerical coverage threshold is established. Passing maintenance

@@ -71,10 +71,17 @@ async fn ipv4_datagrams_keep_ecn_and_local_address() {
     exchange(&a, &b, to, Ipv4Addr::LOCALHOST.into()).await;
 }
 
-/// Skips on a host without IPv6.
+/// `None` on a host without IPv6, unless `BLUEQUIC_REQUIRE_IPV6` is set, as
+/// in CI.
 fn bind_v6(ip: Ipv6Addr) -> Option<UdpSocket> {
-    let socket = std::net::UdpSocket::bind((ip, 0)).ok()?;
-    Some(UdpSocket::from_std(socket).unwrap())
+    match std::net::UdpSocket::bind((ip, 0)) {
+        Ok(socket) => Some(UdpSocket::from_std(socket).unwrap()),
+        Err(err) => {
+            let required = std::env::var_os("BLUEQUIC_REQUIRE_IPV6").is_some();
+            assert!(!required, "IPv6 is required: {err}");
+            None
+        }
+    }
 }
 
 #[tokio::test]
@@ -98,6 +105,14 @@ async fn dual_stack_socket_exchanges_ipv4_under_ipv4_addresses() {
     exchange(&v4, &dual, to, Ipv4Addr::LOCALHOST.into()).await;
     let to = v4.local_addr().unwrap();
     exchange(&dual, &v4, to, Ipv4Addr::LOCALHOST.into()).await;
+
+    if cfg!(target_os = "linux") {
+        let source = IpAddr::from([127, 0, 0, 2]);
+        let mut transmit = Transmit::new(to, 1);
+        transmit.source_ip = Some(source);
+        send(&dual, &transmit, b"x").await;
+        assert_eq!(recv(&v4).await.0.remote.ip(), source);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -132,14 +147,14 @@ async fn segments_arrive_as_separate_datagrams() {
 }
 
 #[tokio::test]
-async fn empty_datagram_is_received() {
-    let a = UdpSocket::bind(localhost_v4()).unwrap();
+async fn empty_datagram_is_discarded() {
+    let a = std::net::UdpSocket::bind(localhost_v4()).unwrap();
     let b = UdpSocket::bind(localhost_v4()).unwrap();
-    send_plain(&a, b.local_addr().unwrap(), b"").await;
-    assert_eq!(recv(&b).await.0.len, 0);
+    a.send_to(b"", b.local_addr().unwrap()).unwrap();
+    a.send_to(b"after", b.local_addr().unwrap()).unwrap();
+    assert_eq!(recv(&b).await.1, b"after");
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn truncated_datagram_is_discarded() {
     let a = UdpSocket::bind(localhost_v4()).unwrap();
@@ -153,17 +168,19 @@ async fn truncated_datagram_is_discarded() {
     assert_eq!(buf[..10], [2; 10]);
 }
 
-#[tokio::test]
-async fn refused_destination_does_not_fail_the_socket() {
-    let a = UdpSocket::bind(localhost_v4()).unwrap();
-    let b = UdpSocket::bind(localhost_v4()).unwrap();
-    let closed = std::net::UdpSocket::bind(localhost_v4())
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    send_plain(&a, closed, b"nobody").await;
-    send_plain(&b, a.local_addr().unwrap(), b"after").await;
-    assert_eq!(recv(&a).await.1, b"after");
+#[test]
+fn only_errors_that_a_peer_can_cause_are_ignored() {
+    for kind in [
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionRefused,
+        io::ErrorKind::HostUnreachable,
+        io::ErrorKind::NetworkUnreachable,
+    ] {
+        assert!(is_peer_error(&kind.into()), "{kind}");
+    }
+    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::NotConnected] {
+        assert!(!is_peer_error(&kind.into()), "{kind}");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -173,11 +190,13 @@ async fn linux_reports_dont_fragment() {
 }
 
 #[tokio::test]
-async fn short_buffer_is_refused() {
+async fn short_buffer_and_empty_datagram_are_refused() {
     let a = UdpSocket::bind(localhost_v4()).unwrap();
-    let transmit = Transmit::new(a.local_addr().unwrap(), 2);
-    let err = a.try_send(&transmit, b"x").unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    for size in [0, 2] {
+        let transmit = Transmit::new(a.local_addr().unwrap(), size);
+        let err = a.try_send(&transmit, b"x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }
 
 #[tokio::test]

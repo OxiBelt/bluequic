@@ -63,31 +63,49 @@ impl State {
         })
     }
 
+    /// Sends `contents` as datagrams of `segment` bytes.
     pub(super) fn send(
         &self,
         io: &UdpSocket,
         transmit: &Transmit,
         contents: &[u8],
+        segment: usize,
     ) -> io::Result<()> {
-        let len = contents.len();
-        let segment = match transmit.segment_size {
-            Some(segment) if segment > 0 && segment < len => segment,
-            _ => return Ok(send_one(io, transmit, contents, None)?),
-        };
-        if self.gso.load(Ordering::Relaxed)
-            && let Ok(size) = u16::try_from(segment)
-        {
-            match send_one(io, transmit, contents, Some(size)) {
-                Err(Errno::EIO | Errno::EINVAL) => {}
-                other => return Ok(other?),
+        self.send_segments(contents, segment, |contents, segment| {
+            send_one(io, transmit, contents, segment)
+        })
+    }
+
+    fn send_segments(
+        &self,
+        contents: &[u8],
+        segment: usize,
+        mut send: impl FnMut(&[u8], Option<u16>) -> nix::Result<()>,
+    ) -> io::Result<()> {
+        // The kernel refuses larger batches, which says nothing about the
+        // offload itself.
+        for batch in contents.chunks(segment.saturating_mul(MAX_SEGMENTS)) {
+            let mut offload_failed = false;
+            if batch.len() > segment
+                && self.gso.load(Ordering::Relaxed)
+                && let Ok(size) = u16::try_from(segment)
+            {
+                match send(batch, Some(size)) {
+                    Ok(()) => continue,
+                    Err(Errno::EIO | Errno::EINVAL) => offload_failed = true,
+                    Err(err) => return Err(err.into()),
+                }
             }
-            send_each(io, transmit, contents, segment)?;
-            // The same datagrams went out one by one, so the offload was at
-            // fault and not the destination or the source address.
-            self.gso.store(false, Ordering::Relaxed);
-            return Ok(());
+            for datagram in batch.chunks(segment) {
+                send(datagram, None)?;
+            }
+            if offload_failed {
+                // The same datagrams went out one by one, so the offload was
+                // at fault and not the destination or the source address.
+                self.gso.store(false, Ordering::Relaxed);
+            }
         }
-        send_each(io, transmit, contents, segment)
+        Ok(())
     }
 
     /// `None` for a datagram that cannot be used.
@@ -112,8 +130,12 @@ impl State {
             len,
             stride: len,
         };
-        // Truncated control messages cannot be read; the payload still can.
-        for control in message.cmsgs().into_iter().flatten() {
+        // Cut short only if the socket came with receive options of its own.
+        // Without the stride, a batch would pass for one datagram.
+        let Ok(controls) = message.cmsgs() else {
+            return Ok(None);
+        };
+        for control in controls {
             match control {
                 ControlMessageOwned::Ipv4Tos(tos) => {
                     received.ecn = EcnCodepoint::from_bits(tos);
@@ -151,18 +173,6 @@ impl State {
     pub(super) fn may_fragment(&self) -> bool {
         self.may_fragment
     }
-}
-
-fn send_each(
-    io: &UdpSocket,
-    transmit: &Transmit,
-    contents: &[u8],
-    segment: usize,
-) -> io::Result<()> {
-    for datagram in contents.chunks(segment) {
-        send_one(io, transmit, datagram, None)?;
-    }
-    Ok(())
 }
 
 fn send_one(
@@ -229,5 +239,75 @@ fn socket_addr(addr: &SockaddrStorage) -> Option<SocketAddr> {
         // address and would make one peer look like several.
         addr.as_sockaddr_in6()
             .map(|v6| SocketAddrV6::new(v6.ip(), v6.port(), 0, v6.scope_id()).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+
+    use super::*;
+
+    fn state() -> State {
+        State {
+            gso: AtomicBool::new(true),
+            may_fragment: false,
+        }
+    }
+
+    /// Runs `send_segments` against a kernel that answers `answer`, and
+    /// returns the length and offload size of each attempt.
+    fn attempts(
+        state: &State,
+        len: usize,
+        segment: usize,
+        answer: impl Fn(Option<u16>) -> nix::Result<()>,
+    ) -> (io::Result<()>, Vec<(usize, Option<u16>)>) {
+        let mut attempts = Vec::new();
+        let result = state.send_segments(&vec![0; len], segment, |contents, size| {
+            attempts.push((contents.len(), size));
+            answer(size)
+        });
+        (result, attempts)
+    }
+
+    #[test]
+    fn device_without_offload_gets_single_datagrams_from_then_on() {
+        for errno in [Errno::EIO, Errno::EINVAL] {
+            let state = state();
+            let refuse = |size: Option<u16>| if size.is_some() { Err(errno) } else { Ok(()) };
+            let (result, sent) = attempts(&state, 25, 10, refuse);
+            result.unwrap();
+            assert_eq!(sent, [(25, Some(10)), (10, None), (10, None), (5, None)]);
+            assert_eq!(state.max_segments(), 1);
+            let (result, sent) = attempts(&state, 20, 10, refuse);
+            result.unwrap();
+            assert_eq!(sent, [(10, None), (10, None)]);
+        }
+    }
+
+    #[test]
+    fn unusable_address_does_not_disable_the_offload() {
+        let state = state();
+        let (result, _) = attempts(&state, 25, 10, |_| Err(Errno::EINVAL));
+        result.unwrap_err();
+        assert_eq!(state.max_segments(), MAX_SEGMENTS);
+    }
+
+    #[test]
+    fn blocked_batch_is_not_sent_in_pieces() {
+        let state = state();
+        let (result, sent) = attempts(&state, 25, 10, |_| Err(Errno::EAGAIN));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(sent, [(25, Some(10))]);
+    }
+
+    #[test]
+    fn oversized_batch_is_split_and_keeps_the_offload() {
+        let state = state();
+        let (result, sent) = attempts(&state, 1_300, 10, |_| Ok(()));
+        result.unwrap();
+        assert_eq!(sent, [(640, Some(10)), (640, Some(10)), (20, Some(10))]);
+        assert_eq!(state.max_segments(), MAX_SEGMENTS);
     }
 }

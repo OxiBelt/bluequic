@@ -173,6 +173,9 @@ CI runs on Linux only. Three rules hold for every implementation:
 - An IPv4 peer has an IPv4 address, also on a dual-stack IPv6 socket, so one
   peer has one address.
 
+An empty datagram is discarded, since no QUIC packet is empty, and so is one cut
+short.
+
 ## Standards baseline
 
 Where two RFCs conflict, the most recent one applies. Verified RFC errata, as
