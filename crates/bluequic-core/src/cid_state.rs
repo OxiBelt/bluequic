@@ -108,11 +108,6 @@ impl LocalIds {
         }
     }
 
-    /// Every active connection ID.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &ConnectionId> {
-        self.active.values().map(|(id, _)| id)
-    }
-
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }

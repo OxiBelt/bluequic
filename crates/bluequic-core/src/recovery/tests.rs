@@ -80,9 +80,14 @@ impl Fixture {
         self.recovery.poll_timeout(&self.path, &self.context)
     }
 
+    /// Lets the timer fire. Returns the outcome of the space that has one.
     fn fire(&mut self, ms: u64) -> Outcome {
-        self.recovery
-            .on_timeout(at(ms), &mut self.path, &self.context)
+        let outcomes = self
+            .recovery
+            .on_timeout(at(ms), &mut self.path, &self.context);
+        let mut outcomes = outcomes.into_iter().map(|(_, outcome)| outcome);
+        let outcome = outcomes.find(|outcome| !outcome.lost.is_empty());
+        outcome.unwrap_or_default()
     }
 }
 

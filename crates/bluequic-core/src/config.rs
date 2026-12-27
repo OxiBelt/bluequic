@@ -1,0 +1,216 @@
+//! What an endpoint and its connections are configured with.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+use core::net::{SocketAddrV4, SocketAddrV6};
+use core::time::Duration;
+
+use crate::codec::VarInt;
+use crate::crypto::{AddressTokenKey, ClientCrypto, RandomSource, ResetTokenKey, ServerCrypto};
+
+/// The configuration of an endpoint, whether it is a client, a server or both.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct EndpointConfig {
+    /// The source of everything that an attacker must not predict.
+    pub random: Arc<dyn RandomSource>,
+    /// The key of stateless reset tokens. If it stays the same after a
+    /// restart, the endpoint can end connections it knows nothing of any more
+    /// (RFC 9000 §10.3).
+    pub reset_key: Arc<dyn ResetTokenKey>,
+    /// The length of the connection IDs this endpoint issues, at most 20.
+    ///
+    /// With zero, connections are told apart by the address of the peer: an
+    /// endpoint has one connection to each server, and the connection does
+    /// not survive a change of the server's address. An endpoint that accepts
+    /// connections uses at least 8 bytes. The default is 8.
+    pub connection_id_len: usize,
+    /// The largest UDP payload the endpoint can receive, at least 1200. The
+    /// default is 1472, what fits into an Ethernet frame with IPv4.
+    pub max_udp_payload_size: u16,
+}
+
+impl EndpointConfig {
+    /// The default configuration with this randomness and key.
+    pub fn new(random: Arc<dyn RandomSource>, reset_key: Arc<dyn ResetTokenKey>) -> Self {
+        Self {
+            random,
+            reset_key,
+            connection_id_len: 8,
+            max_udp_payload_size: 1472,
+        }
+    }
+}
+
+impl fmt::Debug for EndpointConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EndpointConfig")
+            .field("connection_id_len", &self.connection_id_len)
+            .field("max_udp_payload_size", &self.max_udp_payload_size)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How connections behave. Both sides have one; most values are this
+/// endpoint's own and need not match those of the peer.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct TransportConfig {
+    /// After how much time without a packet from the peer a connection is
+    /// lost. The lower value of both endpoints counts. `None` leaves it to the
+    /// peer; if the peer has none either, a connection to a peer that is gone
+    /// stays forever. The default is 30 seconds.
+    pub max_idle_timeout: Option<Duration>,
+    /// If set, a connection sends something after this much silence, so that
+    /// it does not time out. It must be well below the idle timeout.
+    pub keep_alive_interval: Option<Duration>,
+    /// How many bidirectional streams the peer may have open. A peer can
+    /// make this endpoint keep state for as many at once. The default is 100.
+    pub max_concurrent_bidi_streams: VarInt,
+    /// How many unidirectional streams the peer may have open. The default is
+    /// 100.
+    pub max_concurrent_uni_streams: VarInt,
+    /// How many bytes of a stream may wait for the application. Together with
+    /// the round-trip time it limits the rate of a stream. The default is
+    /// 1 MiB.
+    pub stream_receive_window: VarInt,
+    /// How many bytes of all streams may wait for the application. The default
+    /// is 8 MiB.
+    pub receive_window: VarInt,
+    /// How many bytes written to streams are kept until the peer acknowledges
+    /// them. The default is 8 MiB.
+    pub send_window: u64,
+    /// The round-trip time to assume before it is measured. The default is
+    /// the 333 ms of RFC 9002.
+    pub initial_rtt: Option<Duration>,
+    /// The largest UDP payload to look for on a path (RFC 9000 §14.3), or
+    /// `None` to stay at 1200 bytes.
+    ///
+    /// It must be `None` if the I/O layer cannot forbid that IP packets are
+    /// fragmented. The default is 1452, what fits into an Ethernet frame with
+    /// IPv6.
+    pub mtu_discovery: Option<u16>,
+    /// Whether to mark packets for explicit congestion notification while the
+    /// path supports it. The default is `true`.
+    pub ecn: bool,
+}
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Self {
+            max_idle_timeout: Some(Duration::from_secs(30)),
+            keep_alive_interval: None,
+            max_concurrent_bidi_streams: VarInt::from_u32(100),
+            max_concurrent_uni_streams: VarInt::from_u32(100),
+            stream_receive_window: VarInt::from_u32(1 << 20),
+            receive_window: VarInt::from_u32(8 << 20),
+            send_window: 8 << 20,
+            initial_rtt: None,
+            mtu_discovery: Some(1452),
+            ecn: true,
+        }
+    }
+}
+
+/// The configuration of an endpoint that accepts connections.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct ServerConfig {
+    /// The TLS configuration.
+    pub crypto: Arc<dyn ServerCrypto>,
+    /// The key of address validation tokens. Servers that share an address
+    /// share it, and it must outlive the tokens.
+    pub token_key: Arc<dyn AddressTokenKey>,
+    /// How connections behave.
+    pub transport: Arc<TransportConfig>,
+    /// The Unix time at the origin of the [`Instant`]s this endpoint gets.
+    /// Tokens carry the time of day, so that they are of use after a restart
+    /// and to other servers. With the default of zero they are not.
+    ///
+    /// [`Instant`]: crate::Instant
+    pub unix_time_of_origin: Duration,
+    /// How long a client may take to answer a Retry. The default is 15
+    /// seconds.
+    pub retry_token_lifetime: Duration,
+    /// How long a client can use a token from an earlier connection. The
+    /// default is one week.
+    pub token_lifetime: Duration,
+    /// How many such tokens a client gets when its address is validated. The
+    /// default is 2.
+    pub tokens_per_connection: u32,
+    /// Whether clients may change their address, on purpose or because a NAT
+    /// does. The default is `true`.
+    pub migration: bool,
+    /// The addresses clients should move to after the handshake (RFC 9000
+    /// §9.6). The endpoint must receive datagrams for them. The default is
+    /// none.
+    pub preferred_address: (Option<SocketAddrV4>, Option<SocketAddrV6>),
+    /// How many connection attempts may wait for the application's decision.
+    /// More are refused. The default is 4096.
+    pub max_incoming: usize,
+}
+
+impl ServerConfig {
+    /// The default configuration with this TLS configuration and key.
+    pub fn new(crypto: Arc<dyn ServerCrypto>, token_key: Arc<dyn AddressTokenKey>) -> Self {
+        Self {
+            crypto,
+            token_key,
+            transport: Arc::default(),
+            unix_time_of_origin: Duration::ZERO,
+            retry_token_lifetime: Duration::from_secs(15),
+            token_lifetime: Duration::from_secs(7 * 24 * 60 * 60),
+            tokens_per_connection: 2,
+            migration: true,
+            preferred_address: (None, None),
+            max_incoming: 4096,
+        }
+    }
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("transport", &self.transport)
+            .field("migration", &self.migration)
+            .field("preferred_address", &self.preferred_address)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The configuration of an outgoing connection.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct ClientConfig {
+    /// The TLS configuration.
+    pub crypto: Arc<dyn ClientCrypto>,
+    /// How the connection behaves.
+    pub transport: Arc<TransportConfig>,
+    /// A token from [`Event::NewToken`] of an earlier connection to the same
+    /// server. It can save a round trip. Using a token twice lets observers
+    /// link the connections (RFC 9000 §8.1.3).
+    ///
+    /// [`Event::NewToken`]: crate::Event::NewToken
+    pub token: Vec<u8>,
+}
+
+impl ClientConfig {
+    /// The default configuration with this TLS configuration.
+    pub fn new(crypto: Arc<dyn ClientCrypto>) -> Self {
+        Self {
+            crypto,
+            transport: Arc::default(),
+            token: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("transport", &self.transport)
+            .field("has_token", &!self.token.is_empty())
+            .finish_non_exhaustive()
+    }
+}

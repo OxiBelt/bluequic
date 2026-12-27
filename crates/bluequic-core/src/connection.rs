@@ -1,0 +1,606 @@
+//! One connection (RFC 9000 §5, §7 to §10).
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+use core::net::{IpAddr, SocketAddr};
+use core::time::Duration;
+
+use crate::cid::{ConnectionId, ResetToken};
+use crate::cid_state::{LocalIds, RemoteIds};
+use crate::codec::VarInt;
+use crate::config::{EndpointConfig, ServerConfig, TransportConfig};
+use crate::crypto::{ClientCrypto, EncryptionLevel, Keys, PacketProtection, Session};
+use crate::datagram::EcnCodepoint;
+use crate::error::{TransportError, TransportErrorCode};
+use crate::recovery::{ReceivedPackets, Recovery, Space, TimerContext};
+use crate::streams::{
+    Assembler, ReadError, SendBuffer, StreamConfig, StreamEvent, Streams, WriteError,
+};
+use crate::time::Instant;
+use crate::transport_parameters::TransportParameters;
+use crate::types::{Dir, Side, StreamId};
+
+mod close;
+mod error;
+mod handshake;
+mod migration;
+mod mtu;
+mod path;
+mod receive;
+mod timers;
+mod transmit;
+
+use close::State;
+pub use error::{ConnectError, ConnectionError};
+pub(crate) use handshake::local_parameters;
+use path::{Addresses, Path};
+
+/// Something that happened to a connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+    /// The handshake is complete: the peer is authenticated as far as TLS is
+    /// configured to do so.
+    Connected,
+    /// The handshake is confirmed (RFC 9001 §4.1.2): the peer completed it
+    /// too.
+    HandshakeConfirmed,
+    /// The server refused 0-RTT data. All streams opened so far are gone, and
+    /// stream IDs start from the beginning again.
+    ZeroRttRejected,
+    /// Something happened to a stream.
+    Stream(StreamEvent),
+    /// The server sent a token for a later connection, see
+    /// [`ClientConfig::token`](crate::ClientConfig::token).
+    NewToken(Vec<u8>),
+    /// The connection is lost. This is the last event. It does not come after
+    /// [`Connection::close`].
+    Lost(ConnectionError),
+}
+
+/// Something that an endpoint has for one of its connections.
+#[derive(Debug)]
+pub struct ConnectionEvent(pub(crate) ToConnection);
+
+#[derive(Debug)]
+pub(crate) enum ToConnection {
+    Datagram(Datagram),
+    /// Connection IDs to issue to the peer.
+    Ids(Vec<(ConnectionId, ResetToken)>),
+    /// A stateless reset arrived.
+    Reset,
+}
+
+/// A received datagram.
+#[derive(Debug)]
+pub(crate) struct Datagram {
+    pub(crate) remote: SocketAddr,
+    pub(crate) local_ip: Option<IpAddr>,
+    pub(crate) ecn: Option<EcnCodepoint>,
+    pub(crate) data: Vec<u8>,
+}
+
+/// Something that a connection has for its endpoint.
+#[derive(Debug)]
+pub struct EndpointEvent(pub(crate) ToEndpoint);
+
+impl EndpointEvent {
+    /// Whether this is the last event: the endpoint forgets the connection.
+    pub const fn is_drained(&self) -> bool {
+        matches!(self.0, ToEndpoint::Drained)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ToEndpoint {
+    /// The connection can issue this many more connection IDs.
+    NeedIds(usize),
+    /// The peer retired a connection ID.
+    Retired(ConnectionId),
+    /// All reset tokens the peer may use now, by address (RFC 9000 §10.3.1).
+    ResetTokens(Vec<(SocketAddr, ResetToken)>),
+    Drained,
+}
+
+/// What a connection has of its own for each packet number space.
+#[derive(Debug, Default)]
+struct SpaceState {
+    received: ReceivedPackets,
+    crypto_in: Assembler,
+    crypto_out: SendBuffer,
+}
+
+/// What only one side has.
+enum Role {
+    Client {
+        crypto: Arc<dyn ClientCrypto>,
+        /// The token for Initial packets, from a Retry or an earlier
+        /// connection.
+        token: Vec<u8>,
+    },
+    Server(Arc<ServerConfig>),
+}
+
+/// Whether a client sends 0-RTT data.
+#[derive(Debug)]
+enum ZeroRtt {
+    None,
+    /// With the parameters of the earlier connection.
+    Offered(Box<TransportParameters>),
+}
+
+/// How a connection starts.
+pub(crate) struct Setup {
+    pub(crate) endpoint: Arc<EndpointConfig>,
+    pub(crate) role: SetupRole,
+    pub(crate) session: Box<dyn Session>,
+    pub(crate) initial_keys: Keys,
+    pub(crate) remote: SocketAddr,
+    pub(crate) local_ip: Option<IpAddr>,
+    /// This endpoint's connection ID and its token.
+    pub(crate) local_id: (ConnectionId, ResetToken),
+    /// The connection ID of the client, or the one a client invents for the
+    /// server.
+    pub(crate) remote_id: ConnectionId,
+}
+
+pub(crate) enum SetupRole {
+    Client {
+        config: crate::config::ClientConfig,
+    },
+    Server {
+        config: Arc<ServerConfig>,
+        /// The second connection ID, for the preferred address.
+        preferred_id: Option<(ConnectionId, ResetToken)>,
+        /// Whether a token proved the address of the client.
+        is_validated: bool,
+    },
+}
+
+/// The state machine of one connection.
+///
+/// It does no I/O. Whoever drives it
+///
+/// * passes what the [`Endpoint`](crate::Endpoint) has for it to
+///   [`Self::handle_event`],
+/// * passes what it has for the endpoint, from [`Self::poll_endpoint_event`],
+///   to [`Endpoint::handle_event`](crate::Endpoint::handle_event),
+/// * calls [`Self::handle_timeout`] when [`Self::poll_timeout`] says so,
+/// * sends what [`Self::poll_transmit`] returns, and
+/// * acts on the events of [`Self::poll`].
+///
+/// Any call may change what these return. An order that works is to repeat
+/// them after each call until all of them are empty. They go on after the
+/// connection is lost, until the endpoint got an event that
+/// [`is_drained`](EndpointEvent::is_drained).
+pub struct Connection {
+    side: Side,
+    endpoint: Arc<EndpointConfig>,
+    config: Arc<TransportConfig>,
+    role: Role,
+
+    session: Box<dyn Session>,
+    protection: PacketProtection,
+    /// The level of the next bytes from the session.
+    send_level: EncryptionLevel,
+    is_complete: bool,
+    is_confirmed: bool,
+    zero_rtt: ZeroRtt,
+    /// The peer's transport parameters; the defaults until they arrive.
+    peer: TransportParameters,
+    has_peer_parameters: bool,
+    /// The Destination Connection ID of the client's first Initial, and on a
+    /// client the Source Connection ID of a Retry.
+    original_dst_id: ConnectionId,
+    retry_src_id: Option<ConnectionId>,
+    /// The Source Connection ID of the peer, once a packet authenticated it.
+    peer_src_id: Option<ConnectionId>,
+
+    spaces: [SpaceState; 3],
+    recovery: Recovery,
+    /// The packet number to leave out next (RFC 9000 §21.4).
+    skip_at: u64,
+    /// Packets without ack-eliciting frames since the last one with any.
+    ack_only: u32,
+    /// Packets that wait for their keys.
+    undecryptable: VecDeque<Undecryptable>,
+
+    path: Path,
+    /// Another path: one that was used before, or that may be used next.
+    other: Option<Path>,
+    next_generation: u64,
+    /// PATH_CHALLENGE frames to answer, and where they came from.
+    responses: VecDeque<(Addresses, [u8; 8])>,
+    /// The connection ID this endpoint had in the handshake.
+    handshake_id: ConnectionId,
+    /// The connection ID in the last packet that made the peer's path.
+    used_local_id: ConnectionId,
+    /// Whether the server certainly knows this client's address (RFC 9002
+    /// §6.2.2.1).
+    is_known_to_server: bool,
+    local_ids: LocalIds,
+    /// How many connection IDs the endpoint was asked for.
+    requested_ids: usize,
+    remote_ids: RemoteIds,
+    reset_tokens: Vec<(SocketAddr, ResetToken)>,
+
+    streams: Streams,
+    handshake_done_pending: bool,
+    tokens_pending: u32,
+    ping_pending: bool,
+
+    state: State,
+    /// When the peer was last heard of, or the first ack-eliciting packet
+    /// after that was sent (RFC 9000 §10.1).
+    active_at: Instant,
+    sent_since_active: bool,
+    /// When the pacer permits the next datagram.
+    paced_until: Option<Instant>,
+    events: VecDeque<Event>,
+    endpoint_events: VecDeque<ToEndpoint>,
+}
+
+/// A packet whose keys may still come.
+#[derive(Debug)]
+struct Undecryptable {
+    addresses: Addresses,
+    ecn: Option<EcnCodepoint>,
+    datagram_len: usize,
+    packet: Vec<u8>,
+}
+
+/// How many connection IDs of the peer this endpoint stores: one in use, one
+/// for each of two other paths, and some in reserve.
+const ACTIVE_ID_LIMIT: usize = 5;
+
+impl Connection {
+    /// Starts a connection. A client can send at once, a server handles its
+    /// first datagram next.
+    pub(crate) fn new(
+        setup: Setup,
+        original_dst_id: ConnectionId,
+        now: Instant,
+    ) -> Result<Self, TransportError> {
+        let (local_id, local_token) = setup.local_id;
+        let mut local_ids = LocalIds::new(local_id, local_token);
+        let (side, config, role, is_validated) = match setup.role {
+            SetupRole::Client { mut config } => {
+                handshake::drop_long_token(&mut config.token);
+                let role = Role::Client {
+                    crypto: config.crypto,
+                    token: config.token,
+                };
+                (Side::Client, config.transport, role, true)
+            }
+            SetupRole::Server {
+                config,
+                preferred_id,
+                is_validated,
+            } => {
+                if let Some((id, token)) = preferred_id {
+                    local_ids.issue_preferred(id, token);
+                }
+                let transport = config.transport.clone();
+                (Side::Server, transport, Role::Server(config), is_validated)
+            }
+        };
+        let addresses = Addresses {
+            remote: setup.remote,
+            local: setup.local_ip,
+        };
+        let mut connection = Self {
+            side,
+            path: Path::new(&config, addresses, 0, 0, is_validated),
+            streams: Streams::new(side, stream_config(&config)),
+            endpoint: setup.endpoint,
+            config,
+            role,
+            session: setup.session,
+            protection: PacketProtection::new(side, setup.initial_keys),
+            send_level: EncryptionLevel::Initial,
+            is_complete: false,
+            is_confirmed: false,
+            zero_rtt: ZeroRtt::None,
+            peer: TransportParameters::default(),
+            has_peer_parameters: false,
+            original_dst_id,
+            retry_src_id: None,
+            peer_src_id: side.is_server().then_some(setup.remote_id),
+            spaces: Default::default(),
+            recovery: Recovery::default(),
+            skip_at: 0,
+            ack_only: 0,
+            undecryptable: VecDeque::new(),
+            other: None,
+            next_generation: 1,
+            responses: VecDeque::new(),
+            handshake_id: local_id,
+            used_local_id: local_id,
+            is_known_to_server: false,
+            local_ids,
+            requested_ids: 0,
+            remote_ids: RemoteIds::new(setup.remote_id, ACTIVE_ID_LIMIT),
+            reset_tokens: Vec::new(),
+            handshake_done_pending: false,
+            tokens_pending: 0,
+            ping_pending: false,
+            state: State::Active,
+            active_at: now,
+            sent_since_active: false,
+            paced_until: None,
+            events: VecDeque::new(),
+            endpoint_events: VecDeque::new(),
+        };
+        let random = connection.random_u64()?;
+        connection.path.spin = random & 1 == 1;
+        connection.skip_at = 1 + (random >> 1) % 64;
+        if side.is_client() {
+            connection.offer_zero_rtt()?;
+            connection.drive_handshake(now)?;
+        }
+        Ok(connection)
+    }
+
+    /// Processes what the endpoint has for this connection.
+    pub fn handle_event(&mut self, now: Instant, event: ConnectionEvent) {
+        match event.0 {
+            ToConnection::Datagram(datagram) => {
+                self.on_datagram(now, datagram);
+            }
+            ToConnection::Ids(ids) => {
+                self.requested_ids = self.requested_ids.saturating_sub(ids.len());
+                for (id, token) in ids {
+                    self.local_ids.issue(id, token);
+                }
+            }
+            ToConnection::Reset => self.on_reset(now),
+        }
+        self.update_reset_tokens();
+    }
+
+    /// The next thing for the endpoint, which must learn all of them.
+    pub fn poll_endpoint_event(&mut self) -> Option<EndpointEvent> {
+        self.endpoint_events.pop_front().map(EndpointEvent)
+    }
+
+    /// The next thing the application should know.
+    pub fn poll(&mut self) -> Option<Event> {
+        // What streams have to say comes before the end of the connection.
+        if !matches!(self.events.front(), None | Some(Event::Lost(_))) {
+            return self.events.pop_front();
+        }
+        let event = self.streams.poll().map(Event::Stream);
+        event.or_else(|| self.events.pop_front())
+    }
+
+    /// Closes the connection with an error code of the application, unless it
+    /// is closed already. Data that was not delivered is lost.
+    pub fn close(&mut self, now: Instant, code: VarInt, reason: &[u8]) {
+        self.close_locally(now, code, reason);
+    }
+
+    /// The TLS session. Downcasting it to its type gives access to what only
+    /// that type has.
+    pub fn session(&self) -> &dyn Session {
+        &*self.session
+    }
+
+    /// The TLS session, to give it an answer that it waits for. Call
+    /// [`Self::resume_handshake`] afterwards. The transport feeds the session
+    /// itself; to call the methods of [`Session`] that do so breaks the
+    /// connection.
+    pub fn session_mut(&mut self) -> &mut dyn Session {
+        &mut *self.session
+    }
+
+    /// Continues a handshake that waited for an answer from outside.
+    pub fn resume_handshake(&mut self, now: Instant) {
+        if self.is_closed() {
+            return;
+        }
+        match self.drive_handshake(now) {
+            Ok(()) => self.retry_undecryptable(now),
+            Err(error) => self.fail(now, error),
+        }
+        self.update_reset_tokens();
+    }
+
+    /// Changes to new packet protection keys (RFC 9001 §6), and returns
+    /// whether that is possible now. The connection does this itself when it
+    /// has to.
+    pub fn update_keys(&mut self, now: Instant) -> bool {
+        let pto = self.pto();
+        self.protection.update_keys(now, pto)
+    }
+
+    /// Has the peer acknowledge something, to keep the connection alive or to
+    /// find out whether it is.
+    pub fn ping(&mut self) {
+        self.ping_pending = true;
+    }
+
+    /// Which side this endpoint is.
+    pub fn side(&self) -> Side {
+        self.side
+    }
+
+    /// Where the connection currently sends to. It may change.
+    pub fn remote_address(&self) -> SocketAddr {
+        self.path.addresses.remote
+    }
+
+    /// The local address at which the peer's packets arrive, if the I/O layer
+    /// tells it.
+    pub fn local_ip(&self) -> Option<IpAddr> {
+        self.path.addresses.local
+    }
+
+    /// Whether the handshake is not complete yet.
+    pub fn is_handshaking(&self) -> bool {
+        !self.is_complete
+    }
+
+    /// Whether the connection is closed or lost.
+    pub fn is_closed(&self) -> bool {
+        !matches!(self.state, State::Active)
+    }
+
+    /// The smoothed round-trip time, or the assumed one before the first
+    /// measurement.
+    pub fn rtt(&self) -> Duration {
+        self.path.state.rtt.smoothed()
+    }
+
+    /// The largest datagram the connection currently sends.
+    pub fn max_datagram_size(&self) -> u16 {
+        self.path.mtu.current()
+    }
+}
+
+/// Streams. The peer's flow control limits are known once the handshake is
+/// complete; before that, a server knows them once it has the ClientHello, and
+/// a client that resumes uses those of the earlier connection.
+impl Connection {
+    /// Opens a stream, or returns `None` if the peer permits no more now.
+    /// [`StreamEvent::Available`] follows then.
+    pub fn open(&mut self, dir: Dir) -> Option<StreamId> {
+        if self.is_closed() {
+            return None;
+        }
+        self.streams.open(dir)
+    }
+
+    /// The next stream that the peer opened, after [`StreamEvent::Opened`].
+    pub fn accept(&mut self, dir: Dir) -> Option<StreamId> {
+        self.streams.accept(dir)
+    }
+
+    /// Reads from a stream. `Ok(0)` for a buffer with room is the end.
+    ///
+    /// Data that arrived before a connection was lost can still be read.
+    pub fn read(&mut self, id: StreamId, out: &mut [u8]) -> Result<usize, ReadError> {
+        self.streams.read(id, out)
+    }
+
+    /// Discards what a stream receives and asks the peer to stop sending.
+    pub fn stop(&mut self, id: StreamId, error_code: VarInt) -> Result<(), ReadError> {
+        self.streams.stop(id, error_code)
+    }
+
+    /// Writes to a stream, and returns how many bytes it took: at least one
+    /// unless `data` is empty.
+    pub fn write(&mut self, id: StreamId, data: &[u8]) -> Result<usize, WriteError> {
+        if self.is_closed() {
+            return Err(WriteError::Closed);
+        }
+        self.streams.write(id, data)
+    }
+
+    /// Ends a stream after what was written.
+    pub fn finish(&mut self, id: StreamId) -> Result<(), WriteError> {
+        self.streams.finish(id)
+    }
+
+    /// Ends a stream at once. What was not delivered is dropped.
+    pub fn reset(&mut self, id: StreamId, error_code: VarInt) -> Result<(), WriteError> {
+        self.streams.reset(id, error_code)
+    }
+
+    /// Sets the priority of a stream. Data of streams with a higher priority
+    /// goes first. The default is zero.
+    pub fn set_priority(&mut self, id: StreamId, priority: i32) -> Result<(), WriteError> {
+        self.streams.set_priority(id, priority)
+    }
+}
+
+impl Connection {
+    /// Random bits.
+    fn random_u64(&self) -> Result<u64, TransportError> {
+        let mut bytes = [0; 8];
+        self.endpoint.random.fill(&mut bytes).map_err(|_| {
+            TransportError::new(
+                TransportErrorCode::INTERNAL_ERROR,
+                "the random source failed",
+            )
+        })?;
+        Ok(u64::from_ne_bytes(bytes))
+    }
+
+    /// Asks the endpoint for the connection IDs that the peer has room for.
+    fn request_ids(&mut self) {
+        let wanted = self.local_ids.wanted().saturating_sub(self.requested_ids);
+        if wanted > 0 {
+            self.requested_ids += wanted;
+            self.endpoint_events.push_back(ToEndpoint::NeedIds(wanted));
+        }
+    }
+
+    /// The longest time by which the peer delays acknowledgments.
+    fn peer_max_ack_delay(&self) -> Duration {
+        Duration::from_millis(self.peer.max_ack_delay)
+    }
+
+    /// The probe timeout of the path in use, without backoff.
+    fn pto(&self) -> Duration {
+        let base = self.path.state.rtt.pto_base();
+        base.saturating_add(self.peer_max_ack_delay())
+    }
+
+    /// Whether the anti-amplification limit keeps the connection from sending.
+    fn is_amplification_limited(&self) -> bool {
+        match self.path.datagram_limit() {
+            None => true,
+            // Packets of the handshake need a full datagram.
+            Some(limit) => limit < usize::from(mtu::MIN_MTU) && !self.is_complete,
+        }
+    }
+
+    fn timer_context(&self) -> TimerContext {
+        let may_be_unknown =
+            self.side.is_client() && !self.is_known_to_server && !self.is_confirmed;
+        let space = if self.protection.can_seal(EncryptionLevel::Handshake) {
+            Space::Handshake
+        } else {
+            Space::Initial
+        };
+        TimerContext {
+            handshake_confirmed: self.is_confirmed,
+            is_blocked: self.is_amplification_limited(),
+            unblock: may_be_unknown.then_some(space),
+            max_ack_delay: self.peer_max_ack_delay(),
+        }
+    }
+}
+
+fn stream_config(config: &TransportConfig) -> StreamConfig {
+    // What a peer may make this endpoint buffer must fit into its memory.
+    let window = |window: VarInt| window.into_u64().min(isize::MAX as u64);
+    StreamConfig {
+        max_concurrent: [
+            config.max_concurrent_bidi_streams.into_u64(),
+            config.max_concurrent_uni_streams.into_u64(),
+        ],
+        stream_window: window(config.stream_receive_window),
+        window: window(config.receive_window),
+        send_buffer: config.send_window,
+    }
+}
+
+impl fmt::Debug for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Connection")
+            .field("side", &self.side)
+            .field("remote", &self.path.addresses.remote)
+            .field("state", &self.state)
+            .field("complete", &self.is_complete)
+            .field("confirmed", &self.is_confirmed)
+            .field("protection", &self.protection)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests;

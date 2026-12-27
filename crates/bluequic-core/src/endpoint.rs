@@ -1,0 +1,654 @@
+//! What the connections on one UDP socket share (RFC 9000 §5.2).
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+use core::net::{IpAddr, SocketAddr};
+
+use crate::cid::{ConnectionId, MAX_CID_LEN, ResetToken};
+use crate::config::{ClientConfig, EndpointConfig, ServerConfig};
+use crate::connection::{
+    ConnectError, Connection, ConnectionError, ConnectionEvent, Datagram, EndpointEvent, Setup,
+    SetupRole, ToConnection, ToEndpoint, local_parameters,
+};
+use crate::crypto::CryptoError;
+use crate::datagram::{EcnCodepoint, Transmit};
+use crate::error::{TransportError, TransportErrorCode};
+use crate::packet::{InvariantHeader, LongType, Packet, PacketKind, write_version_negotiation};
+use crate::time::Instant;
+use crate::token::{self, TokenId, Validation};
+use crate::transport_parameters::PreferredAddress;
+use crate::types::{Side, Version};
+
+mod response;
+
+/// The size below which a server ignores the first packet of a client (RFC
+/// 9000 §14.1).
+const MIN_INITIAL: usize = 1200;
+/// The shortest connection ID that a client may invent for a server (RFC 9000
+/// §7.2). This endpoint's own are as long if it accepts connections, so that
+/// nobody guesses them.
+const MIN_INITIAL_ID: usize = 8;
+/// How many datagrams of a connection attempt wait for the decision.
+const MAX_WAITING: usize = 16;
+/// How many used tokens are remembered, so that each works once (RFC 9000
+/// §8.1.4). An address that sends old ones anyway gets Initial packets of a
+/// handshake, no more.
+const MAX_USED_TOKENS: usize = 1 << 14;
+
+/// Tells the connections of an endpoint apart. A handle is never used again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnectionHandle(u64);
+
+/// What a received datagram led to.
+#[derive(Debug)]
+pub enum DatagramEvent {
+    /// The datagram belongs to a connection, which processes the event with
+    /// [`Connection::handle_event`]. To drop such an event is like losing the
+    /// datagram on the network.
+    Connection(ConnectionHandle, ConnectionEvent),
+    /// A client wants to connect.
+    Incoming(Incoming),
+    /// The endpoint answers without a connection. The datagram to send is in
+    /// the buffer that it got.
+    Response(Transmit),
+}
+
+/// A connection attempt that waits for a decision:
+/// [`Endpoint::accept`], [`Endpoint::refuse`], [`Endpoint::retry`] or
+/// [`Endpoint::ignore`].
+///
+/// The endpoint keeps the packets of the client until one of them is called,
+/// and refuses more clients once
+/// [`max_incoming`](ServerConfig::max_incoming) of them wait. Nothing about
+/// the client is authenticated.
+#[derive(Debug)]
+#[must_use = "the endpoint keeps the packets until it learns the decision"]
+pub struct Incoming {
+    key: u64,
+    remote: SocketAddr,
+    local_ip: Option<IpAddr>,
+    dst_id: ConnectionId,
+    src_id: ConnectionId,
+    validation: Validation,
+}
+
+impl Incoming {
+    /// The address the client claims to have.
+    pub fn remote_address(&self) -> SocketAddr {
+        self.remote
+    }
+
+    /// The local address at which the packet arrived, if the I/O layer tells
+    /// it.
+    pub fn local_ip(&self) -> Option<IpAddr> {
+        self.local_ip
+    }
+
+    /// Whether a token proved that the client receives at its address.
+    pub fn is_address_validated(&self) -> bool {
+        self.validation != Validation::None
+    }
+
+    /// Whether [`Endpoint::retry`] is possible: a client answers one Retry
+    /// only.
+    pub fn may_retry(&self) -> bool {
+        !matches!(self.validation, Validation::Retry { .. })
+    }
+}
+
+/// Where a connection ID leads.
+#[derive(Clone, Copy, Debug)]
+enum Target {
+    Connection(ConnectionHandle),
+    Incoming(u64),
+}
+
+/// What leads to a connection, to forget it all at once.
+#[derive(Debug, Default)]
+struct Entry {
+    ids: BTreeSet<ConnectionId>,
+    /// The connection ID that a client invented for this server.
+    initial: Option<(SocketAddr, ConnectionId)>,
+    /// The server of a client without connection IDs.
+    address: Option<SocketAddr>,
+    tokens: Vec<(SocketAddr, HiddenToken)>,
+}
+
+/// A reset token after a pseudorandom function: comparing these tells nobody
+/// anything about tokens (RFC 9000 §10.3.1).
+type HiddenToken = [u8; ResetToken::LEN];
+
+/// The state of a UDP socket: it creates connections and finds the one that a
+/// datagram belongs to.
+///
+/// It does no I/O and owns no connections. Whoever drives it moves events
+/// between the endpoint and its connections, as [`Connection`] describes.
+pub struct Endpoint {
+    config: Arc<EndpointConfig>,
+    server: Option<Arc<ServerConfig>>,
+    connections: BTreeMap<ConnectionHandle, Entry>,
+    next_key: u64,
+    /// The connection IDs this endpoint issued.
+    ids: BTreeMap<ConnectionId, ConnectionHandle>,
+    /// Connection IDs that clients invented. They are only told apart
+    /// together with the address, or a client could take those of others.
+    initial_ids: BTreeMap<(SocketAddr, ConnectionId), Target>,
+    addresses: BTreeMap<SocketAddr, ConnectionHandle>,
+    reset_tokens: BTreeMap<(SocketAddr, HiddenToken), ConnectionHandle>,
+    /// The datagrams of clients that wait for a decision.
+    incoming: BTreeMap<u64, Vec<Datagram>>,
+    used_tokens: BTreeSet<TokenId>,
+    used_order: VecDeque<TokenId>,
+}
+
+impl Endpoint {
+    /// Creates an endpoint, which accepts connections if it has a
+    /// configuration for that.
+    pub fn new(config: Arc<EndpointConfig>, server: Option<Arc<ServerConfig>>) -> Self {
+        let mut len = config.connection_id_len.min(MAX_CID_LEN);
+        if server.is_some() {
+            len = len.max(MIN_INITIAL_ID);
+        }
+        let config = if len == config.connection_id_len {
+            config
+        } else {
+            let mut config = EndpointConfig::clone(&config);
+            config.connection_id_len = len;
+            Arc::new(config)
+        };
+        Self {
+            config,
+            server,
+            connections: BTreeMap::new(),
+            next_key: 0,
+            ids: BTreeMap::new(),
+            initial_ids: BTreeMap::new(),
+            addresses: BTreeMap::new(),
+            reset_tokens: BTreeMap::new(),
+            incoming: BTreeMap::new(),
+            used_tokens: BTreeSet::new(),
+            used_order: VecDeque::new(),
+        }
+    }
+
+    /// Stops accepting connections. Those that exist go on.
+    pub fn stop_accepting(&mut self) {
+        self.server = None;
+    }
+
+    /// How many connections exist, with those that are closed but not
+    /// forgotten yet.
+    pub fn connection_count(&self) -> usize {
+        self.connections.len()
+    }
+
+    /// Processes a datagram that arrived from `remote`.
+    ///
+    /// `local_ip` is the local address it was sent to, if known, and `ecn` its
+    /// marking. `out` is a buffer for an answer, which it clears first.
+    pub fn handle_datagram(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        local_ip: Option<IpAddr>,
+        ecn: Option<EcnCodepoint>,
+        datagram: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Option<DatagramEvent> {
+        out.clear();
+        let received = || Datagram {
+            remote,
+            local_ip,
+            ecn,
+            data: datagram.to_vec(),
+        };
+        let header = InvariantHeader::parse(datagram).ok()?;
+        let dst_id = match header {
+            InvariantHeader::Long { dst_cid, .. } => Some(dst_cid),
+            InvariantHeader::Short { rest } => rest.get(..self.config.connection_id_len),
+        };
+        let dst_id = dst_id.and_then(|id| ConnectionId::new(id).ok());
+        match dst_id.and_then(|id| self.route(remote, &id)) {
+            Some(Target::Connection(handle)) => {
+                let event = ConnectionEvent(ToConnection::Datagram(received()));
+                return Some(DatagramEvent::Connection(handle, event));
+            }
+            Some(Target::Incoming(key)) => {
+                if let Some(waiting) = self.incoming.get_mut(&key)
+                    && waiting.len() < MAX_WAITING
+                {
+                    waiting.push(received());
+                }
+                return None;
+            }
+            None => {}
+        }
+        if let Some(handle) = self.find_reset(remote, datagram) {
+            let event = ConnectionEvent(ToConnection::Reset);
+            return Some(DatagramEvent::Connection(handle, event));
+        }
+
+        let size = match header {
+            InvariantHeader::Short { .. } => {
+                self.write_stateless_reset(&dst_id?, datagram.len(), out)?;
+                out.len()
+            }
+            InvariantHeader::Long {
+                version,
+                dst_cid,
+                src_cid,
+                ..
+            } => {
+                if self.server.is_none()
+                    || version == Version::NEGOTIATION
+                    || datagram.len() < MIN_INITIAL
+                {
+                    return None;
+                }
+                if version.is_supported() {
+                    return self.on_first_packet(now, received(), out);
+                }
+                let mut random = [0; 5];
+                self.config.random.fill(&mut random).ok()?;
+                let [bits, reserved @ ..] = random;
+                // Clients must cope with versions that nobody has (§6.3).
+                let reserved = u32::from_be_bytes(reserved) & 0xf0f0_f0f0 | 0x0a0a_0a0a;
+                let versions = [Version(reserved), Version::V1];
+                write_version_negotiation(out, bits, src_cid, dst_cid, &versions);
+                out.len()
+            }
+        };
+        Some(DatagramEvent::Response(Transmit {
+            source_ip: local_ip,
+            ..Transmit::new(remote, size)
+        }))
+    }
+
+    fn route(&self, remote: SocketAddr, dst_id: &ConnectionId) -> Option<Target> {
+        if self.config.connection_id_len == 0 {
+            return self.addresses.get(&remote).copied().map(Target::Connection);
+        }
+        let issued = self.ids.get(dst_id).copied().map(Target::Connection);
+        issued.or_else(|| self.initial_ids.get(&(remote, *dst_id)).copied())
+    }
+
+    /// The first packet of a client, or one that came before it.
+    fn on_first_packet(
+        &mut self,
+        now: Instant,
+        datagram: Datagram,
+        out: &mut Vec<u8>,
+    ) -> Option<DatagramEvent> {
+        let server = self.server.clone()?;
+        let packet = Packet::parse(&datagram.data, self.config.connection_id_len).ok()?;
+        let PacketKind::Long {
+            ty: LongType::Initial,
+            src_cid,
+            token,
+            ..
+        } = packet.kind
+        else {
+            return None;
+        };
+        let (remote, dst_id) = (datagram.remote, packet.dst_cid);
+        if dst_id.len() < MIN_INITIAL_ID {
+            return None;
+        }
+        let token = &datagram.data[token];
+        let mut validation = token::validate(&server, token, remote, &dst_id, now);
+        if let Validation::Earlier(id) = validation
+            && !self.use_token(id)
+        {
+            validation = Validation::None;
+        }
+        let incoming = Incoming {
+            key: self.next_key,
+            remote,
+            local_ip: datagram.local_ip,
+            dst_id,
+            src_id: src_cid,
+            validation,
+        };
+        let refusal = if validation == Validation::InvalidRetry {
+            TransportErrorCode::INVALID_TOKEN
+        } else if self.incoming.len() >= server.max_incoming {
+            TransportErrorCode::CONNECTION_REFUSED
+        } else {
+            self.next_key += 1;
+            let target = Target::Incoming(incoming.key);
+            self.initial_ids.insert((remote, dst_id), target);
+            self.incoming.insert(incoming.key, alloc::vec![datagram]);
+            return Some(DatagramEvent::Incoming(incoming));
+        };
+        let transmit = response::write_refusal(&server, &incoming, refusal, out)?;
+        Some(DatagramEvent::Response(transmit))
+    }
+
+    /// Whether a token was not used before.
+    fn use_token(&mut self, id: TokenId) -> bool {
+        if !self.used_tokens.insert(id) {
+            return false;
+        }
+        self.used_order.push_back(id);
+        if self.used_order.len() > MAX_USED_TOKENS
+            && let Some(oldest) = self.used_order.pop_front()
+        {
+            self.used_tokens.remove(&oldest);
+        }
+        true
+    }
+
+    /// Accepts a client. The connection may be closed already, if the client's
+    /// first packets contain an error; then it only has to tell the client.
+    pub fn accept(
+        &mut self,
+        incoming: Incoming,
+        now: Instant,
+    ) -> Result<(ConnectionHandle, Connection), ConnectionError> {
+        let internal = |reason: &'static str| {
+            TransportError::new(TransportErrorCode::INTERNAL_ERROR, reason).into()
+        };
+        let waiting = self.forget_incoming(&incoming);
+        let Some(server) = self.server.clone() else {
+            return Err(internal("the endpoint does not accept connections"));
+        };
+        let no_random = |_| internal("the random source failed");
+        let local_id = self.new_id().map_err(no_random)?;
+        let mut params = local_parameters(&self.config, &server.transport, local_id.0);
+        params.stateless_reset_token = Some(local_id.1);
+        params.disable_active_migration = !server.migration;
+        params.original_destination_connection_id = Some(incoming.dst_id);
+        if let Validation::Retry { original_dst_id } = incoming.validation {
+            params.original_destination_connection_id = Some(original_dst_id);
+            params.retry_source_connection_id = Some(incoming.dst_id);
+        }
+        let mut preferred_id = None;
+        if let (ipv4, ipv6) = server.preferred_address
+            && (ipv4.is_some() || ipv6.is_some())
+        {
+            let (id, token) = self.new_id().map_err(no_random)?;
+            preferred_id = Some((id, token));
+            params.preferred_address = Some(PreferredAddress {
+                ipv4,
+                ipv6,
+                connection_id: id,
+                stateless_reset_token: token,
+            });
+        }
+        let params = params
+            .encode(Side::Server)
+            .map_err(|_| internal("the configuration has invalid values"))?;
+        let session = server.crypto.start_session(Version::V1, params);
+        let session = session.map_err(|_| internal("the TLS session does not start"))?;
+        let keys = (server.crypto).initial_keys(Version::V1, &incoming.dst_id, Side::Server);
+        let setup = Setup {
+            endpoint: self.config.clone(),
+            role: SetupRole::Server {
+                config: server,
+                preferred_id,
+                is_validated: incoming.is_address_validated(),
+            },
+            session,
+            initial_keys: keys.map_err(|_| internal("no Initial keys"))?,
+            remote: incoming.remote,
+            local_ip: incoming.local_ip,
+            local_id,
+            remote_id: incoming.src_id,
+        };
+        let mut connection = Connection::new(setup, incoming.dst_id, now)?;
+
+        let mut waiting = waiting.into_iter();
+        let is_genuine = waiting
+            .next()
+            .is_some_and(|first| connection.on_datagram(now, first));
+        if !is_genuine {
+            let code = TransportErrorCode::PROTOCOL_VIOLATION;
+            return Err(TransportError::new(code, "the first packet is not genuine").into());
+        }
+        for datagram in waiting {
+            connection.on_datagram(now, datagram);
+        }
+
+        let handle = self.new_handle();
+        let initial = (incoming.remote, incoming.dst_id);
+        self.initial_ids.insert(initial, Target::Connection(handle));
+        let mut entry = Entry {
+            initial: Some(initial),
+            ..Entry::default()
+        };
+        for (id, _) in [Some(local_id), preferred_id].into_iter().flatten() {
+            self.ids.insert(id, handle);
+            entry.ids.insert(id);
+        }
+        self.connections.insert(handle, entry);
+        Ok((handle, connection))
+    }
+
+    /// Tells a client that it cannot connect. Returns the datagram that says
+    /// so, if there is one.
+    pub fn refuse(&mut self, incoming: Incoming, out: &mut Vec<u8>) -> Option<Transmit> {
+        out.clear();
+        self.forget_incoming(&incoming);
+        let server = self.server.as_ref()?;
+        let code = TransportErrorCode::CONNECTION_REFUSED;
+        response::write_refusal(server, &incoming, code, out)
+    }
+
+    /// Has a client prove its address before anything else happens (RFC 9000
+    /// §8.1.2). The client then sends its first packet again, and there is
+    /// another [`Incoming`], whose address is validated.
+    ///
+    /// If [`Incoming::may_retry`] is false, this refuses the client.
+    pub fn retry(
+        &mut self,
+        incoming: Incoming,
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> Option<Transmit> {
+        if !incoming.may_retry() {
+            return self.refuse(incoming, out);
+        }
+        out.clear();
+        self.forget_incoming(&incoming);
+        let (src_id, _) = self.new_id().ok()?;
+        let server = self.server.as_ref()?;
+        response::write_retry(server, &incoming, src_id, now, out)
+    }
+
+    /// Forgets a client without an answer.
+    pub fn ignore(&mut self, incoming: Incoming) {
+        self.forget_incoming(&incoming);
+    }
+
+    fn forget_incoming(&mut self, incoming: &Incoming) -> Vec<Datagram> {
+        self.initial_ids.remove(&(incoming.remote, incoming.dst_id));
+        self.incoming.remove(&incoming.key).unwrap_or_default()
+    }
+
+    /// Starts a connection to a server.
+    ///
+    /// `server_name` is the name whose certificate the server must have.
+    pub fn connect(
+        &mut self,
+        now: Instant,
+        config: ClientConfig,
+        remote: SocketAddr,
+        server_name: &str,
+    ) -> Result<(ConnectionHandle, Connection), ConnectError> {
+        if remote.port() == 0 || remote.ip().is_unspecified() || remote.ip().is_multicast() {
+            return Err(ConnectError::InvalidAddress);
+        }
+        let has_ids = self.config.connection_id_len > 0;
+        if !has_ids && self.addresses.contains_key(&remote) {
+            return Err(ConnectError::AddressInUse);
+        }
+        let local_id = self.new_id()?;
+        let params = local_parameters(&self.config, &config.transport, local_id.0)
+            .encode(Side::Client)
+            .map_err(ConnectError::InvalidConfiguration)?;
+        let mut remote_id = [0; MIN_INITIAL_ID];
+        self.config.random.fill(&mut remote_id)?;
+        let remote_id = ConnectionId::new(&remote_id).unwrap_or(ConnectionId::EMPTY);
+        let crypto = &config.crypto;
+        let setup = Setup {
+            endpoint: self.config.clone(),
+            session: crypto.start_session(Version::V1, server_name, params)?,
+            initial_keys: crypto.initial_keys(Version::V1, &remote_id, Side::Client)?,
+            role: SetupRole::Client { config },
+            remote,
+            local_ip: None,
+            local_id,
+            remote_id,
+        };
+        let connection = Connection::new(setup, remote_id, now).map_err(ConnectError::Transport)?;
+
+        let handle = self.new_handle();
+        let mut entry = Entry::default();
+        if has_ids {
+            self.ids.insert(local_id.0, handle);
+            entry.ids.insert(local_id.0);
+        } else {
+            self.addresses.insert(remote, handle);
+            entry.address = Some(remote);
+        }
+        self.connections.insert(handle, entry);
+        Ok((handle, connection))
+    }
+
+    /// Processes what a connection has for the endpoint. Returns what the
+    /// connection must process then; that must not get lost.
+    pub fn handle_event(
+        &mut self,
+        handle: ConnectionHandle,
+        event: EndpointEvent,
+    ) -> Option<ConnectionEvent> {
+        match event.0 {
+            ToEndpoint::NeedIds(count) => {
+                let mut ids = Vec::new();
+                for _ in 0..count {
+                    // With fewer the peer can move less often, no more.
+                    let Ok(id) = self.new_id() else {
+                        break;
+                    };
+                    let entry = self.connections.get_mut(&handle)?;
+                    self.ids.insert(id.0, handle);
+                    entry.ids.insert(id.0);
+                    ids.push(id);
+                }
+                return Some(ConnectionEvent(ToConnection::Ids(ids)));
+            }
+            ToEndpoint::Retired(id) => {
+                if let Some(entry) = self.connections.get_mut(&handle)
+                    && entry.ids.remove(&id)
+                {
+                    self.ids.remove(&id);
+                }
+            }
+            ToEndpoint::ResetTokens(tokens) => {
+                let tokens = tokens
+                    .into_iter()
+                    .filter_map(|(remote, token)| Some((remote, self.hide(token.as_bytes())?)));
+                let tokens: Vec<_> = tokens.collect();
+                let entry = self.connections.get_mut(&handle)?;
+                for key in core::mem::replace(&mut entry.tokens, tokens.clone()) {
+                    self.reset_tokens.remove(&key);
+                }
+                for key in tokens {
+                    self.reset_tokens.insert(key, handle);
+                }
+            }
+            ToEndpoint::Drained => {
+                let entry = self.connections.remove(&handle)?;
+                for id in &entry.ids {
+                    self.ids.remove(id);
+                }
+                for key in &entry.tokens {
+                    self.reset_tokens.remove(key);
+                }
+                if let Some(initial) = entry.initial {
+                    self.initial_ids.remove(&initial);
+                }
+                if let Some(address) = entry.address {
+                    self.addresses.remove(&address);
+                }
+            }
+        }
+        None
+    }
+
+    fn hide(&self, token: &[u8; ResetToken::LEN]) -> Option<HiddenToken> {
+        let input = ConnectionId::new(token).ok()?;
+        Some(*self.config.reset_key.reset_token(&input).as_bytes())
+    }
+
+    /// The connection that a stateless reset is for.
+    fn find_reset(&self, remote: SocketAddr, datagram: &[u8]) -> Option<ConnectionHandle> {
+        let token = datagram.last_chunk()?;
+        let (min, max) = ([0; ResetToken::LEN], [0xff; ResetToken::LEN]);
+        // Most addresses have none, and then there is nothing to compute.
+        self.reset_tokens
+            .range((remote, min)..=(remote, max))
+            .next()?;
+        let key = (remote, self.hide(token)?);
+        self.reset_tokens.get(&key).copied()
+    }
+
+    /// Tells a peer that this endpoint knows nothing of a connection (RFC 9000
+    /// §10.3), if the packet that says so can be shorter than the received
+    /// one.
+    fn write_stateless_reset(
+        &self,
+        dst_id: &ConnectionId,
+        received: usize,
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        // At least as long as the shortest packet with such an ID that looks
+        // genuine, and otherwise like any small packet.
+        const MIN: usize = 21;
+        const MAX: usize = 48;
+        let max = received.checked_sub(1).filter(|max| *max >= MIN)?;
+        if dst_id.is_empty() {
+            return None;
+        }
+        let mut random = [0; MAX];
+        self.config.random.fill(&mut random).ok()?;
+        let size = max.min(MAX - usize::from(random[MAX - 1] % 8));
+        out.extend_from_slice(&random[..size - ResetToken::LEN]);
+        // A short header with the fixed bit.
+        out[0] = out[0] & 0x3f | 0x40;
+        out.extend_from_slice(self.config.reset_key.reset_token(dst_id).as_bytes());
+        Some(())
+    }
+
+    /// A connection ID that is not in use, and its reset token.
+    fn new_id(&self) -> Result<(ConnectionId, ResetToken), CryptoError> {
+        let mut bytes = [0; MAX_CID_LEN];
+        let bytes = &mut bytes[..self.config.connection_id_len];
+        loop {
+            self.config.random.fill(bytes)?;
+            let id = ConnectionId::new(bytes).unwrap_or(ConnectionId::EMPTY);
+            if id.is_empty() || !self.ids.contains_key(&id) {
+                return Ok((id, self.config.reset_key.reset_token(&id)));
+            }
+        }
+    }
+
+    fn new_handle(&mut self) -> ConnectionHandle {
+        let handle = ConnectionHandle(self.next_key);
+        self.next_key += 1;
+        handle
+    }
+}
+
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("config", &self.config)
+            .field("server", &self.server)
+            .field("connections", &self.connections.len())
+            .field("incoming", &self.incoming.len())
+            .finish_non_exhaustive()
+    }
+}

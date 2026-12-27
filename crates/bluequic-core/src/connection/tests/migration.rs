@@ -1,0 +1,184 @@
+//! Changing addresses.
+
+use super::*;
+
+const MOVED: &str = "192.0.2.1:50001";
+
+fn moved_network() -> Network {
+    let mut network = Network::connected(server_config(), client_config());
+    network.client_address = address(MOVED);
+    network
+}
+
+#[test]
+fn a_rebound_client_is_followed_and_validated() {
+    let mut network = moved_network();
+    let old_id = network.server.conn().path.remote_id;
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, pattern(20_000));
+    network.run(ms(200));
+    assert_eq!(network.server.received[&id], (pattern(20_000), true));
+    let server = network.server.conn();
+    assert_eq!(server.remote_address(), address(MOVED));
+    assert!(server.path.is_validated && server.path.challenge.is_none());
+    // The client does not know of it, so the connection IDs stay.
+    assert_eq!(server.path.remote_id, old_id);
+    network.run(Duration::from_secs(5));
+    assert!(network.server.conn().other.is_none());
+}
+
+#[test]
+fn a_client_that_moves_takes_new_connection_ids() {
+    let mut network = moved_network();
+    let old = network.server.conn().path.remote_id;
+    let now = network.now;
+    assert!(network.client.conn().change_local_address(now));
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, pattern(20_000));
+    network.run(ms(200));
+    let server = network.server.conn();
+    assert_eq!(server.remote_address(), address(MOVED));
+    assert!(server.path.is_validated);
+    assert_ne!(server.path.remote_id, old);
+    assert_eq!(network.client.conn().path.remote_id, 1);
+    // The retired connection IDs are replaced, so it can move often.
+    for port in 50_002..50_012 {
+        network.client_address.set_port(port);
+        let now = network.now;
+        assert!(network.client.conn().change_local_address(now), "{port}");
+        network.run(Duration::from_secs(4));
+        assert_eq!(network.server.conn().remote_address().port(), port);
+        assert!(network.server.conn().path.is_validated);
+    }
+    assert_eq!(network.client.is_lost(), None);
+}
+
+/// RFC 9000 §9.3.2: someone copies a packet and sends it from elsewhere.
+#[test]
+fn a_spoofed_address_is_given_up() {
+    let mut network = Network::connected(server_config(), client_config());
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, b"x".to_vec());
+    let sent = network.sent[1];
+    let victim = address("203.0.113.9:99");
+    network.run_with(ms(300), &mut |packet| {
+        if packet.from == address(CLIENT) {
+            packet.from = victim;
+        }
+        packet.to != victim
+    });
+    let server = network.server.conn();
+    assert_eq!(server.remote_address(), victim);
+    assert!(!server.path.is_validated);
+    let to_victim = network.sent[1].1 - sent.1;
+    assert!(to_victim < 6 * 1200, "{to_victim}");
+    network.run(Duration::from_secs(5));
+    let server = network.server.conn();
+    assert_eq!(server.remote_address(), address(CLIENT));
+    assert!(server.path.is_validated && server.other.is_none());
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, pattern(5000));
+    network.run(ms(300));
+    assert_eq!(network.server.received[&id], (pattern(5000), true));
+}
+
+/// The client is out of reach while the wrong address does not answer.
+#[test]
+fn an_outage_does_not_take_the_way_back() {
+    let mut network = Network::connected(server_config(), client_config());
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, pattern(5000));
+    let mut count = 0;
+    network.run_with(Duration::from_secs(4), &mut |packet| {
+        packet.from = address("203.0.113.9:99");
+        count += 1;
+        count == 1
+    });
+    assert_eq!(network.server.is_lost(), None);
+    assert_eq!(network.server.conn().remote_address(), address(CLIENT));
+    network.run(Duration::from_secs(10));
+    assert_eq!(network.server.received[&id], (pattern(5000), true));
+}
+
+#[test]
+fn a_client_that_comes_back_is_followed_at_once() {
+    let mut network = moved_network();
+    for index in 0..6 {
+        let address = [CLIENT, MOVED][index % 2];
+        network.client_address = super::address(address);
+        let id = network.client.conn().open(Dir::Bidi).unwrap();
+        network.client.send(id, pattern(3000));
+        network.run(ms(35));
+        assert_eq!(network.server.received[&id], (pattern(3000), true));
+        assert_eq!(
+            network.server.conn().remote_address(),
+            super::address(address)
+        );
+    }
+}
+
+#[test]
+fn a_server_can_forbid_migration() {
+    let mut config = server_config();
+    config.migration = false;
+    let mut network = Network::connected(config, client_config());
+    let now = network.now;
+    assert!(!network.client.conn().change_local_address(now));
+    network.client_address = address(MOVED);
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, pattern(100));
+    network.run(ms(500));
+    assert!(network.server.received.is_empty());
+    assert_eq!(network.server.conn().remote_address(), address(CLIENT));
+}
+
+/// RFC 9000 §9.6.
+#[test]
+fn a_client_moves_to_the_preferred_address() {
+    let preferred = "198.51.100.77:443";
+    let mut config = server_config();
+    config.preferred_address = (Some(preferred.parse().unwrap()), None);
+    let mut network = Network::connected(config.clone(), client_config());
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, pattern(30_000));
+    network.run(ms(500));
+    assert_eq!(network.client.conn().remote_address(), address(preferred));
+    let server = network.server.conn();
+    assert_eq!(server.local_ip(), Some(address(preferred).ip()));
+    assert!(server.path.is_validated);
+    assert_eq!(network.server.received[&id], (pattern(30_000), true));
+
+    // One that cannot be reached changes nothing.
+    let mut network = Network::new(config);
+    network.connect(client_config());
+    network.run_with(Duration::from_secs(10), &mut |packet| {
+        packet.to != address(preferred)
+    });
+    let client = network.client.conn();
+    assert_eq!(client.remote_address(), address(SERVER));
+    assert!(client.other.is_none() && !client.is_closed());
+}
+
+/// Lost datagrams while the client keeps moving.
+#[test]
+fn data_arrives_while_the_client_moves() {
+    for seed in 0..20 {
+        let mut rng = loss::Rng::new(seed);
+        let mut network = Network::connected(server_config(), client_config());
+        let id = network.client.conn().open(Dir::Bidi).unwrap();
+        network.client.send(id, pattern(200_000));
+        for port in 1..15 {
+            network.client_address = SocketAddr::new(address(CLIENT).ip(), port);
+            if rng.below(2) == 0 {
+                let now = network.now;
+                network.client.conn().change_local_address(now);
+            }
+            let time = ms(1 + rng.below(100));
+            network.run_with(time, &mut |_| rng.below(10) > 0);
+        }
+        network.run(Duration::from_secs(10));
+        assert_eq!(network.client.is_lost(), None, "seed {seed}");
+        assert_eq!(network.server.is_lost(), None, "seed {seed}");
+        assert_eq!(network.server.received[&id], (pattern(200_000), true));
+    }
+}

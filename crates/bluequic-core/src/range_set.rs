@@ -76,6 +76,7 @@ impl RangeSet {
     }
 
     /// The largest member.
+    #[cfg(test)]
     pub(crate) fn max(&self) -> Option<u64> {
         self.ranges.last_key_value().map(|(_, end)| end - 1)
     }

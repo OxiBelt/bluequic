@@ -3,6 +3,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::v1::InvalidPacket;
 use super::*;
 use crate::cid::ConnectionId;
 use crate::crypto::{EncryptionLevel, TAG_LEN};

@@ -11,18 +11,17 @@
 //!
 //! # Layout
 //!
+//! * [`Endpoint`]: what the connections of a UDP socket share. It finds the
+//!   connection that a datagram belongs to and creates new ones.
+//! * [`Connection`]: one connection with its streams.
 //! * [`crypto`]: the mount point of the TLS session and of the packet
 //!   protection keys (RFC 9001). `bluequic-tls` implements it with browntls.
 //! * [`Instant`]: a point on the caller's clock.
 //! * [`Transmit`] and [`EcnCodepoint`]: what the I/O layer exchanges with the
 //!   transport next to the datagram bytes.
 //! * [`TransportError`]: what ends a connection (RFC 9000 §20.1).
-//!
 //! * [`TransportParameters`]: what each endpoint declares in the handshake
 //!   (RFC 9000 §18).
-//!
-//! Connections are not implemented yet, so nothing uses the state of streams,
-//! connection IDs and loss recovery that exists.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -32,31 +31,34 @@ extern crate alloc;
 extern crate std;
 
 mod cid;
-#[allow(dead_code, unused_imports, reason = "the connection will use it")]
 mod cid_state;
 mod codec;
+mod config;
+mod connection;
 pub mod crypto;
 mod datagram;
+mod endpoint;
 mod error;
-#[allow(dead_code, unused_imports, reason = "the connection will use it")]
 mod frame;
-#[allow(dead_code, unused_imports, reason = "the connection will use it")]
 mod packet;
-#[allow(dead_code, reason = "the connection will use it")]
 mod range_set;
-#[allow(dead_code, unused_imports, reason = "the connection will use it")]
 mod recovery;
-#[allow(dead_code, unused_imports, reason = "the connection will use it")]
 mod streams;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod time;
+mod token;
 mod transport_parameters;
 mod types;
 
 pub use crate::cid::{ConnectionId, ConnectionIdTooLong, MAX_CID_LEN, ResetToken};
 pub use crate::codec::VarInt;
+pub use crate::config::{ClientConfig, EndpointConfig, ServerConfig, TransportConfig};
+pub use crate::connection::{
+    ConnectError, Connection, ConnectionError, ConnectionEvent, EndpointEvent, Event,
+};
 pub use crate::datagram::{EcnCodepoint, Transmit};
+pub use crate::endpoint::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 pub use crate::error::{TransportError, TransportErrorCode};
 pub use crate::streams::{ReadError, StreamEvent, WriteError};
 pub use crate::time::Instant;

@@ -153,25 +153,39 @@ browntls-tokio has no public call to drop a refused response from the fetcher's
 cache. Until its cache time ends (60 seconds by default), other connections that
 ask for the same certificate get it again and are refused too.
 
-## The planned transport interface
+## The transport
 
-The items here do not exist yet; names may change when they are implemented.
+An `Endpoint` stands for a UDP socket, a `Connection` for one connection. Both
+are state machines that own no socket, clock or task, and neither holds the
+other: they exchange `ConnectionEvent` and `EndpointEvent` values, so each
+connection can run in a task of its own.
 
-- `Endpoint` owns the connection IDs of all connections. It takes a datagram
-  with its time, remote address, local address and ECN codepoint, and returns
-  an event for an existing connection, a new connection attempt, a datagram to
-  send at once (Version Negotiation, Retry, stateless reset), or nothing.
-- `Connection` is one connection, `Send`, and independent of the endpoint. The
-  two exchange event values (connection IDs issued and retired, connection
-  drained), so a connection can run in a task of its own.
-- Time enters as `Instant` with every call. `poll_timeout` returns the next
+- **Endpoint.** `handle_datagram` finds the connection that a datagram belongs
+  to, answers it (Version Negotiation, refusal, stateless reset), or reports an
+  `Incoming`. The application accepts, refuses, ignores or retries each
+  `Incoming`; it can read whether a token proved the client's address.
+- **Time** enters as `Instant` with every call. `poll_timeout` returns the next
   deadline and `handle_timeout` acts on it.
-- `poll_transmit` fills the caller's buffer and returns a `Transmit`, which may
-  describe several datagrams of equal size for segmentation offload.
-- `poll` returns application events: handshake completed, handshake confirmed,
-  0-RTT rejected, streams opened, readable, writable, finished or stopped, more
-  streams available, and connection lost.
-- Stream reads and writes return at once and report that they would block.
+- **Sending.** `poll_transmit` fills the caller's buffer and returns a
+  `Transmit`, which may describe several datagrams of equal size for
+  segmentation offload.
+- **Events.** `poll` returns what the application should know. Stream reads and
+  writes return at once and report that they would block.
+
+Decisions that the RFCs leave open:
+
+| Subject | Decision |
+|---|---|
+| Paths | One path in use and one more, which is validated or kept to go back to. A connection uses no two paths at once. |
+| Server connection IDs | At least 8 random bytes. Those that clients invent count only together with their address. |
+| Address validation tokens | Encrypted by the application's `AddressTokenKey`. Those from NEW_TOKEN frames work once per endpoint, for the same IP address. A Retry token is bound to address, connection ID and time. |
+| Reset tokens | Looked up through a pseudorandom function, so the time of a lookup tells nothing about them (RFC 9000 §10.3.1). |
+| Datagram size | Starts at 1200 bytes. Once the path is validated, probes look for a larger size up to `mtu_discovery`; repeated loss of only large packets returns to 1200 bytes (RFC 8899). |
+| Packets without keys | 16 are kept until their keys arrive. |
+| Packet numbers | Some 1-RTT numbers are left out to detect acknowledgments of packets that were never sent (RFC 9000 §21.4). |
+| Spin bit | Disabled: a random value per connection ID (RFC 9000 §17.4). |
+| Preferred address | A client probes it once the handshake is confirmed and moves there when it answers. |
+| Congestion control | NewReno with pacing (RFC 9002). |
 
 ## The Tokio I/O layer
 
@@ -225,12 +239,12 @@ contradiction.
 |---|---|
 | Crate layout, features, `crypto` traits, `testing` session | Implemented |
 | Packets, frames, transport parameters | Codecs implemented |
-| Streams, flow control, connection IDs | State implemented; no connection uses it yet |
-| Loss detection, NewReno, pacing, ECN validation, ACK generation | State implemented; no connection uses it yet |
-| Packet protection state (`PacketProtection`) | Implemented; no connection uses it yet |
-| browntls session, reset tokens and address validation tokens | Implemented; no connection uses them yet |
+| Streams, flow control, connection IDs | Implemented |
+| Loss detection, NewReno, pacing, ECN validation, ACK generation | Implemented |
+| Packet protection state (`PacketProtection`) | Implemented |
+| Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, MTU discovery, stateless reset | Implemented; tested against itself only, on a simulated network |
+| browntls session, reset tokens and address validation tokens | Implemented |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
-| Endpoint and connection | Not implemented |
 | Tokio datagram sockets | Implemented |
 | Certificate status lookups (`ocsp`) | Implemented; no connection uses them yet |
 | Tokio endpoints and the rest of TLS I/O | Not implemented |
