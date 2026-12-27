@@ -136,8 +136,9 @@ packets, an application protocol, and a permitted 0-RTT limit.
 
 `bluequic_tokio::tls::revocation` answers the queries that stop a session. Each
 connection has a `RevocationAnswers`, which the connection's task polls next to
-its socket and timers. It spawns no task. The lookup ends when the
-session fails or the `RevocationAnswers` is dropped.
+its socket and timers. It spawns no task. The lookup ends when the session no
+longer has the query, at the lookup's deadline, or when the `RevocationAnswers`
+is dropped.
 
 - **Lookups** are made by the `RevocationFetcher` of `browntls-tokio`, behind the
   `ocsp` feature. The application makes the HTTP request and decides which
