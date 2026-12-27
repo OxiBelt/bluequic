@@ -479,6 +479,8 @@ async fn a_panicking_session_driver_ends_only_its_connection() {
     let error = connecting.unwrap().await.unwrap_err();
     assert_eq!(error, ConnectionError::TaskFailed);
     pair.client.wait_idle().await;
+    // The transport has forgotten it too.
+    assert_eq!(pair.client.connections(), 0);
     let (client, _server) = pair.connect(client_config()).await;
     assert_eq!(pair.client.connections(), 1);
     assert!(client.is_connected());

@@ -97,7 +97,10 @@ impl EndpointDriver {
                     // Once more, to have the pause wake the task.
                     return Ok(true);
                 }
-                Poll::Pending => return Ok(false),
+                Poll::Pending => {
+                    self.failures = 0;
+                    return Ok(false);
+                }
             };
             self.failures = 0;
             let datagrams = self.buf.get(..received.len).unwrap_or_default();

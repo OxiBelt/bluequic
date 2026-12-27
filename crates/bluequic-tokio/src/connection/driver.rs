@@ -66,6 +66,8 @@ pub(crate) struct ConnectionDriver {
     session: Option<Box<dyn SessionDriver>>,
     /// The endpoint knows that the transport is done.
     drained: bool,
+    /// Still set in `drop` if polling the task panicked.
+    polling: bool,
     /// Datagrams the socket did not take yet are in `buf`.
     blocked: Option<(Transmit, Writable)>,
     buf: Vec<u8>,
@@ -92,6 +94,7 @@ impl ConnectionDriver {
             outbox,
             session,
             drained: false,
+            polling: false,
             blocked: None,
             buf: Vec::new(),
             timer: Box::pin(sleep_until(tokio::time::Instant::now())),
@@ -239,32 +242,40 @@ impl Future for ConnectionDriver {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = &mut *self;
+        self.polling = true;
+        let poll = self.run(cx);
+        self.polling = false;
+        poll
+    }
+}
+
+impl ConnectionDriver {
+    fn run(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         // First, so that a call from a handle during this poll wakes it.
         {
-            let state = &mut *this.shared.lock();
+            let state = &mut *self.shared.lock();
             match &mut state.driver {
                 Some(waker) => waker.clone_from(cx.waker()),
                 None => state.driver = Some(cx.waker().clone()),
             }
         }
-        let mut more = match this.receive(cx) {
+        let mut more = match self.receive(cx) {
             Ok(more) => more,
             Err(error) => {
-                this.shared.end(&mut this.shared.lock(), error);
+                self.shared.end(&mut self.shared.lock(), error);
                 return Poll::Ready(());
             }
         };
-        this.drive_session(cx);
+        self.drive_session(cx);
         // Datagrams came first: one may hold the acknowledgment that a timer
         // waits for.
-        this.run_timers();
-        more |= this.transmit(cx);
-        if this.notify_endpoint() {
+        self.run_timers();
+        more |= self.transmit(cx);
+        if self.notify_endpoint() {
             return Poll::Ready(());
         }
         // Last, because sending arms timers.
-        more |= this.arm_timer(cx);
+        more |= self.arm_timer(cx);
         if more {
             cx.waker().wake_by_ref();
         }
@@ -277,7 +288,7 @@ impl Drop for ConnectionDriver {
     /// panic ends it. In every case the endpoint hears that the connection is
     /// gone.
     fn drop(&mut self) {
-        let error = if std::thread::panicking() {
+        let error = if self.polling {
             ConnectionError::TaskFailed
         } else {
             ConnectionError::EndpointStopped

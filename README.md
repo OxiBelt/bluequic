@@ -4,7 +4,7 @@ An independent Rust QUIC library project that uses
 [browntls](https://github.com/OxiBelt/browntls) for TLS.
 
 The project is under construction: endpoints run connections over UDP, tested
-only against themselves so far. It has a Sans-IO transport core
+on loopback only so far. It has a Sans-IO transport core
 (`bluequic-core`), a browntls session for it (`bluequic-tls`), Tokio endpoints
 (`bluequic-tokio`), and a facade that applications depend on (`bluequic`). The
 [architecture](docs/Architecture.md) describes them and lists what is

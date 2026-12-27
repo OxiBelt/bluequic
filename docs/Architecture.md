@@ -283,6 +283,6 @@ contradiction.
 | browntls session, reset tokens and address validation tokens | Implemented |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |
-| Tokio endpoints, connections and streams | Implemented; tested against itself only, on a simulated network and on loopback |
+| Tokio endpoints, connections and streams | Implemented; tested on a simulated network and on loopback, there also by hand against quinn 0.11 |
 | Certificate status lookups (`ocsp`) | Implemented |
 | The rest of TLS I/O | Not implemented |

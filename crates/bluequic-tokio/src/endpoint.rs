@@ -276,7 +276,7 @@ impl Endpoint {
     /// The number of connections, closed ones that still answer late packets
     /// included.
     pub fn connections(&self) -> usize {
-        self.0.0.lock().connections.len()
+        self.0.0.lock().transport.connection_count()
     }
 }
 

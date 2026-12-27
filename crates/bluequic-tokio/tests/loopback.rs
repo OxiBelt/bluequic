@@ -6,10 +6,13 @@ mod network;
 mod peers;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bluequic_tokio::Endpoint;
 use bluequic_tokio::bluequic::VarInt;
+use bluequic_tokio::bluequic::crypto::Session;
+use bluequic_tokio::{Endpoint, SessionDriver};
 use peers::*;
 use tokio::time::timeout;
 
@@ -106,10 +109,24 @@ fn connections_end_with_their_runtime() {
     });
 }
 
+/// Has nothing to answer.
+struct Idle(#[allow(dead_code)] Pin<Box<tokio::time::Sleep>>);
+
+impl SessionDriver for Idle {
+    fn poll(&mut self, _: &mut Context<'_>, _: &mut dyn Session) -> Poll<()> {
+        Poll::Pending
+    }
+}
+
 #[test]
 fn handles_work_outside_a_runtime() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (client, server) = runtime.block_on(async { endpoints() });
+    let (client, server) = runtime.block_on(async {
+        let client = Endpoint::builder(endpoint_config(1))
+            // Panics where there is no runtime.
+            .session_driver(|| Idle(Box::pin(tokio::time::sleep(Duration::ZERO))));
+        (client.bind(LOCALHOST).unwrap(), endpoints().1)
+    });
     let addr = server.local_addr().unwrap();
     let connecting = client.connect(client_config(), addr, "localhost").unwrap();
     let incoming = runtime.block_on(server.accept()).unwrap();
