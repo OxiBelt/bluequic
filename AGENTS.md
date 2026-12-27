@@ -11,7 +11,7 @@ No runtime assets exist yet. Add protocol tests alongside future implementation.
 
 ## Build, Test, and Development Commands
 
-Run from the repository root with pinned Rust 1.100.0:
+Run from the repository root with pinned Rust 1.101.0:
 
 ```sh
 cargo build --workspace --locked

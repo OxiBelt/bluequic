@@ -11,7 +11,7 @@ stable API guarantees, audits, or production-readiness claims.
 
 ## Development
 
-Rust 1.100.0 is pinned in `rust-toolchain.toml`, including rustfmt and Clippy.
+Rust 1.101.0 is pinned in `rust-toolchain.toml`, including rustfmt and Clippy.
 Run these commands from the repository root:
 
 ```sh
