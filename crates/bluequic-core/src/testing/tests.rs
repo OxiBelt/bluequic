@@ -8,6 +8,7 @@ use core::any::Any;
 use super::*;
 use crate::crypto::{EncryptionLevel, KeyChange, KeyUpdate};
 use crate::error::{TransportError, TransportErrorCode};
+use crate::transport_parameters::TransportParameters;
 
 /// One end of a handshake, with what the transport would hold.
 struct Peer {
@@ -15,6 +16,11 @@ struct Peer {
     level: EncryptionLevel,
     handshake: Option<Keys>,
     one_rtt: Option<(Keys, Box<dyn KeyUpdate>)>,
+}
+
+fn concrete(peer: &mut Peer) -> &mut TestSession {
+    let session: &mut dyn Any = &mut *peer.session;
+    session.downcast_mut().unwrap()
 }
 
 impl Peer {
@@ -32,7 +38,7 @@ impl Peer {
         let mut flights = Vec::new();
         loop {
             let mut bytes = Vec::new();
-            let change = self.session.write_handshake(&mut bytes);
+            let change = self.session.write_handshake(&mut bytes).unwrap();
             let done = bytes.is_empty() && change.is_none();
             if !bytes.is_empty() {
                 flights.push((self.level, bytes));
@@ -194,19 +200,81 @@ fn data_after_a_key_change_is_refused() {
 #[test]
 fn a_held_session_resumes_without_new_data() {
     let (mut client, mut server) = pair(&TestCrypto::new(1), &TestCrypto::new(2));
-    let concrete = |peer: &mut Peer, f: fn(&mut TestSession)| {
-        let session: &mut dyn Any = &mut *peer.session;
-        f(session.downcast_mut().unwrap());
-    };
-    concrete(&mut server, TestSession::hold);
+    concrete(&mut server).hold();
     run(&mut client, &mut server).unwrap();
     assert!(server.session.is_handshaking());
     assert!(server.flights().is_empty());
 
-    concrete(&mut server, |session| session.release().unwrap());
+    concrete(&mut server).release();
     run(&mut client, &mut server).unwrap();
     assert!(!client.session.is_handshaking());
     assert!(!server.session.is_handshaking());
+}
+
+#[test]
+fn an_error_after_a_wait_comes_from_write_handshake() {
+    let client = TestCrypto::new(1).with_alpn_protocols(&["a"]);
+    let (mut client, mut server) = pair(&client, &TestCrypto::new(2));
+    concrete(&mut server).hold();
+    run(&mut client, &mut server).unwrap();
+    concrete(&mut server).release();
+    let error = server.session.write_handshake(&mut Vec::new()).err();
+    assert_eq!(error.unwrap().code, TransportErrorCode::crypto(120));
+}
+
+/// Runs a handshake between a client that resumes with `ticket` and a server
+/// with this connection flow control limit.
+fn resume(ticket: Option<&[u8]>, initial_max_data: u64) -> (Peer, Peer) {
+    let params = TransportParameters {
+        initial_max_data,
+        initial_source_connection_id: Some(ConnectionId::EMPTY),
+        ..Default::default()
+    };
+    let params = params.encode(Side::Server).unwrap();
+    let mut client = TestCrypto::new(1);
+    if let Some(ticket) = ticket {
+        client = client.with_ticket(ticket);
+    }
+    let server = TestCrypto::new(2).with_zero_rtt();
+    let client = ClientCrypto::start_session(&client, Version::V1, "test.example", vec![]);
+    let server = ServerCrypto::start_session(&server, Version::V1, params);
+    (Peer::new(client.unwrap()), Peer::new(server.unwrap()))
+}
+
+#[test]
+fn a_ticket_permits_zero_rtt_under_the_remembered_parameters() {
+    let (mut client, mut server) = resume(None, 100);
+    assert!(client.session.zero_rtt_keys().is_none());
+    assert_eq!(client.session.remembered_transport_parameters(), None);
+    run(&mut client, &mut server).unwrap();
+    assert_eq!(client.session.zero_rtt_accepted(), Some(false));
+    let ticket = concrete(&mut client).ticket().unwrap().to_vec();
+
+    let (mut client, mut server) = resume(Some(&ticket), 100);
+    let sending = client.session.zero_rtt_keys().unwrap();
+    assert!(client.session.zero_rtt_keys().is_none());
+    let remembered = client.session.remembered_transport_parameters().unwrap();
+    let remembered = TransportParameters::decode(Side::Server, remembered).unwrap();
+    assert_eq!(remembered.initial_max_data, 100);
+    assert_eq!(remembered.initial_source_connection_id, None);
+    assert_eq!(client.session.peer_transport_parameters(), None);
+    assert_eq!(client.session.zero_rtt_accepted(), None);
+
+    run(&mut client, &mut server).unwrap();
+    let receiving = server.session.zero_rtt_keys().unwrap();
+    let mut packet = sending.packet.seal_in_place(1, b"", &mut []).unwrap();
+    assert_eq!(receiving.packet.open_in_place(1, b"", &mut packet), Ok(0));
+    for peer in [&client, &server] {
+        assert_eq!(peer.session.zero_rtt_accepted(), Some(true));
+    }
+
+    let (mut client, mut server) = resume(Some(&ticket), 99);
+    run(&mut client, &mut server).unwrap();
+    assert!(server.session.zero_rtt_keys().is_none());
+    for peer in [&client, &server] {
+        assert_eq!(peer.session.zero_rtt_accepted(), Some(false));
+        assert!(!peer.session.is_handshaking());
+    }
 }
 
 #[test]

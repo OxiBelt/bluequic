@@ -2,8 +2,8 @@
 //!
 //! [`TestCrypto`] implements every trait of [`crypto`](crate::crypto) so that
 //! the transport and the I/O layers can be tested without a TLS library. The
-//! handshake is three cleartext messages in the shape of a TLS 1.3 one, and
-//! the "AEAD" leaves the payload readable and appends a checksum. The checksum
+//! handshake is cleartext messages in the shape of a TLS 1.3 one, and the
+//! "AEAD" leaves the payload readable and appends a checksum. The checksum
 //! covers the key, the packet number, the header and the payload, so a packet
 //! opened with the wrong one of these fails as it would with a real AEAD.
 //!
@@ -28,6 +28,8 @@ pub use session::TestSession;
 
 /// The length of the nonce in front of a sealed address token.
 const NONCE_LEN: usize = 8;
+/// The first byte of a ticket.
+const TICKET_MARK: u8 = 1;
 
 /// The test implementation of the traits of [`crypto`](crate::crypto).
 ///
@@ -36,6 +38,8 @@ const NONCE_LEN: usize = 8;
 #[derive(Debug)]
 pub struct TestCrypto {
     alpn_protocols: Vec<Vec<u8>>,
+    zero_rtt: bool,
+    ticket: Option<Vec<u8>>,
     seed: u64,
     drawn: AtomicU64,
 }
@@ -45,6 +49,8 @@ impl TestCrypto {
     pub fn new(seed: u64) -> Self {
         Self {
             alpn_protocols: Vec::new(),
+            zero_rtt: false,
+            ticket: None,
             seed,
             drawn: AtomicU64::new(0),
         }
@@ -59,6 +65,23 @@ impl TestCrypto {
         self
     }
 
+    /// Makes a server send a ticket after each handshake, and accept 0-RTT
+    /// from clients that resume with one, unless its transport parameters
+    /// went down since (RFC 9000 §7.4.1).
+    #[must_use]
+    pub fn with_zero_rtt(mut self) -> Self {
+        self.zero_rtt = true;
+        self
+    }
+
+    /// Makes a client resume and offer 0-RTT with a ticket from
+    /// [`TestSession::ticket`].
+    #[must_use]
+    pub fn with_ticket(mut self, ticket: &[u8]) -> Self {
+        self.ticket = Some(ticket.to_vec());
+        self
+    }
+
     fn session(
         &self,
         side: Side,
@@ -69,8 +92,7 @@ impl TestCrypto {
         if version != Version::V1 {
             return Err(CryptoError::UnsupportedVersion(version));
         }
-        let alpn = self.alpn_protocols.clone();
-        Ok(Box::new(TestSession::new(side, server_name, params, alpn)))
+        Ok(Box::new(TestSession::new(side, server_name, params, self)))
     }
 }
 
