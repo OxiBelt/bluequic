@@ -1,0 +1,257 @@
+//! Parsing the frames of a packet.
+
+use super::{
+    Ack, Dir, EcnCounts, EncryptionLevel, Frame, NewConnectionId, Reader, ResetToken, StreamId,
+    TransportError, TransportErrorCode, UnexpectedEnd, VarInt, is_permitted, ty, varint_len,
+};
+use crate::cid::ConnectionId;
+
+/// The frames of a packet's payload.
+///
+/// An iterator that ends after the first error.
+#[derive(Debug)]
+pub(crate) struct Frames<'a> {
+    reader: Reader<'a>,
+    level: EncryptionLevel,
+}
+
+/// Why a frame could not be parsed, before its type is known to the error.
+struct Malformed(TransportErrorCode, &'static str);
+
+impl From<UnexpectedEnd> for Malformed {
+    fn from(_: UnexpectedEnd) -> Self {
+        Self::encoding("frame ends early")
+    }
+}
+
+impl Malformed {
+    const fn encoding(reason: &'static str) -> Self {
+        Self(TransportErrorCode::FRAME_ENCODING_ERROR, reason)
+    }
+
+    const fn violation(reason: &'static str) -> Self {
+        Self(TransportErrorCode::PROTOCOL_VIOLATION, reason)
+    }
+}
+
+impl<'a> Frames<'a> {
+    /// Starts on the decrypted payload of a packet of this level.
+    ///
+    /// A packet without frames is a PROTOCOL_VIOLATION (RFC 9000 §12.4).
+    pub(crate) fn new(payload: &'a [u8], level: EncryptionLevel) -> Result<Self, TransportError> {
+        if payload.is_empty() {
+            return Err(TransportError::new(
+                TransportErrorCode::PROTOCOL_VIOLATION,
+                "packet without frames",
+            ));
+        }
+        Ok(Self {
+            reader: Reader::new(payload),
+            level,
+        })
+    }
+
+    fn parse(&mut self) -> Result<Frame<'a>, TransportError> {
+        let before = self.reader.remaining();
+        let Ok(ty) = self.reader.varint() else {
+            let code = TransportErrorCode::FRAME_ENCODING_ERROR;
+            return Err(TransportError::new(code, "frame type ends early"));
+        };
+        let result = if before - self.reader.remaining() != varint_len(ty) {
+            Err(Malformed::violation(
+                "frame type is not in its shortest encoding",
+            ))
+        } else if !is_permitted(ty, self.level) && ty <= ty::HANDSHAKE_DONE {
+            Err(Malformed::violation(
+                "frame is not permitted in this packet",
+            ))
+        } else {
+            parse_body(&mut self.reader, ty)
+        };
+        result.map_err(|Malformed(code, reason)| {
+            TransportError::new(code, reason).with_frame_type(ty)
+        })
+    }
+}
+
+impl<'a> Iterator for Frames<'a> {
+    type Item = Result<Frame<'a>, TransportError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.reader.is_empty() {
+            return None;
+        }
+        let frame = self.parse();
+        if frame.is_err() {
+            self.reader.take_rest();
+        }
+        Some(frame)
+    }
+}
+
+fn parse_body<'a>(r: &mut Reader<'a>, ty: u64) -> Result<Frame<'a>, Malformed> {
+    Ok(match ty {
+        ty::PADDING => {
+            r.skip_zeros();
+            Frame::Padding
+        }
+        ty::PING => Frame::Ping,
+        ty::ACK | ty::ACK_ECN => Frame::Ack(ack(r, ty == ty::ACK_ECN)?),
+        ty::RESET_STREAM => Frame::ResetStream {
+            id: stream_id(r)?,
+            error_code: error_code(r)?,
+            final_size: r.varint()?,
+        },
+        ty::STOP_SENDING => Frame::StopSending {
+            id: stream_id(r)?,
+            error_code: error_code(r)?,
+        },
+        ty::CRYPTO => {
+            let offset = r.varint()?;
+            let data = r.varint_bytes()?;
+            check_end(offset, data)?;
+            Frame::Crypto { offset, data }
+        }
+        ty::NEW_TOKEN => {
+            let token = r.varint_bytes()?;
+            if token.is_empty() {
+                return Err(Malformed::encoding("empty token"));
+            }
+            Frame::NewToken { token }
+        }
+        ty::STREAM..=ty::STREAM_LAST => {
+            let id = stream_id(r)?;
+            let offset = match ty & ty::STREAM_OFF {
+                0 => 0,
+                _ => r.varint()?,
+            };
+            let data = match ty & ty::STREAM_LEN {
+                0 => r.take_rest(),
+                _ => r.varint_bytes()?,
+            };
+            check_end(offset, data)?;
+            Frame::Stream {
+                id,
+                offset,
+                data,
+                fin: ty & ty::STREAM_FIN != 0,
+            }
+        }
+        ty::MAX_DATA => Frame::MaxData(r.varint()?),
+        ty::MAX_STREAM_DATA => Frame::MaxStreamData {
+            id: stream_id(r)?,
+            max: r.varint()?,
+        },
+        ty::MAX_STREAMS_BIDI | ty::MAX_STREAMS_UNI => Frame::MaxStreams {
+            dir: dir(ty == ty::MAX_STREAMS_UNI),
+            max: stream_count(r)?,
+        },
+        ty::DATA_BLOCKED => Frame::DataBlocked { limit: r.varint()? },
+        ty::STREAM_DATA_BLOCKED => Frame::StreamDataBlocked {
+            id: stream_id(r)?,
+            limit: r.varint()?,
+        },
+        ty::STREAMS_BLOCKED_BIDI | ty::STREAMS_BLOCKED_UNI => Frame::StreamsBlocked {
+            dir: dir(ty == ty::STREAMS_BLOCKED_UNI),
+            limit: stream_count(r)?,
+        },
+        ty::NEW_CONNECTION_ID => Frame::NewConnectionId(new_connection_id(r)?),
+        ty::RETIRE_CONNECTION_ID => Frame::RetireConnectionId {
+            sequence: r.varint()?,
+        },
+        ty::PATH_CHALLENGE => Frame::PathChallenge(r.array()?),
+        ty::PATH_RESPONSE => Frame::PathResponse(r.array()?),
+        ty::CONNECTION_CLOSE => Frame::ConnectionClose {
+            code: transport_code(r)?,
+            frame_type: r.varint()?,
+            reason: r.varint_bytes()?,
+        },
+        ty::APPLICATION_CLOSE => Frame::ApplicationClose {
+            code: error_code(r)?,
+            reason: r.varint_bytes()?,
+        },
+        ty::HANDSHAKE_DONE => Frame::HandshakeDone,
+        _ => return Err(Malformed::encoding("unknown frame type")),
+    })
+}
+
+fn ack<'a>(r: &mut Reader<'a>, has_ecn: bool) -> Result<Ack<'a>, Malformed> {
+    let largest = r.varint()?;
+    let delay = r.varint()?;
+    let count = r.varint()?;
+    let first_range = r.varint()?;
+    let start = *r;
+    // A count larger than the packet fails at the end of the input.
+    for _ in 0..count {
+        r.varint()?;
+        r.varint()?;
+    }
+    let ranges = start.until(r);
+    let ecn = if has_ecn {
+        Some(EcnCounts {
+            ect0: r.varint()?,
+            ect1: r.varint()?,
+            ce: r.varint()?,
+        })
+    } else {
+        None
+    };
+    Ack::new(largest, delay, first_range, ranges, ecn)
+        .map_err(|_| Malformed::encoding("ACK range below packet number zero"))
+}
+
+fn new_connection_id(r: &mut Reader<'_>) -> Result<NewConnectionId, Malformed> {
+    let sequence = r.varint()?;
+    let retire_prior_to = r.varint()?;
+    if retire_prior_to > sequence {
+        return Err(Malformed::encoding(
+            "Retire Prior To above the sequence number",
+        ));
+    }
+    let id = r.u8_bytes()?;
+    let id = match ConnectionId::new(id) {
+        Ok(id) if !id.is_empty() => id,
+        _ => return Err(Malformed::encoding("invalid connection ID length")),
+    };
+    Ok(NewConnectionId {
+        sequence,
+        retire_prior_to,
+        id,
+        reset_token: ResetToken::new(r.array()?),
+    })
+}
+
+const fn dir(uni: bool) -> Dir {
+    if uni { Dir::Uni } else { Dir::Bidi }
+}
+
+/// `Reader::varint` returns values below 2^62 only, so the conversions of the
+/// next three functions do not fail.
+fn stream_id(r: &mut Reader<'_>) -> Result<StreamId, Malformed> {
+    StreamId::from_u64(r.varint()?).ok_or(UnexpectedEnd.into())
+}
+
+fn error_code(r: &mut Reader<'_>) -> Result<VarInt, Malformed> {
+    VarInt::from_u64(r.varint()?).ok_or(UnexpectedEnd.into())
+}
+
+fn transport_code(r: &mut Reader<'_>) -> Result<TransportErrorCode, Malformed> {
+    TransportErrorCode::from_u64(r.varint()?).ok_or(UnexpectedEnd.into())
+}
+
+/// A stream count, of which there can be at most 2^60 (RFC 9000 §4.6).
+fn stream_count(r: &mut Reader<'_>) -> Result<u64, Malformed> {
+    let count = r.varint()?;
+    if count > StreamId::MAX_STREAMS {
+        return Err(Malformed::encoding("stream count above 2^60"));
+    }
+    Ok(count)
+}
+
+/// Data must end at or below offset 2^62 - 1 (RFC 9000 §19.6, §19.8).
+fn check_end(offset: u64, data: &[u8]) -> Result<(), Malformed> {
+    if offset + data.len() as u64 > VarInt::MAX.into_u64() {
+        return Err(Malformed::encoding("data beyond offset 2^62 - 1"));
+    }
+    Ok(())
+}

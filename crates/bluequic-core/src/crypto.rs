@@ -33,7 +33,19 @@
 //! the transport goes on receiving, acknowledging and running its timers.
 //! `Session` has [`Any`] as a supertrait, so whoever holds the answer can
 //! downcast to the concrete session and give it the answer. The transport
-//! then repeats step 3.
+//! then repeats step 3, where the session reports what the answer led to.
+//!
+//! # 0-RTT
+//!
+//! A client that resumes has [`Session::zero_rtt_keys`] and
+//! [`Session::remembered_transport_parameters`] from the start. Whether the
+//! server took the data is [`Session::zero_rtt_accepted`].
+//!
+//! A server's session decides that by itself, since it is part of TLS: it
+//! keeps the transport parameters it sent with the ticket, and accepts only if
+//! [`TransportParameters::permits_zero_rtt_under`] holds for them.
+//!
+//! [`TransportParameters::permits_zero_rtt_under`]: crate::TransportParameters::permits_zero_rtt_under
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
@@ -170,22 +182,34 @@ pub trait Session: Any + Send {
     /// The bytes a call appends belong to the level that was current before
     /// the [`KeyChange`] it returns. The first level is
     /// [`EncryptionLevel::Initial`].
-    fn write_handshake(&mut self, out: &mut Vec<u8>) -> Option<KeyChange>;
+    ///
+    /// It fails if an answer from outside that the session waited for ends the
+    /// handshake. The error means what one of [`Self::read_handshake`] means.
+    fn write_handshake(&mut self, out: &mut Vec<u8>) -> Result<Option<KeyChange>, TransportError>;
 
     /// Whether the TLS handshake has yet to complete (RFC 9001 §4.1.1).
     ///
     /// Handshake confirmation (§4.1.2) is the transport's to track.
     fn is_handshaking(&self) -> bool;
 
-    /// The transport parameters the peer sent, once received.
+    /// The transport parameters the peer sent in this handshake, once
+    /// received.
     ///
-    /// A client that offers 0-RTT gets those it remembered until the server's
-    /// arrive (RFC 9000 §7.4.1). They are authenticated only once the
-    /// handshake completes.
+    /// They are authenticated only once the handshake completes. A session
+    /// must not return parameters that the peer can still replace, as it can
+    /// after a HelloRetryRequest.
     fn peer_transport_parameters(&self) -> Option<&[u8]>;
+
+    /// The server's transport parameters of an earlier connection, which apply
+    /// to the 0-RTT data that a client sends (RFC 9000 §7.4.1).
+    ///
+    /// `None` on a server, and on a client that does not offer 0-RTT.
+    fn remembered_transport_parameters(&self) -> Option<&[u8]>;
 
     /// The 0-RTT keys: a client's to send with, from the start of the
     /// session, or a server's to receive with, once it accepted 0-RTT.
+    ///
+    /// A session returns them once; later calls return `None`.
     fn zero_rtt_keys(&mut self) -> Option<DirectionalKeys>;
 
     /// Whether 0-RTT was accepted; `None` until that is decided.

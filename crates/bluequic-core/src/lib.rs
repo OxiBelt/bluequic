@@ -18,7 +18,10 @@
 //!   transport next to the datagram bytes.
 //! * [`TransportError`]: what ends a connection (RFC 9000 §20.1).
 //!
-//! Packets, streams, loss recovery and connections are not implemented yet.
+//! * [`TransportParameters`]: what each endpoint declares in the handshake
+//!   (RFC 9000 §18).
+//!
+//! Streams, loss recovery and connections are not implemented yet.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -28,16 +31,26 @@ extern crate alloc;
 extern crate std;
 
 mod cid;
+mod codec;
 pub mod crypto;
 mod datagram;
 mod error;
+#[allow(dead_code, unused_imports, reason = "the connection will use it")]
+mod frame;
+#[allow(dead_code, unused_imports, reason = "the connection will use it")]
+mod packet;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod time;
+mod transport_parameters;
 mod types;
 
 pub use crate::cid::{ConnectionId, ConnectionIdTooLong, MAX_CID_LEN, ResetToken};
+pub use crate::codec::VarInt;
 pub use crate::datagram::{EcnCodepoint, Transmit};
 pub use crate::error::{TransportError, TransportErrorCode};
 pub use crate::time::Instant;
-pub use crate::types::{Side, Version};
+pub use crate::transport_parameters::{
+    InvalidTransportParameters, PreferredAddress, TransportParameters, VersionInformation,
+};
+pub use crate::types::{Dir, Side, StreamId, Version};

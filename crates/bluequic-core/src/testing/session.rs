@@ -1,13 +1,18 @@
 //! The cleartext handshake.
 //!
-//! Three messages, each a type byte, a 16-bit length and a body:
+//! The messages are each a type byte, a 16-bit length and a body:
 //!
 //! | Message | Sender | Level | Body |
 //! |---|---|---|---|
-//! | Hello | client | Initial | server name, protocols, transport parameters |
+//! | Hello | client | Initial | server name, protocols, transport parameters, ticket |
 //! | Accept | server | Initial | empty |
-//! | Parameters | server | Handshake | protocol, transport parameters |
+//! | Parameters | server | Handshake | protocol, transport parameters, whether 0-RTT is accepted |
 //! | Finished | client | Handshake | empty |
+//! | Ticket | server | 1-RTT | ticket |
+//!
+//! A client that offers 0-RTT sends the ticket of an earlier connection. The
+//! ticket is the server's transport parameters of then, after a byte that
+//! tells an empty list from no ticket.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -16,14 +21,17 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use super::keys::{Phases, checksum, keys};
+use super::{TICKET_MARK, TestCrypto};
 use crate::crypto::{CryptoError, DirectionalKeys, EncryptionLevel, KeyChange, Session, TAG_LEN};
 use crate::error::{TransportError, TransportErrorCode};
+use crate::transport_parameters::TransportParameters;
 use crate::types::Side;
 
 const HELLO: u8 = 1;
 const ACCEPT: u8 = 2;
 const PARAMETERS: u8 = 3;
 const FINISHED: u8 = 4;
+const TICKET: u8 = 5;
 
 /// The TLS alerts the handshake raises (RFC 9846 §6).
 const UNEXPECTED_MESSAGE: u8 = 10;
@@ -54,6 +62,13 @@ pub struct TestSession {
     received: Vec<u8>,
     held: bool,
     to_send: VecDeque<Flight>,
+    /// Whether this server sends tickets and accepts 0-RTT.
+    accepts_zero_rtt: bool,
+    zero_rtt_accepted: Option<bool>,
+    zero_rtt_keys: Option<DirectionalKeys>,
+    /// On a client, the ticket it resumes with, then the one it received.
+    ticket: Option<Vec<u8>>,
+    received_ticket: Option<Vec<u8>>,
 }
 
 impl TestSession {
@@ -61,12 +76,12 @@ impl TestSession {
         side: Side,
         server_name: &str,
         transport_parameters: Vec<u8>,
-        alpn_protocols: Vec<Vec<u8>>,
+        config: &TestCrypto,
     ) -> Self {
         let mut session = Self {
             side,
             transport_parameters,
-            alpn_protocols,
+            alpn_protocols: config.alpn_protocols.clone(),
             server_name: String::from(server_name),
             peer_transport_parameters: None,
             alpn_protocol: None,
@@ -75,6 +90,11 @@ impl TestSession {
             received: Vec::new(),
             held: false,
             to_send: VecDeque::new(),
+            accepts_zero_rtt: side.is_server() && config.zero_rtt,
+            zero_rtt_accepted: None,
+            zero_rtt_keys: None,
+            ticket: config.ticket.clone().filter(|_| side.is_client()),
+            received_ticket: None,
         };
         if side.is_client() {
             let mut body = Vec::new();
@@ -85,9 +105,14 @@ impl TestSession {
             }
             put_field(&mut body, &protocols);
             put_field(&mut body, &session.transport_parameters);
+            put_field(&mut body, session.ticket.as_deref().unwrap_or_default());
             session.secret = checksum(&[&body]);
             session.send(HELLO, &body, None);
             session.expected = Some(ACCEPT);
+            if session.ticket.is_some() {
+                let secret = session.level_secret(b"0-rtt");
+                session.zero_rtt_keys = Some(keys(secret, side).local);
+            }
         }
         session
     }
@@ -103,10 +128,36 @@ impl TestSession {
         self.held
     }
 
-    /// Ends the wait of [`Self::hold`] and processes what was buffered.
-    pub fn release(&mut self) -> Result<(), TransportError> {
+    /// Ends the wait of [`Self::hold`]. The next
+    /// [`write_handshake`](Session::write_handshake) processes what was
+    /// buffered, and fails if that does.
+    pub fn release(&mut self) {
         self.held = false;
-        self.process()
+    }
+
+    /// The ticket this client received, for
+    /// [`TestCrypto::with_ticket`](super::TestCrypto::with_ticket).
+    pub fn ticket(&self) -> Option<&[u8]> {
+        self.received_ticket.as_deref()
+    }
+
+    /// A server's ticket for its transport parameters.
+    fn new_ticket(&self) -> Option<Vec<u8>> {
+        let params = TransportParameters::decode(self.side, &self.transport_parameters).ok()?;
+        let remembered = params.remembered_for_zero_rtt().encode(self.side).ok()?;
+        Some([&[TICKET_MARK], remembered.as_slice()].concat())
+    }
+
+    /// Whether this server accepts 0-RTT from a client with `ticket`.
+    fn accepts(&self, ticket: &[u8]) -> bool {
+        let Some((_, remembered)) = ticket.split_first() else {
+            return false;
+        };
+        let decode = |encoded| TransportParameters::decode(self.side, encoded);
+        match (decode(&self.transport_parameters), decode(remembered)) {
+            (Ok(now), Ok(then)) => self.accepts_zero_rtt && now.permits_zero_rtt_under(&then),
+            _ => false,
+        }
     }
 
     fn send(&mut self, message: u8, body: &[u8], next_level: Option<EncryptionLevel>) {
@@ -121,7 +172,9 @@ impl TestSession {
             let Some(message) = Message::split_off(&mut self.received) else {
                 break;
             };
-            if self.expected != Some(message.kind) {
+            // A client takes tickets once the handshake is complete.
+            let expected = self.expected.or(self.side.is_client().then_some(TICKET));
+            if expected != Some(message.kind) {
                 return Err(alert(UNEXPECTED_MESSAGE, "unexpected test message"));
             }
             // What follows this message belongs to the next level.
@@ -146,6 +199,12 @@ impl TestSession {
                 let mut offered = take_field(&mut body)?;
                 self.select_protocol(&mut offered)?;
                 self.peer_transport_parameters = Some(take_field(&mut body)?.to_vec());
+                let accepted = self.accepts(take_field(&mut body)?);
+                self.zero_rtt_accepted = Some(accepted);
+                if accepted {
+                    let secret = self.level_secret(b"0-rtt");
+                    self.zero_rtt_keys = Some(keys(secret, self.side).remote);
+                }
 
                 self.send(ACCEPT, &[], Some(EncryptionLevel::Handshake));
                 let mut answer = Vec::new();
@@ -154,6 +213,7 @@ impl TestSession {
                     self.alpn_protocol.as_deref().unwrap_or_default(),
                 );
                 put_field(&mut answer, &self.transport_parameters);
+                put_field(&mut answer, &[accepted.into()]);
                 self.send(PARAMETERS, &answer, Some(EncryptionLevel::OneRtt));
                 self.expected = Some(FINISHED);
             }
@@ -168,11 +228,20 @@ impl TestSession {
                 let protocol = take_field(&mut body)?;
                 self.alpn_protocol = (!protocol.is_empty()).then(|| protocol.to_vec());
                 self.peer_transport_parameters = Some(take_field(&mut body)?.to_vec());
+                self.zero_rtt_accepted = Some(take_field(&mut body)? == [1]);
                 self.send(FINISHED, &[], Some(EncryptionLevel::OneRtt));
                 self.expected = None;
             }
+            TICKET => self.received_ticket = Some(take_field(&mut body)?.to_vec()),
             // `process` lets through only what is expected.
-            _ => self.expected = None,
+            _ => {
+                self.expected = None;
+                if let Some(ticket) = self.new_ticket().filter(|_| self.accepts_zero_rtt) {
+                    let mut body = Vec::new();
+                    put_field(&mut body, &ticket);
+                    self.send(TICKET, &body, None);
+                }
+            }
         }
         if body.is_empty() {
             Ok(())
@@ -227,28 +296,30 @@ impl Session for TestSession {
         self.process()
     }
 
-    fn write_handshake(&mut self, out: &mut Vec<u8>) -> Option<KeyChange> {
+    fn write_handshake(&mut self, out: &mut Vec<u8>) -> Result<Option<KeyChange>, TransportError> {
+        // Does nothing unless the session was released.
+        self.process()?;
         while let Some(flight) = self.to_send.pop_front() {
             out.extend_from_slice(&flight.bytes);
             match flight.next_level {
                 Some(EncryptionLevel::Handshake) => {
                     let secret = self.level_secret(b"handshake");
-                    return Some(KeyChange::Handshake(keys(secret, self.side)));
+                    return Ok(Some(KeyChange::Handshake(keys(secret, self.side))));
                 }
                 Some(_) => {
                     let secret = self.level_secret(b"1-rtt");
-                    return Some(KeyChange::OneRtt {
+                    return Ok(Some(KeyChange::OneRtt {
                         keys: keys(secret, self.side),
                         next: Box::new(Phases {
                             secret,
                             side: self.side,
                         }),
-                    });
+                    }));
                 }
                 None => {}
             }
         }
-        None
+        Ok(None)
     }
 
     fn is_handshaking(&self) -> bool {
@@ -259,12 +330,16 @@ impl Session for TestSession {
         self.peer_transport_parameters.as_deref()
     }
 
+    fn remembered_transport_parameters(&self) -> Option<&[u8]> {
+        self.ticket.as_deref().and_then(|ticket| ticket.get(1..))
+    }
+
     fn zero_rtt_keys(&mut self) -> Option<DirectionalKeys> {
-        None
+        self.zero_rtt_keys.take()
     }
 
     fn zero_rtt_accepted(&self) -> Option<bool> {
-        self.peer_transport_parameters.is_some().then_some(false)
+        self.zero_rtt_accepted
     }
 
     fn alpn_protocol(&self) -> Option<&[u8]> {

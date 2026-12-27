@@ -44,7 +44,7 @@ fn key_changes() -> [Vec<KeyChange>; 2] {
                 if !data.is_empty() {
                     receiver.read_handshake(levels[from], &data).unwrap();
                 }
-                let Some(change) = change else { break };
+                let Some(change) = change.unwrap() else { break };
                 levels[from] = match change {
                     KeyChange::Handshake(_) => Handshake,
                     KeyChange::OneRtt { .. } => OneRtt,

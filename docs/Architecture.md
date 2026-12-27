@@ -84,8 +84,13 @@ A session may wait for an answer from outside, such as an OCSP response. The
 transport keeps receiving, acknowledging and running timers meanwhile. The I/O
 layer reaches the concrete session by downcasting (`Session` has `Any` as a
 supertrait), and the transport then asks it for output again although no
-CRYPTO data arrived. An error in that step closes the connection as one from
-`read_handshake` does.
+CRYPTO data arrived. That call, `write_handshake`, may fail, which closes the
+connection as an error from `read_handshake` does.
+
+Whether a server accepts 0-RTT is a decision of its TLS session: the ticket
+keeps the transport parameters of the earlier connection, and
+`TransportParameters::permits_zero_rtt_under` compares them. A client session
+gives the remembered parameters and those of the current handshake separately.
 
 ## The planned transport interface
 
@@ -133,7 +138,7 @@ contradiction.
 | Part | State |
 |---|---|
 | Crate layout, features, `crypto` traits, `testing` session | Implemented |
-| Packets, frames, transport parameters | Not implemented |
+| Packets, frames, transport parameters | Codecs implemented |
 | Streams, flow control, connection IDs | Not implemented |
 | Loss detection and congestion control | Not implemented |
 | Packet protection state (`PacketProtection`) | Implemented; no connection uses it yet |
