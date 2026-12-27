@@ -223,6 +223,8 @@ pub struct PacketProtection {
     zero_rtt: Option<ZeroRttKeys>,
     handshake: Option<LevelKeys>,
     one_rtt: Option<OneRttKeys>,
+    /// Whether 0-RTT keys were ever installed.
+    had_zero_rtt: bool,
     /// Whether the Handshake keys ever existed.
     past_initial: bool,
     complete: bool,
@@ -245,6 +247,7 @@ impl PacketProtection {
             zero_rtt: None,
             handshake: None,
             one_rtt: None,
+            had_zero_rtt: false,
             past_initial: false,
             complete: false,
             confirmed: false,
@@ -269,12 +272,14 @@ impl PacketProtection {
     /// Installs the 0-RTT keys: a client's to send with, a server's to
     /// receive with.
     ///
-    /// Does nothing if they are installed already, or once a client has 1-RTT
-    /// keys, which rule out further 0-RTT packets (RFC 9001 §5.6).
+    /// Only the first call has an effect, so that discarded keys do not come
+    /// back, and none once a client has 1-RTT keys, which rule out further
+    /// 0-RTT packets (RFC 9001 §5.6).
     pub fn install_zero_rtt_keys(&mut self, keys: DirectionalKeys) {
-        if self.zero_rtt.is_some() {
+        if self.had_zero_rtt {
             return;
         }
+        self.had_zero_rtt = true;
         self.zero_rtt = match self.side {
             Side::Client if self.one_rtt.is_some() => None,
             Side::Client => Some(ZeroRttKeys::Client(SealingKeys::new(keys))),
@@ -373,7 +378,8 @@ impl PacketProtection {
     ///
     /// Packet numbers must increase in each packet number space, which 0-RTT
     /// and 1-RTT packets share (RFC 9000 §12.3). They go on after a Retry
-    /// (§17.2.5.3).
+    /// (§17.2.5.3). A packet must not be sent if this fails: its number may be
+    /// used again.
     ///
     /// A 1-RTT packet may start a key update on its own when the keys near
     /// their usage limit. A client's first Handshake packet discards the

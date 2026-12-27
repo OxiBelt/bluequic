@@ -487,6 +487,9 @@ fn zero_rtt_keys_can_be_dropped_and_are_installed_once() {
     client.discard_zero_rtt_keys();
     assert!(!client.can_seal(ZeroRtt));
     assert_eq!(client.next_discarded(), Some(ZeroRtt));
+    client.install_zero_rtt_keys(zero_rtt().0);
+    assert!(!client.can_seal(ZeroRtt), "discarded keys came back");
+    assert_eq!(client.next_discarded(), None);
 
     let mut p = pair();
     p.server.install_zero_rtt_keys(zero_rtt().1);

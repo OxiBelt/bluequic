@@ -167,7 +167,7 @@ impl KeyPhases {
     }
 
     /// Pretends that the current keys sealed this many packets.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "testing"))]
     pub(super) fn set_sealed(&mut self, packets: u64) {
         self.sending.packets = packets;
     }
