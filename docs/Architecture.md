@@ -223,7 +223,7 @@ contradiction.
 |---|---|
 | Crate layout, features, `crypto` traits, `testing` session | Implemented |
 | Packets, frames, transport parameters | Codecs implemented |
-| Streams, flow control, connection IDs | Not implemented |
+| Streams, flow control, connection IDs | State implemented; no connection uses it yet |
 | Loss detection and congestion control | Not implemented |
 | Packet protection state (`PacketProtection`) | Implemented; no connection uses it yet |
 | browntls session, reset tokens and address validation tokens | Implemented; no connection uses them yet |

@@ -1,0 +1,353 @@
+//! The connection IDs of a connection (RFC 9000 §5.1).
+//!
+//! Each side issues connection IDs for the other to put into packets.
+//! [`LocalIds`] are those this endpoint issued, [`RemoteIds`] those the peer
+//! did.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
+
+use crate::cid::{ConnectionId, ResetToken};
+use crate::error::{TransportError, TransportErrorCode};
+use crate::frame::{Frame, NewConnectionId, SentFrame, ty};
+use crate::range_set::RangeSet;
+
+fn violation(reason: &'static str) -> TransportError {
+    TransportError::new(TransportErrorCode::PROTOCOL_VIOLATION, reason)
+}
+
+/// The connection IDs this endpoint issued and the peer did not retire.
+#[derive(Debug)]
+pub(crate) struct LocalIds {
+    active: BTreeMap<u64, (ConnectionId, ResetToken)>,
+    next_sequence: u64,
+    /// How many the peer stores.
+    limit: usize,
+    /// The sequence numbers to put into NEW_CONNECTION_ID frames.
+    pending: BTreeSet<u64>,
+}
+
+impl LocalIds {
+    /// More connection IDs than this are of no use to a peer.
+    const MAX_ACTIVE: u64 = 8;
+
+    /// Starts with the connection ID of the handshake. The token matters only
+    /// if the endpoint puts it into its transport parameters.
+    pub(crate) fn new(handshake_id: ConnectionId, token: ResetToken) -> Self {
+        Self {
+            active: BTreeMap::from([(0, (handshake_id, token))]),
+            next_sequence: 1,
+            limit: 1,
+            pending: BTreeSet::new(),
+        }
+    }
+
+    /// Whether the endpoint uses zero-length connection IDs, of which there is
+    /// only one.
+    fn is_zero_length(&self) -> bool {
+        self.active.values().any(|(id, _)| id.is_empty())
+    }
+
+    /// Applies the peer's `active_connection_id_limit`.
+    pub(crate) fn set_limit(&mut self, limit: u64) {
+        self.limit = limit.min(Self::MAX_ACTIVE) as usize;
+    }
+
+    /// How many connection IDs to issue now.
+    pub(crate) fn wanted(&self) -> usize {
+        if self.is_zero_length() {
+            return 0;
+        }
+        self.limit.saturating_sub(self.active.len())
+    }
+
+    /// Adds a connection ID and has it sent to the peer.
+    pub(crate) fn issue(&mut self, id: ConnectionId, token: ResetToken) {
+        self.pending.insert(self.next_sequence);
+        self.add(id, token);
+    }
+
+    /// Adds the connection ID that the transport parameter
+    /// `preferred_address` carries.
+    pub(crate) fn issue_preferred(&mut self, id: ConnectionId, token: ResetToken) {
+        debug_assert_eq!(self.next_sequence, 1);
+        self.add(id, token);
+    }
+
+    fn add(&mut self, id: ConnectionId, token: ResetToken) {
+        self.active.insert(self.next_sequence, (id, token));
+        self.next_sequence += 1;
+    }
+
+    /// Processes RETIRE_CONNECTION_ID in a packet sent to `packet_id`, and
+    /// returns the connection ID to forget.
+    pub(crate) fn on_retire(
+        &mut self,
+        sequence: u64,
+        packet_id: &ConnectionId,
+    ) -> Result<Option<ConnectionId>, TransportError> {
+        let error = |reason| Err(violation(reason).with_frame_type(ty::RETIRE_CONNECTION_ID));
+        if self.is_zero_length() {
+            return error("retired a zero-length connection ID");
+        }
+        if sequence >= self.next_sequence {
+            return error("retired a connection ID that was not issued");
+        }
+        match self.active.get(&sequence) {
+            Some((id, _)) if id == packet_id => {
+                error("retired the connection ID of the packet itself")
+            }
+            _ => {
+                self.pending.remove(&sequence);
+                Ok(self.active.remove(&sequence).map(|(id, _)| id))
+            }
+        }
+    }
+
+    /// Every active connection ID.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ConnectionId> {
+        self.active.values().map(|(id, _)| id)
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn write_frames(
+        &mut self,
+        out: &mut Vec<u8>,
+        limit: usize,
+        sent: &mut Vec<SentFrame>,
+    ) {
+        while let Some(sequence) = self.pending.first().copied() {
+            if let Some((id, reset_token)) = self.active.get(&sequence) {
+                let frame = Frame::NewConnectionId(NewConnectionId {
+                    sequence,
+                    retire_prior_to: 0,
+                    id: *id,
+                    reset_token: *reset_token,
+                });
+                if !frame.write_within(out, limit) {
+                    return;
+                }
+                sent.push(SentFrame::NewConnectionId { sequence });
+            }
+            self.pending.pop_first();
+        }
+    }
+
+    /// Has a lost NEW_CONNECTION_ID frame sent again.
+    pub(crate) fn on_loss(&mut self, sequence: u64) {
+        if self.active.contains_key(&sequence) {
+            self.pending.insert(sequence);
+        }
+    }
+}
+
+/// A connection ID from the peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RemoteId {
+    pub(crate) sequence: u64,
+    pub(crate) id: ConnectionId,
+    /// Absent for the first one until the server's transport parameters
+    /// arrive, and on a server.
+    pub(crate) token: Option<ResetToken>,
+}
+
+/// The connection IDs the peer issued and this endpoint did not retire.
+#[derive(Debug)]
+pub(crate) struct RemoteIds {
+    /// Those no path uses.
+    unused: BTreeMap<u64, (ConnectionId, ResetToken)>,
+    /// Those that paths use.
+    used: BTreeMap<u64, RemoteId>,
+    /// This endpoint's `active_connection_id_limit`.
+    limit: usize,
+    retire_prior_to: u64,
+    /// What this endpoint retired from `retire_prior_to` on.
+    retired: RangeSet,
+    /// The sequence numbers to put into RETIRE_CONNECTION_ID frames, and those
+    /// in frames that are not acknowledged.
+    pending: BTreeSet<u64>,
+    unacknowledged: BTreeSet<u64>,
+}
+
+impl RemoteIds {
+    /// Starts with the peer's connection ID of the handshake, in use.
+    pub(crate) fn new(handshake_id: ConnectionId, limit: usize) -> Self {
+        let first = RemoteId {
+            sequence: 0,
+            id: handshake_id,
+            token: None,
+        };
+        Self {
+            unused: BTreeMap::new(),
+            used: BTreeMap::from([(0, first)]),
+            limit,
+            retire_prior_to: 0,
+            retired: RangeSet::new(),
+            pending: BTreeSet::new(),
+            unacknowledged: BTreeSet::new(),
+        }
+    }
+
+    /// The connection ID with this sequence number, if a path uses it.
+    pub(crate) fn get(&self, sequence: u64) -> Option<&RemoteId> {
+        self.used.get(&sequence)
+    }
+
+    /// Whether the peer takes packets without a connection ID.
+    pub(crate) fn is_zero_length(&self) -> bool {
+        self.used.values().any(|remote| remote.id.is_empty())
+    }
+
+    /// Replaces the first connection ID by the one the peer chose, which the
+    /// handshake reveals.
+    pub(crate) fn set_handshake_id(&mut self, id: ConnectionId) {
+        if let Some(first) = self.used.get_mut(&0) {
+            first.id = id;
+        }
+    }
+
+    /// Sets the token of the first connection ID from the server's transport
+    /// parameters.
+    pub(crate) fn set_handshake_token(&mut self, token: ResetToken) {
+        if let Some(first) = self.used.get_mut(&0) {
+            first.token = Some(token);
+        }
+    }
+
+    /// Adds the connection ID of the transport parameter `preferred_address`.
+    pub(crate) fn add_preferred(&mut self, id: ConnectionId, token: ResetToken) {
+        self.unused.insert(1, (id, token));
+    }
+
+    /// Takes a connection ID for a path. With a zero-length one, every path
+    /// uses that.
+    pub(crate) fn take(&mut self) -> Option<RemoteId> {
+        if let Some(zero) = self.used.values().find(|remote| remote.id.is_empty()) {
+            return Some(*zero);
+        }
+        let (sequence, (id, token)) = self.unused.pop_first()?;
+        let remote = RemoteId {
+            sequence,
+            id,
+            token: Some(token),
+        };
+        self.used.insert(sequence, remote);
+        Some(remote)
+    }
+
+    /// Retires a connection ID that a path used.
+    pub(crate) fn retire(&mut self, sequence: u64) {
+        if self.is_zero_length() || self.used.remove(&sequence).is_none() {
+            return;
+        }
+        self.pending.insert(sequence);
+        if sequence >= self.retire_prior_to {
+            self.retired.insert(sequence..sequence + 1);
+        }
+    }
+
+    /// Processes NEW_CONNECTION_ID, and returns the sequence numbers of
+    /// retired connection IDs that paths used. Those paths need another one.
+    pub(crate) fn on_new(&mut self, frame: &NewConnectionId) -> Result<Vec<u64>, TransportError> {
+        self.process_new(frame)
+            .map_err(|error| error.with_frame_type(ty::NEW_CONNECTION_ID))
+    }
+
+    fn process_new(&mut self, frame: &NewConnectionId) -> Result<Vec<u64>, TransportError> {
+        if self.is_zero_length() {
+            return Err(violation("new connection ID in place of a zero-length one"));
+        }
+        let new = (frame.sequence, frame.id, frame.reset_token);
+        for (sequence, id, token) in self.known() {
+            // A token is not known for the connection ID of a client.
+            let is_same = sequence == new.0 && id == new.1 && token.is_none_or(|t| t == new.2);
+            if !is_same && (sequence == new.0 || id == new.1 || token == Some(new.2)) {
+                return Err(violation("connection ID issued twice with differences"));
+            }
+        }
+
+        let mut displaced = Vec::new();
+        if frame.retire_prior_to > self.retire_prior_to {
+            self.retire_prior_to = frame.retire_prior_to;
+            self.retired.remove(0..self.retire_prior_to);
+            let kept = self.unused.split_off(&self.retire_prior_to);
+            let unused = core::mem::replace(&mut self.unused, kept);
+            self.pending.extend(unused.into_keys());
+            let kept = self.used.split_off(&self.retire_prior_to);
+            let used = core::mem::replace(&mut self.used, kept);
+            displaced.extend(used.into_keys());
+            self.pending.extend(&displaced);
+        }
+
+        if frame.sequence < self.retire_prior_to {
+            // Retired before it arrived. The peer may repeat the frame, and so
+            // does the answer then.
+            if !self.unacknowledged.contains(&frame.sequence) {
+                self.pending.insert(frame.sequence);
+            }
+        } else if !self.retired.contains(frame.sequence) && !self.used.contains_key(&frame.sequence)
+        {
+            self.unused
+                .insert(frame.sequence, (frame.id, frame.reset_token));
+        }
+
+        let limit_error = |reason| {
+            let code = TransportErrorCode::CONNECTION_ID_LIMIT_ERROR;
+            Err(TransportError::new(code, reason))
+        };
+        if self.unused.len() + self.used.len() > self.limit {
+            return limit_error("more connection IDs than the limit");
+        }
+        // Twice the limit is the least to allow (RFC 9000 §5.1.2).
+        if self.pending.len() + self.unacknowledged.len() > 4 * self.limit {
+            return limit_error("too many connection IDs to retire");
+        }
+        Ok(displaced)
+    }
+
+    fn known(&self) -> impl Iterator<Item = (u64, ConnectionId, Option<ResetToken>)> + '_ {
+        let unused = self.unused.iter();
+        let unused = unused.map(|(sequence, (id, token))| (*sequence, *id, Some(*token)));
+        let used = self.used.values();
+        unused.chain(used.map(|remote| (remote.sequence, remote.id, remote.token)))
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn write_frames(
+        &mut self,
+        out: &mut Vec<u8>,
+        limit: usize,
+        sent: &mut Vec<SentFrame>,
+    ) {
+        while let Some(sequence) = self.pending.first().copied() {
+            if !(Frame::RetireConnectionId { sequence }).write_within(out, limit) {
+                return;
+            }
+            sent.push(SentFrame::RetireConnectionId { sequence });
+            self.pending.pop_first();
+            self.unacknowledged.insert(sequence);
+        }
+    }
+
+    /// Notes that the peer knows of a retirement.
+    pub(crate) fn on_ack(&mut self, sequence: u64) {
+        self.unacknowledged.remove(&sequence);
+        self.pending.remove(&sequence);
+    }
+
+    /// Has a lost RETIRE_CONNECTION_ID frame sent again.
+    pub(crate) fn on_loss(&mut self, sequence: u64) {
+        if self.unacknowledged.remove(&sequence) {
+            self.pending.insert(sequence);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
