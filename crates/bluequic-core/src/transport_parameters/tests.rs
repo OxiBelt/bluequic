@@ -45,7 +45,10 @@ const INVALID: Result<TransportParameters, TransportErrorCode> =
 
 #[test]
 fn parameters_round_trip() {
-    assert_eq!(decode(Side::Server, &all().encode()), Ok(all()));
+    assert_eq!(
+        decode(Side::Server, &all().encode(Side::Server).unwrap()),
+        Ok(all())
+    );
     let one_family = TransportParameters {
         preferred_address: all().preferred_address.map(|preferred| PreferredAddress {
             ipv6: None,
@@ -53,13 +56,16 @@ fn parameters_round_trip() {
         }),
         ..all()
     };
-    assert_eq!(decode(Side::Server, &one_family.encode()), Ok(one_family));
+    assert_eq!(
+        decode(Side::Server, &one_family.encode(Side::Server).unwrap()),
+        Ok(one_family)
+    );
 }
 
 #[test]
 fn defaults_are_not_sent_and_apply_when_absent() {
     let defaults = TransportParameters::default();
-    assert!(defaults.encode().is_empty());
+    assert!(defaults.encode(Side::Client).unwrap().is_empty());
     assert_eq!(decode(Side::Client, &[]), Ok(defaults));
 }
 
@@ -72,7 +78,10 @@ fn clients_must_not_send_the_parameters_of_servers() {
         retry_source_connection_id: None,
         ..all()
     };
-    assert_eq!(decode(Side::Client, &client.encode()), Ok(client.clone()));
+    assert_eq!(
+        decode(Side::Client, &client.encode(Side::Client).unwrap()),
+        Ok(client.clone())
+    );
     for server_only in [
         TransportParameters {
             original_destination_connection_id: all().original_destination_connection_id,
@@ -91,9 +100,40 @@ fn clients_must_not_send_the_parameters_of_servers() {
             ..client.clone()
         },
     ] {
-        assert_eq!(decode(Side::Client, &server_only.encode()), INVALID);
-        assert!(decode(Side::Server, &server_only.encode()).is_ok());
+        let encoded = server_only.encode(Side::Server).unwrap();
+        assert_eq!(decode(Side::Client, &encoded), INVALID);
+        assert!(server_only.encode(Side::Client).is_err());
     }
+}
+
+/// Every field is public, so the values may be anything.
+#[test]
+fn invalid_parameters_are_not_encoded() {
+    let invalidate: [fn(&mut TransportParameters); 9] = [
+        |p| p.initial_max_data = u64::MAX,
+        |p| p.max_idle_timeout = 1 << 62,
+        |p| p.max_udp_payload_size = 1199,
+        |p| p.initial_max_streams_bidi = (1 << 60) + 1,
+        |p| p.ack_delay_exponent = 21,
+        |p| p.max_ack_delay = 1 << 14,
+        |p| p.active_connection_id_limit = 1,
+        |p| p.preferred_address.as_mut().unwrap().connection_id = ConnectionId::EMPTY,
+        |p| p.version_information.as_mut().unwrap().chosen = Version::NEGOTIATION,
+    ];
+    for invalidate in invalidate {
+        let mut params = all();
+        invalidate(&mut params);
+        assert!(params.encode(Side::Server).is_err(), "{params:?}");
+    }
+    let unlisted = TransportParameters {
+        version_information: Some(VersionInformation {
+            chosen: Version::V1,
+            available: vec![],
+        }),
+        ..Default::default()
+    };
+    assert!(unlisted.encode(Side::Client).is_err());
+    assert!(unlisted.encode(Side::Server).is_ok());
 }
 
 #[test]
@@ -224,7 +264,7 @@ fn remembered_parameters_leave_out_the_old_connection() {
     assert_eq!(remembered.preferred_address, None);
     assert_eq!(remembered.initial_max_data, all().initial_max_data);
     // What is left is what a client may store and send 0-RTT under.
-    assert!(decode(Side::Client, &remembered.encode()).is_ok());
+    assert!(decode(Side::Client, &remembered.encode(Side::Client).unwrap()).is_ok());
 }
 
 #[test]
@@ -237,10 +277,10 @@ fn an_idle_timeout_of_zero_is_none() {
 /// be encoded and decoded again.
 #[test]
 fn corrupted_parameters_decode_or_fail_cleanly() {
-    crate::codec::for_each_corruption(&all().encode(), |bytes| {
+    crate::codec::for_each_corruption(&all().encode(Side::Server).unwrap(), |bytes| {
         for sender in [Side::Client, Side::Server] {
             if let Ok(params) = decode(sender, bytes) {
-                assert_eq!(decode(sender, &params.encode()), Ok(params));
+                assert_eq!(decode(sender, &params.encode(sender).unwrap()), Ok(params));
             }
         }
     });

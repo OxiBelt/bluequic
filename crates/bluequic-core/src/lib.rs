@@ -50,5 +50,7 @@ pub use crate::codec::VarInt;
 pub use crate::datagram::{EcnCodepoint, Transmit};
 pub use crate::error::{TransportError, TransportErrorCode};
 pub use crate::time::Instant;
-pub use crate::transport_parameters::{PreferredAddress, TransportParameters, VersionInformation};
+pub use crate::transport_parameters::{
+    InvalidTransportParameters, PreferredAddress, TransportParameters, VersionInformation,
+};
 pub use crate::types::{Dir, Side, StreamId, Version};

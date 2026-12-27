@@ -1,11 +1,12 @@
 //! Transport parameters (RFC 9000 §18, RFC 9368 §3).
 
 use alloc::vec::Vec;
+use core::fmt;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use core::time::Duration;
 
 use crate::cid::{ConnectionId, ResetToken};
-use crate::codec::{Reader, UnexpectedEnd, put_varint, put_varint_bytes, varint_len};
+use crate::codec::{Reader, UnexpectedEnd, VarInt, put_varint, put_varint_bytes, varint_len};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::types::{Side, StreamId, Version};
 
@@ -142,8 +143,19 @@ pub struct VersionInformation {
     pub available: Vec<Version>,
 }
 
-/// Why parameters were refused; the code is always TRANSPORT_PARAMETER_ERROR.
-struct Invalid(&'static str);
+/// Transport parameters with a value that no endpoint may send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidTransportParameters(&'static str);
+
+use InvalidTransportParameters as Invalid;
+
+impl fmt::Display for InvalidTransportParameters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl core::error::Error for InvalidTransportParameters {}
 
 impl From<UnexpectedEnd> for Invalid {
     fn from(_: UnexpectedEnd) -> Self {
@@ -263,8 +275,24 @@ impl TransportParameters {
         Ok(())
     }
 
-    /// Encodes the parameters, leaving out those with their default value.
-    pub fn encode(&self) -> Vec<u8> {
+    /// Encodes the parameters for `sender` to send, leaving out those with
+    /// their default value.
+    ///
+    /// Fails if [`Self::decode`] would refuse the result.
+    pub fn encode(&self, sender: Side) -> Result<Vec<u8>, InvalidTransportParameters> {
+        if self
+            .integers()
+            .iter()
+            .any(|(_, value)| VarInt::from_u64(*value).is_none())
+        {
+            return Err(Invalid("integer parameter of 2^62 or more"));
+        }
+        let encoded = self.encode_unchecked();
+        Self::decode_inner(sender, &encoded)?;
+        Ok(encoded)
+    }
+
+    fn encode_unchecked(&self) -> Vec<u8> {
         let defaults = Self::default();
         let mut out = Vec::new();
         for (id, value) in [

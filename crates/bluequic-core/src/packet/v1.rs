@@ -12,7 +12,9 @@ use crate::types::Version;
 const MAX_NUMBER_LEN: usize = 4;
 
 /// A packet that is not valid in version 1. Its receiver drops it and the
-/// rest of its datagram, whose packet boundaries are unknown.
+/// rest of its datagram, whose packet boundaries are unknown. The datagram may
+/// still be a stateless reset (RFC 9000 §10.3), which can be shorter than any
+/// valid packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InvalidPacket;
 
