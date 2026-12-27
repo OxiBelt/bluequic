@@ -21,7 +21,8 @@
 //! * [`TransportParameters`]: what each endpoint declares in the handshake
 //!   (RFC 9000 §18).
 //!
-//! Streams, loss recovery and connections are not implemented yet.
+//! Loss recovery and connections are not implemented yet, so nothing uses the
+//! state of streams and connection IDs that exists.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -31,6 +32,8 @@ extern crate alloc;
 extern crate std;
 
 mod cid;
+#[allow(dead_code, unused_imports, reason = "the connection will use it")]
+mod cid_state;
 mod codec;
 pub mod crypto;
 mod datagram;
@@ -39,6 +42,10 @@ mod error;
 mod frame;
 #[allow(dead_code, unused_imports, reason = "the connection will use it")]
 mod packet;
+#[allow(dead_code, reason = "the connection will use it")]
+mod range_set;
+#[allow(dead_code, unused_imports, reason = "the connection will use it")]
+mod streams;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod time;
@@ -49,6 +56,7 @@ pub use crate::cid::{ConnectionId, ConnectionIdTooLong, MAX_CID_LEN, ResetToken}
 pub use crate::codec::VarInt;
 pub use crate::datagram::{EcnCodepoint, Transmit};
 pub use crate::error::{TransportError, TransportErrorCode};
+pub use crate::streams::{ReadError, StreamEvent, WriteError};
 pub use crate::time::Instant;
 pub use crate::transport_parameters::{
     InvalidTransportParameters, PreferredAddress, TransportParameters, VersionInformation,

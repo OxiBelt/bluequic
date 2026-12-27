@@ -1,0 +1,127 @@
+//! What the application does with streams.
+
+use super::*;
+
+impl Streams {
+    /// Opens a stream, unless the peer's limit is reached. A
+    /// [`StreamEvent::Available`] follows a failure once it can succeed.
+    pub(crate) fn open(&mut self, dir: Dir) -> Option<StreamId> {
+        let local = &mut self.local[dir as usize];
+        if local.opened >= local.max {
+            local.blocked_pending |= !local.waiting && local.max < StreamId::MAX_STREAMS;
+            local.waiting = true;
+            return None;
+        }
+        let id = StreamId::new(self.side, dir, local.opened)?;
+        local.opened += 1;
+        self.create(id);
+        Some(id)
+    }
+
+    /// The next stream the peer opened, in the order of their IDs.
+    pub(crate) fn accept(&mut self, dir: Dir) -> Option<StreamId> {
+        let remote = &mut self.remote[dir as usize];
+        if remote.accepted == remote.opened {
+            return None;
+        }
+        let id = StreamId::new(!self.side, dir, remote.accepted)?;
+        remote.accepted += 1;
+        Some(id)
+    }
+
+    pub(crate) fn read(&mut self, id: StreamId, out: &mut [u8]) -> Result<usize, ReadError> {
+        let recv = self.recv.get_mut(&id).ok_or(ReadError::Closed)?;
+        if recv.stopped().is_some() {
+            return Err(ReadError::Closed);
+        }
+        let result = recv.read(out);
+        if recv.max_data_pending {
+            self.control.insert(id);
+        }
+        match result {
+            Ok(0) if out.is_empty() => {}
+            // What a reset discarded was released when it arrived.
+            Ok(0) | Err(ReadError::Reset(_)) => self.remove_recv(id),
+            Ok(len) => self.release(len as u64),
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Asks the peer to stop sending on a stream, and discards its data.
+    pub(crate) fn stop(&mut self, id: StreamId, error_code: VarInt) -> Result<(), ReadError> {
+        let recv = self.recv.get_mut(&id).ok_or(ReadError::Closed)?;
+        let released = recv.stop(error_code).ok_or(ReadError::Closed)?;
+        if recv.stop_pending {
+            self.control.insert(id);
+        }
+        // Until the final size is known, the stream counts toward the limit.
+        if recv.is_discarded() && !recv.stop_pending {
+            self.remove_recv(id);
+        }
+        self.release(released);
+        Ok(())
+    }
+
+    /// Buffers as much of `data` as the limits permit, and returns how much.
+    pub(crate) fn write(&mut self, id: StreamId, data: &[u8]) -> Result<usize, WriteError> {
+        let credit = self.write_credit();
+        let is_flow_blocked = self.max_data == self.data_written;
+        let send = self.send.get_mut(&id).ok_or(WriteError::Closed)?;
+        send.check_open()?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if send.credit() == 0 {
+            if send.block() {
+                self.control.insert(id);
+            }
+            return Err(WriteError::Blocked);
+        }
+        if credit == 0 {
+            self.waiting.insert(id);
+            if is_flow_blocked && self.blocked_at != Some(self.max_data) {
+                self.blocked_at = Some(self.max_data);
+                self.blocked_pending = true;
+            }
+            return Err(WriteError::Blocked);
+        }
+        let max = usize::try_from(credit.min(send.credit())).unwrap_or(usize::MAX);
+        let data = &data[..data.len().min(max)];
+        send.data.write(data);
+        self.data_written += data.len() as u64;
+        self.buffered += data.len() as u64;
+        self.schedule(id);
+        Ok(data.len())
+    }
+
+    /// Ends a stream after the data written so far.
+    pub(crate) fn finish(&mut self, id: StreamId) -> Result<(), WriteError> {
+        let send = self.send.get_mut(&id).ok_or(WriteError::Closed)?;
+        send.check_open()?;
+        send.finish();
+        self.waiting.remove(&id);
+        self.schedule(id);
+        Ok(())
+    }
+
+    /// Ends a stream at once, dropping data that was not delivered.
+    pub(crate) fn reset(&mut self, id: StreamId, error_code: VarInt) -> Result<(), WriteError> {
+        let send = self.send.get_mut(&id).ok_or(WriteError::Closed)?;
+        if send.is_reset() {
+            return Err(WriteError::Closed);
+        }
+        self.reset_send(id, error_code);
+        Ok(())
+    }
+
+    /// Sets the priority of a stream; the default is 0, and data of streams
+    /// with a higher one is sent first.
+    pub(crate) fn set_priority(&mut self, id: StreamId, priority: i32) -> Result<(), WriteError> {
+        let send = self.send.get_mut(&id).ok_or(WriteError::Closed)?;
+        unschedule(&mut self.schedule, id, send);
+        send.priority = priority;
+        self.schedule(id);
+        Ok(())
+    }
+}

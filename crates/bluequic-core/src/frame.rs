@@ -10,9 +10,11 @@ use crate::types::{Dir, StreamId};
 
 mod ack;
 mod parse;
+mod sent;
 
 pub(crate) use ack::{Ack, EcnCounts, write_ack};
 pub(crate) use parse::Frames;
+pub(crate) use sent::SentFrame;
 
 /// Frame types (RFC 9000 §12.4, Table 3).
 pub(crate) mod ty {
@@ -149,6 +151,19 @@ impl Frame<'_> {
                 | Self::PathResponse(_)
                 | Self::NewConnectionId(_)
         )
+    }
+
+    /// Appends the frame unless `out` would become longer than `limit`.
+    /// Returns whether it did.
+    #[must_use]
+    pub(crate) fn write_within(&self, out: &mut Vec<u8>, limit: usize) -> bool {
+        let len = out.len();
+        self.write(out);
+        let fits = out.len() <= limit;
+        if !fits {
+            out.truncate(len);
+        }
+        fits
     }
 
     /// Appends the frame.

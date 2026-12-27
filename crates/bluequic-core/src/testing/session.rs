@@ -66,7 +66,7 @@ pub struct TestSession {
     accepts_zero_rtt: bool,
     zero_rtt_accepted: Option<bool>,
     zero_rtt_keys: Option<DirectionalKeys>,
-    /// On a client, the ticket it resumes with, then the one it received.
+    /// On a client, the ticket it resumes with.
     ticket: Option<Vec<u8>>,
     received_ticket: Option<Vec<u8>>,
 }
