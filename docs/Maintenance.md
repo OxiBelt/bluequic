@@ -3,7 +3,7 @@
 ## Current baseline
 
 The only Cargo graph is the root workspace and committed `Cargo.lock`. It has no
-external dependencies. Rust 1.100.0 is both the minimum supported compiler and
+external dependencies. Rust 1.101.0 is both the minimum supported compiler and
 pinned development/CI toolchain. Keep version changes explicit and qualify them
 with the documented checks. Dependabot checks Cargo and GitHub Actions weekly.
 

@@ -30,7 +30,7 @@ edit does not imply permission to commit, push, or publish.
 
 ## Local checks
 
-Run from the root with Rust 1.100.0, Python 3.10+, Git, and upstream
+Run from the root with Rust 1.101.0, Python 3.10+, Git, and upstream
 [actionlint](https://github.com/rhysd/actionlint) 1.7.12:
 
 ```sh
