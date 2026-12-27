@@ -1,0 +1,514 @@
+//! Loss detection (RFC 9002 §6) and what depends on it.
+//!
+//! [`Recovery`] tracks sent packets of all packet number spaces; what belongs
+//! to a network path ([`Rtt`], [`Congestion`], [`Ecn`]) is in [`PathState`],
+//! because it starts anew when the path changes.
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use crate::crypto::EncryptionLevel;
+use crate::error::{TransportError, TransportErrorCode};
+use crate::frame::{Ack, EcnCounts, SentFrame, ty};
+use crate::range_set::RangeSet;
+use crate::time::Instant;
+
+mod congestion;
+mod ecn;
+mod received;
+mod rtt;
+
+pub(crate) use congestion::Congestion;
+pub(crate) use ecn::Ecn;
+pub(crate) use received::ReceivedPackets;
+pub(crate) use rtt::Rtt;
+
+/// How many later packets must be acknowledged before one counts as lost
+/// (RFC 9002 §6.1.1).
+const PACKET_THRESHOLD: u64 = 3;
+/// How many probe timeouts of only losses are persistent congestion
+/// (RFC 9002 §7.6.1).
+const PERSISTENT_CONGESTION_THRESHOLD: u32 = 3;
+/// Backoff beyond this only lets the timer overflow.
+const MAX_BACKOFF: u32 = 16;
+
+/// A packet number space (RFC 9000 §12.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Space {
+    Initial,
+    Handshake,
+    /// 0-RTT and 1-RTT packets.
+    Data,
+}
+
+impl Space {
+    pub(crate) const ALL: [Self; 3] = [Self::Initial, Self::Handshake, Self::Data];
+}
+
+impl From<EncryptionLevel> for Space {
+    fn from(level: EncryptionLevel) -> Self {
+        match level {
+            EncryptionLevel::Initial => Self::Initial,
+            EncryptionLevel::Handshake => Self::Handshake,
+            EncryptionLevel::ZeroRtt | EncryptionLevel::OneRtt => Self::Data,
+        }
+    }
+}
+
+/// What recovery knows of the path in use.
+#[derive(Clone, Debug)]
+pub(crate) struct PathState {
+    /// Tells this path from earlier ones, whose packets do not count for it
+    /// (RFC 9000 §9.4).
+    pub(crate) generation: u64,
+    pub(crate) rtt: Rtt,
+    pub(crate) congestion: Congestion,
+    pub(crate) ecn: Ecn,
+}
+
+/// A sent packet that is not acknowledged.
+#[derive(Clone, Debug)]
+pub(crate) struct SentPacket {
+    pub(crate) time: Instant,
+    /// The bytes that count toward the congestion window.
+    pub(crate) size: u16,
+    pub(crate) ack_eliciting: bool,
+    /// Whether the datagram was marked ECT(0).
+    pub(crate) marked: bool,
+    /// Whether the packet only finds out if its size gets through. Its loss is
+    /// no sign of congestion (RFC 9000 §14.4).
+    pub(crate) mtu_probe: bool,
+    pub(crate) zero_rtt: bool,
+    pub(crate) path: u64,
+    pub(crate) frames: Vec<SentFrame>,
+}
+
+/// The sent packets of one space.
+#[derive(Debug, Default)]
+struct SentPackets {
+    next_number: u64,
+    /// A packet number left out, whose acknowledgment proves that the peer
+    /// acknowledges what it did not receive (RFC 9000 §21.4).
+    skipped: Option<u64>,
+    /// Packets in flight.
+    packets: BTreeMap<u64, SentPacket>,
+    /// Lost packets, kept for a while in case they were only late.
+    lost: BTreeMap<u64, (Instant, Vec<SentFrame>)>,
+    /// What the peer acknowledged, as far as `packets` still needs it.
+    acked: RangeSet,
+    largest_acked: Option<u64>,
+    /// When a packet sent before an acknowledged one becomes lost.
+    loss_time: Option<Instant>,
+    last_ack_eliciting: Option<Instant>,
+    /// How many packets in `packets` are ack-eliciting.
+    ack_eliciting: usize,
+    /// How many packets were marked ECT(0).
+    marked: u64,
+    ecn_counts: EcnCounts,
+}
+
+impl SentPackets {
+    fn remove(&mut self, number: u64) -> Option<SentPacket> {
+        let packet = self.packets.remove(&number)?;
+        self.ack_eliciting -= usize::from(packet.ack_eliciting);
+        Some(packet)
+    }
+}
+
+/// What an ACK frame or a timeout led to.
+#[derive(Debug, Default)]
+pub(crate) struct Outcome {
+    /// The frames of newly acknowledged packets.
+    pub(crate) acked: Vec<SentFrame>,
+    /// The frames of lost packets.
+    pub(crate) lost: Vec<SentFrame>,
+    /// Whether the frame acknowledged a packet for the first time.
+    pub(crate) is_new: bool,
+    /// The sizes of MTU probes that arrived and that were lost.
+    pub(crate) acked_probe: Option<u16>,
+    pub(crate) lost_probe: Option<u16>,
+    /// The largest lost packet other than a probe, and whether the network
+    /// lost everything for long.
+    pub(crate) largest_lost: Option<u16>,
+    pub(crate) persistent_congestion: bool,
+}
+
+/// What the timers depend on besides sent packets.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TimerContext {
+    /// Whether the handshake is confirmed (RFC 9001 §4.1.2).
+    pub(crate) handshake_confirmed: bool,
+    /// Whether the anti-amplification limit keeps this server from sending.
+    pub(crate) is_blocked: bool,
+    /// The space in which a client sends to unblock the server; `None` once
+    /// the server has validated the client's address, and on a server.
+    pub(crate) unblock: Option<Space>,
+    pub(crate) max_ack_delay: Duration,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Recovery {
+    spaces: [SentPackets; 3],
+    pto_count: u32,
+    /// When a client without packets in flight last had a reason to restart
+    /// the timer that unblocks the server.
+    idle_since: Option<Instant>,
+    /// How many probe packets each space may send despite the congestion
+    /// window.
+    probes: [u8; 3],
+}
+
+impl Recovery {
+    /// The number of the next packet in a space.
+    pub(crate) fn next_number(&self, space: Space) -> u64 {
+        self.spaces[space as usize].next_number
+    }
+
+    /// Leaves out a packet number, to find peers that acknowledge blindly.
+    pub(crate) fn skip_number(&mut self, space: Space) {
+        let sent = &mut self.spaces[space as usize];
+        sent.skipped = Some(sent.next_number);
+        sent.next_number += 1;
+    }
+
+    pub(crate) fn largest_acked(&self, space: Space) -> Option<u64> {
+        self.spaces[space as usize].largest_acked
+    }
+
+    /// How many probe packets a space owes.
+    pub(crate) fn probes(&self, space: Space) -> u8 {
+        self.probes[space as usize]
+    }
+
+    pub(crate) fn has_ack_eliciting(&self, space: Space) -> bool {
+        self.spaces[space as usize].ack_eliciting > 0
+    }
+
+    /// Notes a packet with the next number of its space.
+    ///
+    /// Packets with nothing but ACK or CONNECTION_CLOSE frames are not in
+    /// flight and `packet` is `None`: nothing follows from their fate, and the
+    /// peer might never acknowledge them.
+    pub(crate) fn on_sent(
+        &mut self,
+        space: Space,
+        packet: Option<SentPacket>,
+        marked: bool,
+        path: &mut PathState,
+    ) {
+        let sent = &mut self.spaces[space as usize];
+        let number = sent.next_number;
+        sent.next_number += 1;
+        if marked {
+            sent.marked += 1;
+            path.ecn.on_marked_sent();
+        }
+        let Some(packet) = packet else {
+            return;
+        };
+        path.congestion.on_sent(packet.size.into());
+        if packet.ack_eliciting {
+            sent.last_ack_eliciting = Some(packet.time);
+            sent.ack_eliciting += 1;
+            let probes = &mut self.probes[space as usize];
+            *probes = probes.saturating_sub(1);
+        }
+        self.idle_since = Some(packet.time);
+        sent.packets.insert(number, packet);
+    }
+
+    /// Processes an ACK frame. `delay` is its decoded ACK Delay, already
+    /// limited as RFC 9002 §5.3 wants it.
+    pub(crate) fn on_ack(
+        &mut self,
+        space: Space,
+        ack: &Ack<'_>,
+        delay: Duration,
+        now: Instant,
+        path: &mut PathState,
+        context: &TimerContext,
+    ) -> Result<Outcome, TransportError> {
+        let sent = &mut self.spaces[space as usize];
+        let is_skipped = |number: u64| ack.ranges().any(|range| range.contains(&number));
+        if ack.largest >= sent.next_number || sent.skipped.is_some_and(is_skipped) {
+            return Err(TransportError::new(
+                TransportErrorCode::PROTOCOL_VIOLATION,
+                "acknowledged a packet that was not sent",
+            )
+            .with_frame_type(ty::ACK));
+        }
+        let raises_largest = sent.largest_acked.is_none_or(|old| old < ack.largest);
+        sent.largest_acked = sent.largest_acked.max(Some(ack.largest));
+
+        let mut outcome = Outcome::default();
+        let mut newly_marked = 0;
+        let mut newest: Option<(u64, Instant, u64)> = None;
+        let mut any_ack_eliciting = false;
+        for range in ack.ranges() {
+            let numbers: Vec<_> = sent.packets.range(range.clone()).map(|(n, _)| *n).collect();
+            for number in numbers {
+                let Some(packet) = sent.remove(number) else {
+                    continue;
+                };
+                outcome.is_new = true;
+                any_ack_eliciting |= packet.ack_eliciting;
+                if newest.is_none_or(|(newest, ..)| newest < number) {
+                    newest = Some((number, packet.time, packet.path));
+                }
+                if packet.path == path.generation {
+                    newly_marked += u64::from(packet.marked);
+                    path.congestion.on_ack(packet.time, packet.size.into());
+                }
+                if packet.mtu_probe {
+                    outcome.acked_probe = Some(packet.size);
+                }
+                outcome.acked.extend(packet.frames);
+            }
+            // Packets that were declared lost, but only came late.
+            let late: Vec<_> = sent.lost.range(range.clone()).map(|(n, _)| *n).collect();
+            for number in late {
+                if let Some((_, frames)) = sent.lost.remove(&number) {
+                    outcome.acked.extend(frames);
+                }
+            }
+            sent.acked.insert(*range.start()..range.end() + 1);
+        }
+
+        let Some((number, time, generation)) = newest else {
+            return Ok(outcome);
+        };
+        if number == ack.largest && any_ack_eliciting && generation == path.generation {
+            let latest = now.saturating_duration_since(time);
+            path.rtt.update(now, latest, delay);
+        }
+        if raises_largest {
+            let (last, marked) = (&mut sent.ecn_counts, sent.marked);
+            if path.ecn.on_ack(ack.ecn, last, newly_marked, marked) && generation == path.generation
+            {
+                path.congestion.on_congestion(now, time);
+            }
+        }
+        self.detect_lost(space, now, path, context.max_ack_delay, &mut outcome);
+        if context.unblock.is_none() {
+            self.pto_count = 0;
+        }
+        self.idle_since = Some(now);
+        Ok(outcome)
+    }
+
+    /// Declares packets lost by number or time (RFC 9002 §6.1).
+    fn detect_lost(
+        &mut self,
+        space: Space,
+        now: Instant,
+        path: &mut PathState,
+        max_ack_delay: Duration,
+        outcome: &mut Outcome,
+    ) {
+        let sent = &mut self.spaces[space as usize];
+        sent.loss_time = None;
+        let Some(largest) = sent.largest_acked else {
+            return;
+        };
+        let delay = path.rtt.loss_delay();
+        let mut numbers = Vec::new();
+        for (number, packet) in sent.packets.range(..=largest) {
+            // A number that was left out says nothing about reordering.
+            let skipped = sent.skipped.is_some_and(|s| *number < s && s < largest);
+            let threshold = PACKET_THRESHOLD + u64::from(skipped);
+            if largest >= number + threshold || packet.time + delay <= now {
+                numbers.push(*number);
+            } else {
+                // The first one was sent before all others.
+                sent.loss_time = Some(packet.time + delay);
+                break;
+            }
+        }
+
+        // A run of losses without an acknowledgment in between (RFC 9002
+        // §7.6.2): its first packet and the last number so far.
+        let mut run: Option<(Instant, u64)> = None;
+        let duration =
+            path.rtt.pto_base().saturating_add(max_ack_delay) * PERSISTENT_CONGESTION_THRESHOLD;
+        let mut last_time = None;
+        for number in numbers {
+            let Some(packet) = sent.remove(number) else {
+                continue;
+            };
+            if packet.path == path.generation {
+                path.congestion.remove(packet.size.into());
+                if packet.mtu_probe {
+                    outcome.lost_probe = Some(packet.size);
+                } else {
+                    last_time = Some(packet.time);
+                    outcome.largest_lost = outcome.largest_lost.max(Some(packet.size));
+                    if packet.marked {
+                        path.ecn.on_marked_lost();
+                    }
+                }
+                let had_sample = path.rtt.first_sample().is_some_and(|at| at < packet.time);
+                if packet.ack_eliciting && had_sample {
+                    let (start, _) = run
+                        .filter(|(_, last)| {
+                            let between = last + 1..number;
+                            sent.acked.overlapping(between).next().is_none()
+                        })
+                        .unwrap_or((packet.time, number));
+                    run = Some((start, number));
+                    outcome.persistent_congestion |= packet.time - start > duration;
+                }
+            }
+            outcome.lost.extend(packet.frames.iter().cloned());
+            sent.lost.insert(number, (now, packet.frames));
+        }
+        if let Some(time) = last_time {
+            path.congestion.on_congestion(now, time);
+        }
+        if outcome.persistent_congestion {
+            path.congestion.on_persistent_congestion();
+            path.rtt.reset_min();
+        }
+
+        // A probe timeout is long enough to wait for a late acknowledgment.
+        let keep = path.rtt.pto_base();
+        sent.lost.retain(|_, (since, _)| *since + keep > now);
+        let first = sent.packets.first_key_value();
+        let first = first.map_or(sent.next_number, |(number, _)| *number);
+        sent.acked.remove(0..first);
+    }
+
+    /// The probe timeout with backoff (RFC 9002 §6.2.1).
+    fn pto(&self, space: Space, path: &PathState, context: &TimerContext) -> Duration {
+        let mut pto = path.rtt.pto_base();
+        if space == Space::Data {
+            pto = pto.saturating_add(context.max_ack_delay);
+        }
+        pto.saturating_mul(1 << self.pto_count.min(MAX_BACKOFF))
+    }
+
+    fn loss_time(&self) -> Option<(Instant, Space)> {
+        let times = Space::ALL.into_iter();
+        times
+            .filter_map(|space| Some((self.spaces[space as usize].loss_time?, space)))
+            .min()
+    }
+
+    fn pto_time(&self, path: &PathState, context: &TimerContext) -> Option<(Instant, Space)> {
+        if context.is_blocked {
+            return None;
+        }
+        let spaces = Space::ALL.into_iter();
+        let times = spaces.filter_map(|space| {
+            let sent = &self.spaces[space as usize];
+            let is_armed =
+                sent.ack_eliciting > 0 && (space != Space::Data || context.handshake_confirmed);
+            let since = sent.last_ack_eliciting.filter(|_| is_armed)?;
+            Some((since + self.pto(space, path, context), space))
+        });
+        let time = times.min();
+        // A server that waits for the client to validate its address cannot
+        // send, so the client goes first (RFC 9002 §6.2.2.1).
+        let unblock = || {
+            let space = context.unblock?;
+            Some((self.idle_since? + self.pto(space, path, context), space))
+        };
+        let handshake_in_flight = self.spaces[..2].iter().any(|sent| sent.ack_eliciting > 0);
+        time.or_else(|| if handshake_in_flight { None } else { unblock() })
+    }
+
+    /// When [`Self::on_timeout`] is due.
+    pub(crate) fn poll_timeout(&self, path: &PathState, context: &TimerContext) -> Option<Instant> {
+        self.loss_time()
+            .or_else(|| self.pto_time(path, context))
+            .map(|(time, _)| time)
+    }
+
+    /// Acts on the timer: packets are lost, or probes are due.
+    ///
+    /// On a probe timeout, the outcome's lost frames are those of the oldest
+    /// packets in flight. The packets are not lost, but sending their content
+    /// again is the best probe if there is nothing new to send.
+    pub(crate) fn on_timeout(
+        &mut self,
+        now: Instant,
+        path: &mut PathState,
+        context: &TimerContext,
+    ) -> Outcome {
+        let mut outcome = Outcome::default();
+        if let Some((time, space)) = self.loss_time() {
+            if time <= now {
+                self.detect_lost(space, now, path, context.max_ack_delay, &mut outcome);
+            }
+            return outcome;
+        }
+        let Some((_, space)) = self
+            .pto_time(path, context)
+            .filter(|(time, _)| *time <= now)
+        else {
+            return outcome;
+        };
+        self.pto_count = self.pto_count.saturating_add(1);
+        self.idle_since = Some(now);
+        self.probes[space as usize] = 2;
+        // The peer may have keys for only one of the handshake levels.
+        for other in [Space::Initial, Space::Handshake] {
+            let probes = &mut self.probes[other as usize];
+            if self.spaces[other as usize].ack_eliciting > 0 {
+                *probes = (*probes).max(1);
+            }
+        }
+        for space in Space::ALL {
+            let count = usize::from(self.probes[space as usize]);
+            let packets = self.spaces[space as usize].packets.values();
+            let oldest = packets.filter(|packet| packet.ack_eliciting && !packet.mtu_probe);
+            for packet in oldest.take(count) {
+                outcome.lost.extend(packet.frames.iter().cloned());
+            }
+        }
+        outcome
+    }
+
+    /// Forgets the packets of a space whose keys are gone (RFC 9002 §6.4).
+    pub(crate) fn discard(&mut self, space: Space, now: Instant, path: &mut PathState) {
+        let sent = &mut self.spaces[space as usize];
+        for packet in sent.packets.values() {
+            if packet.path == path.generation {
+                path.congestion.remove(packet.size.into());
+            }
+        }
+        *sent = SentPackets {
+            next_number: sent.next_number,
+            ..SentPackets::default()
+        };
+        self.probes[space as usize] = 0;
+        self.pto_count = 0;
+        self.idle_since = Some(now);
+    }
+
+    /// Forgets 0-RTT packets after the server refused them.
+    pub(crate) fn discard_zero_rtt(&mut self, path: &mut PathState) {
+        let sent = &mut self.spaces[Space::Data as usize];
+        let packets = sent.packets.iter();
+        let numbers: Vec<_> = packets
+            .filter(|(_, p)| p.zero_rtt)
+            .map(|(n, _)| *n)
+            .collect();
+        for number in numbers {
+            if let Some(packet) = sent.remove(number)
+                && packet.path == path.generation
+            {
+                path.congestion.remove(packet.size.into());
+            }
+        }
+        sent.lost.clear();
+    }
+
+    /// Lets the timers start anew for a new path (RFC 9000 §9.4).
+    pub(crate) fn reset_backoff(&mut self) {
+        self.pto_count = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests;
