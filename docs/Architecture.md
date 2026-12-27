@@ -192,6 +192,40 @@ Decisions that the RFCs leave open:
 
 ## The Tokio I/O layer
 
+An `Endpoint` binds a socket and has a task that receives for all of its
+connections. Each connection has a task of its own, which feeds its state machine,
+sends, and runs its timers. The two tasks exchange events through queues, and
+handles (`Connection`, `SendStream`, `RecvStream`) call the state machine under a
+lock that nobody holds while waiting.
+
+- **Bounds.** 256 datagrams wait for a connection's task; more are dropped, as
+  on a congested network. `ServerConfig::max_incoming` bounds undecided
+  attempts. Neither task handles more than a fixed number of datagrams before it
+  lets others run.
+- **Accepting.** The state machine of the endpoint computes the server's first
+  flight, with the signature of its certificate, when an attempt is accepted. The
+  endpoint receives nothing meanwhile. A server under load can have clients
+  prove their address first (`Incoming::retry`).
+- **End.** A connection closes with code 0 when the last handle and stream are
+  dropped. Data not delivered yet is lost then, so an application waits for
+  `SendStream::delivered` or for the peer. `Endpoint::wait_idle` waits until
+  closed connections have answered late packets.
+- **Streams.** A `SendStream` dropped before `finish` is reset, so a cancelled
+  sender does not pass for a complete one. A dropped `RecvStream` asks the peer
+  to stop.
+- **0-RTT.** `Connecting::into_early` gives the connection before its handshake
+  completes. If the server refuses 0-RTT, the streams opened before fail with
+  `ZeroRttRejected`, and their handles cannot reach new streams with the same
+  IDs.
+- **TLS.** A `SessionDriver` answers what a session waits for. With the `tls`
+  feature the default one is `RevocationAnswers`.
+
+An endpoint keeps the socket it started with. It follows peers that move, but
+offers no call to move its own connections to another socket, and it receives
+for a preferred address only if its one socket does.
+
+### Datagram sockets
+
 `bluequic_tokio::socket` is the datagram layer. `DatagramSocket` is the trait an
 endpoint sends and receives through; a test or another datagram service can
 implement it. `UdpSocket` implements it for Tokio's socket.
@@ -249,5 +283,6 @@ contradiction.
 | browntls session, reset tokens and address validation tokens | Implemented |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |
-| Certificate status lookups (`ocsp`) | Implemented; no connection uses them yet |
-| Tokio endpoints and the rest of TLS I/O | Not implemented |
+| Tokio endpoints, connections and streams | Implemented; tested on a simulated network and on loopback, there also by hand against quinn 0.11 |
+| Certificate status lookups (`ocsp`) | Implemented |
+| The rest of TLS I/O | Not implemented |

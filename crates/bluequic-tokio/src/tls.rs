@@ -6,7 +6,8 @@
 //! * [`revocation`]: answers the certificate status queries that stop a
 //!   handshake.
 //!
-//! Endpoints do not use it yet.
+//! Endpoints use it for every connection; see
+//! [`EndpointBuilder::session_driver`](crate::EndpointBuilder::session_driver).
 
 pub mod revocation;
 

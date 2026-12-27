@@ -63,7 +63,9 @@ pub trait DatagramSocket: fmt::Debug + Send + Sync + 'static {
     ///
     /// Success means that the system took the datagrams, not that they
     /// arrive. Any other error concerns these datagrams alone, and part of
-    /// them may have been sent.
+    /// them may have been sent. So may part of a transmit that holds more
+    /// than [`max_segments`](Self::max_segments) before the socket is busy;
+    /// sending it again repeats those datagrams, which QUIC tolerates.
     fn try_send(&self, transmit: &Transmit, buf: &[u8]) -> io::Result<()>;
 
     /// Waits until [`try_send`](Self::try_send) may succeed again. Each
@@ -75,6 +77,9 @@ pub trait DatagramSocket: fmt::Debug + Send + Sync + 'static {
     /// Only the last task to call this is woken. `buf` should hold
     /// [`MAX_UDP_PAYLOAD`] bytes; a datagram that does not fit is discarded,
     /// and so is an empty one.
+    ///
+    /// After an error, an endpoint tries a few more times and then ends. An
+    /// error that a peer or the network can cause must not be returned.
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<Received>>;
 
     /// The address the socket is bound to.

@@ -1,0 +1,164 @@
+//! Why connections and streams stop working.
+
+use std::fmt;
+use std::io;
+
+use bluequic_core::{ConnectionError as Lost, VarInt};
+
+/// Why a connection ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnectionError {
+    /// The connection ended as QUIC connections do: one side closed it, it
+    /// timed out, or an error ended it.
+    ///
+    /// [`ClosedLocally`](Lost::ClosedLocally) stands for
+    /// [`Connection::close`](crate::Connection::close),
+    /// [`Endpoint::close`](crate::Endpoint::close), and dropping every
+    /// handle.
+    Lost(Lost),
+    /// The endpoint's task ended: its socket failed or its runtime shut
+    /// down.
+    EndpointStopped,
+    /// The connection's task panicked. The cause is a defect in a
+    /// [`SessionDriver`](crate::SessionDriver) or in this library.
+    TaskFailed,
+}
+
+impl fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lost(err) => err.fmt(f),
+            Self::EndpointStopped => f.write_str("the endpoint stopped"),
+            Self::TaskFailed => f.write_str("the connection's task failed"),
+        }
+    }
+}
+
+impl std::error::Error for ConnectionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Lost(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<Lost> for ConnectionError {
+    fn from(err: Lost) -> Self {
+        Self::Lost(err)
+    }
+}
+
+/// Why nothing can be read from a stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadError {
+    /// The peer abandoned the stream with this code. Data that was not read
+    /// yet may be lost.
+    Reset(VarInt),
+    /// The connection ended.
+    ConnectionLost(ConnectionError),
+    /// This side stopped the stream.
+    ClosedStream,
+    /// The server refused 0-RTT, and with it every stream opened before.
+    ZeroRttRejected,
+}
+
+/// Why nothing can be written to a stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WriteError {
+    /// The peer no longer reads the stream and gave this code.
+    Stopped(VarInt),
+    /// The connection ended.
+    ConnectionLost(ConnectionError),
+    /// This side finished or reset the stream.
+    ClosedStream,
+    /// The server refused 0-RTT, and with it every stream opened before.
+    /// The data must be sent again on a new stream.
+    ZeroRttRejected,
+}
+
+macro_rules! stream_error {
+    ($name:ident, $code:ident, $text:literal) => {
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    Self::$code(code) => write!(f, concat!($text, " (code {})"), code.into_u64()),
+                    Self::ConnectionLost(err) => write!(f, "connection lost: {err}"),
+                    Self::ClosedStream => f.write_str("the stream is closed"),
+                    Self::ZeroRttRejected => f.write_str("the server rejected 0-RTT"),
+                }
+            }
+        }
+
+        impl std::error::Error for $name {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                match self {
+                    Self::ConnectionLost(err) => Some(err),
+                    _ => None,
+                }
+            }
+        }
+
+        impl From<ConnectionError> for $name {
+            fn from(err: ConnectionError) -> Self {
+                Self::ConnectionLost(err)
+            }
+        }
+
+        impl From<$name> for io::Error {
+            fn from(err: $name) -> Self {
+                let kind = match &err {
+                    $name::$code(_) | $name::ZeroRttRejected => io::ErrorKind::ConnectionReset,
+                    $name::ConnectionLost(_) | $name::ClosedStream => io::ErrorKind::NotConnected,
+                };
+                Self::new(kind, err)
+            }
+        }
+    };
+}
+
+stream_error!(ReadError, Reset, "the peer reset the stream");
+stream_error!(WriteError, Stopped, "the peer stopped reading");
+
+/// The stream was finished, reset or stopped before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosedStream;
+
+impl fmt::Display for ClosedStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the stream is closed")
+    }
+}
+
+impl std::error::Error for ClosedStream {}
+
+/// Why an endpoint starts no connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConnectError {
+    /// The endpoint was closed or its task ended.
+    EndpointStopped,
+    /// The transport refused the configuration or the address.
+    Refused(bluequic_core::ConnectError),
+}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EndpointStopped => f.write_str("the endpoint stopped"),
+            Self::Refused(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::EndpointStopped => None,
+            Self::Refused(err) => Some(err),
+        }
+    }
+}

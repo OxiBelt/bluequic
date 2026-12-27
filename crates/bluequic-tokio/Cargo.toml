@@ -22,7 +22,7 @@ bluequic-tls = { workspace = true, optional = true, features = ["std"] }
 # For its Tokio part, which has the fetcher; TLS itself is behind `bluequic-tls`.
 browntls = { workspace = true, optional = true }
 # UDP sockets; the runtime is the caller's.
-tokio = { workspace = true, features = ["net", "rt"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 
 # Safe wrappers of the system calls, as this crate forbids unsafe code.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -37,10 +37,14 @@ bluequic-core = { workspace = true, features = ["std", "testing"] }
 browntls = { workspace = true, features = ["std", "native"] }
 # Certificates generated at test run time (no committed private keys).
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "test-util", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "test-util"] }
 
 [[test]]
 name = "revocation"
+required-features = ["tls"]
+
+[[test]]
+name = "tls_connection"
 required-features = ["tls"]
 
 [lints]
