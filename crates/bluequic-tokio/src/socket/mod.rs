@@ -63,7 +63,9 @@ pub trait DatagramSocket: fmt::Debug + Send + Sync + 'static {
     ///
     /// Success means that the system took the datagrams, not that they
     /// arrive. Any other error concerns these datagrams alone, and part of
-    /// them may have been sent.
+    /// them may have been sent. So may part of a transmit that holds more
+    /// than [`max_segments`](Self::max_segments) before the socket is busy;
+    /// sending it again repeats those datagrams, which QUIC tolerates.
     fn try_send(&self, transmit: &Transmit, buf: &[u8]) -> io::Result<()>;
 
     /// Waits until [`try_send`](Self::try_send) may succeed again. Each

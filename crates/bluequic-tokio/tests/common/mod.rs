@@ -1,5 +1,7 @@
 //! In-memory handshakes whose client asks for certificate status.
 
+#![allow(dead_code, reason = "each test uses a part")]
+
 use std::sync::Arc;
 
 use bluequic_core::crypto::{ClientCrypto, EncryptionLevel, KeyChange, ServerCrypto, Session};
@@ -96,7 +98,7 @@ impl ServerCertVerifier for Asking {
 }
 
 /// Configurations with a certificate for `localhost` of their own.
-fn configs(queries: u8) -> (ClientConfig, ServerConfig) {
+pub(crate) fn configs(queries: u8) -> (ClientConfig, ServerConfig) {
     let ca_key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

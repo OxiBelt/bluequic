@@ -6,15 +6,65 @@
 //!
 //! # Layout
 //!
+//! * [`Endpoint`]: a socket and its connections. It connects as a client and
+//!   accepts as a server.
+//! * [`Connection`] with [`SendStream`] and [`RecvStream`]: handles to one
+//!   connection and its streams.
+//! * [`SessionDriver`]: what a handshake waits for outside the transport.
 //! * [`socket`]: the datagram layer under an endpoint, as a trait and its
 //!   implementation for Tokio's UDP socket.
 //!
-//! Endpoints, connections and streams are not implemented yet.
+//! # Example
+//!
+//! A server that sends back what each stream brings:
+//!
+//! ```no_run
+//! use bluequic_tokio::bluequic::{EndpointConfig, ServerConfig};
+//! use bluequic_tokio::{Connection, Endpoint};
+//!
+//! async fn serve(config: EndpointConfig, server: ServerConfig) -> std::io::Result<()> {
+//!     let addr = ([0, 0, 0, 0], 4433).into();
+//!     let endpoint = Endpoint::builder(config).server(server).bind(addr)?;
+//!     while let Some(incoming) = endpoint.accept().await {
+//!         tokio::spawn(async move {
+//!             if let Ok(connecting) = incoming.accept()
+//!                 && let Ok(connection) = connecting.await
+//!             {
+//!                 echo(connection).await;
+//!             }
+//!         });
+//!     }
+//!     Ok(())
+//! }
+//!
+//! async fn echo(connection: Connection) {
+//!     while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+//!         tokio::spawn(async move {
+//!             // An error drops `send`, which resets the stream.
+//!             if tokio::io::copy(&mut recv, &mut send).await.is_ok() {
+//!                 let _ = send.finish();
+//!             }
+//!         });
+//!     }
+//! }
+//! ```
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod clock;
+mod connection;
+mod endpoint;
+mod error;
+mod session;
 pub mod socket;
+mod stream;
 #[cfg(feature = "tls")]
 pub mod tls;
 
 pub use bluequic_core as bluequic;
+
+pub use crate::connection::{Connecting, Connection, HandshakeCompleted};
+pub use crate::endpoint::{Endpoint, EndpointBuilder, Incoming};
+pub use crate::error::{ClosedStream, ConnectError, ConnectionError, ReadError, WriteError};
+pub use crate::session::SessionDriver;
+pub use crate::stream::{RecvStream, SendStream};

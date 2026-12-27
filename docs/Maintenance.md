@@ -39,9 +39,9 @@ cargo-vet audits exist.
 `libc`, `mio`, `socket2`, `bitflags`, `cfg-if`, `memoffset`, `linux-raw-sys` and
 `pin-project-lite`, and to build them `cfg_aliases` and `autocfg`. `nix`,
 `rustix`, `libc` and `memoffset` have build scripts. Other systems add `errno`,
-`wasi`, `windows-sys` and `windows-link`; the tests add `tokio-macros` with
-`proc-macro2`, `quote`, `syn` and `unicode-ident`. `Cargo.lock` is the full
-list.
+`wasi`, `windows-sys` and `windows-link`; the tests add `bytes`, and
+`tokio-macros` with `proc-macro2`, `quote`, `syn` and `unicode-ident`.
+`Cargo.lock` is the full list.
 
 ### browntls
 
