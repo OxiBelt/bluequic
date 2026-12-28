@@ -219,8 +219,10 @@ lock that nobody holds while waiting.
   task of the new connection reads the ClientHello and computes the server's
   first flight, with the signature of its certificate, outside the lock of the
   endpoint. So the endpoint receives meanwhile, and handshakes use as many
-  threads as the runtime has. A signature still occupies its thread. A server
-  under load can have clients prove their address first (`Incoming::retry`).
+  threads as the runtime has. A signature still occupies its thread, so many new
+  clients at once can delay established connections; `max_incoming` bounds how
+  many signatures wait. A server under load can have clients prove their address
+  first (`Incoming::retry`).
 - **End.** A connection closes with code 0 when the last handle and stream are
   dropped. Data not delivered yet is lost then, so an application waits for
   `SendStream::delivered` or for the peer. `Endpoint::wait_idle` waits until

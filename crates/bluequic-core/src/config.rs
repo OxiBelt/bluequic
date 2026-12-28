@@ -147,8 +147,9 @@ pub struct ServerConfig {
     /// none.
     pub preferred_address: (Option<SocketAddrV4>, Option<SocketAddrV6>),
     /// How many connection attempts may wait: for the application's decision,
-    /// and once accepted, for their connection to start the handshake. More
-    /// are refused. The default is 4096.
+    /// and once accepted, until the endpoint hears that their connection
+    /// started the handshake. This bounds the server's signatures that wait to
+    /// be computed. More are refused. The default is 4096.
     pub max_incoming: usize,
 }
 
