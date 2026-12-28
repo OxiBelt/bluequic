@@ -173,6 +173,10 @@ connection can run in a task of its own.
   to, answers it (Version Negotiation, refusal, stateless reset), or reports an
   `Incoming`. The application accepts, refuses, ignores or retries each
   `Incoming`; it can read whether a token proved the client's address.
+- **Handshake of a server.** `Endpoint::accept` opens the first datagram and
+  returns a connection that TLS has not seen yet. The connection's first timeout,
+  due at once, or its first event gives TLS the ClientHello. The expensive part
+  of accepting is thus in the connection.
 - **Time** enters as `Instant` with every call. `poll_timeout` returns the next
   deadline and `handle_timeout` acts on it.
 - **Sending.** `poll_transmit` fills the caller's buffer and returns a
@@ -191,7 +195,7 @@ Decisions that the RFCs leave open:
 | Reset tokens | Looked up through a pseudorandom function, so the time of a lookup tells nothing about them (RFC 9000 §10.3.1). |
 | Datagram size | Starts at 1200 bytes. Once the path is validated, probes look for a larger size up to `mtu_discovery`; repeated loss of only large packets returns to 1200 bytes (RFC 8899). |
 | Packets without keys | 16 are kept until their keys arrive. |
-| Clients waiting for a decision | `max_incoming` of them, and about 16 MiB of their datagrams |
+| Clients waiting for a decision, or accepted and waiting for their handshake to start | `max_incoming` of them, and about 16 MiB of their datagrams |
 | Large datagrams | Dropped if larger than `max_udp_payload_size` (RFC 9000 §18.2). |
 | Full congestion window during the handshake | Handshake data that waits for the window gets a probe timeout as if it were in flight, because the peer may be unable to acknowledge 1-RTT packets before it arrives. |
 | Packet numbers | Some 1-RTT numbers are left out to detect acknowledgments of packets that were never sent (RFC 9000 §21.4). |
@@ -208,13 +212,17 @@ handles (`Connection`, `SendStream`, `RecvStream`) call the state machine under 
 lock that nobody holds while waiting.
 
 - **Bounds.** 256 datagrams wait for a connection's task; more are dropped, as
-  on a congested network. `ServerConfig::max_incoming` bounds undecided
-  attempts. Neither task handles more than a fixed number of datagrams before it
-  lets others run.
-- **Accepting.** The state machine of the endpoint computes the server's first
-  flight, with the signature of its certificate, when an attempt is accepted. The
-  endpoint receives nothing meanwhile. A server under load can have clients
-  prove their address first (`Incoming::retry`).
+  on a congested network. `ServerConfig::max_incoming` bounds the attempts that
+  are undecided or whose handshake has not started. Neither task handles more
+  than a fixed number of datagrams before it lets others run.
+- **Accepting.** `Incoming::accept` only checks the client's first packet. The
+  task of the new connection reads the ClientHello and computes the server's
+  first flight, with the signature of its certificate, outside the lock of the
+  endpoint. So the endpoint receives meanwhile, and handshakes use as many
+  threads as the runtime has. A signature still occupies its thread, so many new
+  clients at once can delay established connections; `max_incoming` bounds how
+  many signatures wait. A server under load can have clients prove their address
+  first (`Incoming::retry`).
 - **End.** A connection closes with code 0 when the last handle and stream are
   dropped. Data not delivered yet is lost then, so an application waits for
   `SendStream::delivered` or for the peer. `Endpoint::wait_idle` waits until

@@ -53,7 +53,10 @@ impl Incoming {
         self.validated
     }
 
-    /// Starts the handshake.
+    /// Starts the handshake, which runs in the connection's task. TLS has read
+    /// nothing yet when this returns.
+    ///
+    /// Fails if the client's first packet is not genuine.
     pub fn accept(mut self) -> Result<Connecting, ConnectionError> {
         match self.attempt.take() {
             Some(attempt) => super::accept(&self.endpoint.0, attempt),

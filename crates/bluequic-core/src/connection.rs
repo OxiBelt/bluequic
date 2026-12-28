@@ -30,6 +30,7 @@ mod migration;
 mod mtu;
 mod path;
 mod receive;
+mod start;
 mod timers;
 mod transmit;
 
@@ -106,6 +107,9 @@ pub(crate) enum ToEndpoint {
     Retired(ConnectionId),
     /// All reset tokens the peer may use now, by address (RFC 9000 §10.3.1).
     ResetTokens(Vec<(SocketAddr, ResetToken)>),
+    /// A server's connection has processed what it was accepted with, or
+    /// never will.
+    Started,
     Drained,
 }
 
@@ -183,6 +187,11 @@ pub(crate) enum SetupRole {
 /// them after each call until all of them are empty. They go on after the
 /// connection is lost, until the endpoint got an event that
 /// [`is_drained`](EndpointEvent::is_drained).
+///
+/// The handshake of a server starts with the first event or timeout, not in
+/// [`Endpoint::accept`](crate::Endpoint::accept): the timeout of a new
+/// connection is due at once. That call then takes as long as TLS needs for
+/// the server's signature, and only this connection waits for it.
 pub struct Connection {
     side: Side,
     endpoint: Arc<EndpointConfig>,
@@ -214,6 +223,9 @@ pub struct Connection {
     ack_only: u32,
     /// Packets that wait for their keys.
     undecryptable: VecDeque<Undecryptable>,
+    /// On a server until its handshake starts, the client's datagrams after
+    /// the first one.
+    waiting: Option<Vec<Datagram>>,
 
     path: Path,
     /// Another path: one that was used before, or that may be used next.
@@ -323,6 +335,7 @@ impl Connection {
             skip_at: 0,
             ack_only: 0,
             undecryptable: VecDeque::new(),
+            waiting: None,
             other: None,
             next_generation: 1,
             responses: VecDeque::new(),
@@ -357,6 +370,7 @@ impl Connection {
     pub fn handle_event(&mut self, now: Instant, event: ConnectionEvent) {
         match event.0 {
             ToConnection::Datagram(datagram) => {
+                self.start_handshake(now);
                 self.on_datagram(now, datagram);
             }
             ToConnection::Ids { requested, ids } => {
@@ -407,6 +421,7 @@ impl Connection {
 
     /// Continues a handshake that waited for an answer from outside.
     pub fn resume_handshake(&mut self, now: Instant) {
+        self.start_handshake(now);
         if self.is_closed() {
             return;
         }

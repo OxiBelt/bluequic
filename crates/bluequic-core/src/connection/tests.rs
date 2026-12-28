@@ -11,6 +11,7 @@ use crate::config::ClientConfig;
 use crate::endpoint::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 use crate::testing::TestCrypto;
 
+mod accepting;
 mod closing;
 mod handshake;
 mod hostile;
