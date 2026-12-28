@@ -102,7 +102,7 @@ impl Mtu {
     pub(super) fn on_outcome(&mut self, outcome: &Outcome, now: Instant) -> bool {
         let before = self.current;
         if let Some(size) = outcome.acked_probe {
-            self.current = self.current.max(size);
+            self.current = self.current.max(size).min(self.max);
             self.in_flight = None;
             self.lost = 0;
         } else if let Some(size) = outcome.lost_probe.filter(|_| self.in_flight.is_some()) {

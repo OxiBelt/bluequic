@@ -55,6 +55,7 @@ fn endpoints_without_connection_ids_connect() {
     let again = network.client.endpoint.connect(
         network.now,
         client_config(),
+        SocketId::default(),
         address(SERVER),
         "server.test",
     );
@@ -68,7 +69,13 @@ fn invalid_connections_do_not_start() {
     let mut network = Network::new(server_config());
     let mut connect = |remote: &str, name| {
         let endpoint = &mut network.client.endpoint;
-        let result = endpoint.connect(network.now, client_config(), address(remote), name);
+        let result = endpoint.connect(
+            network.now,
+            client_config(),
+            SocketId::default(),
+            address(remote),
+            name,
+        );
         result.err()
     };
     let invalid = Some(ConnectError::InvalidAddress);
@@ -220,7 +227,14 @@ fn an_unknown_version_is_negotiated_down_to_nothing() {
     let server = &mut network.server.endpoint;
     let mut answer = Vec::new();
     let from = address(CLIENT);
-    let event = server.handle_datagram(network.now, from, None, None, &out, &mut answer);
+    let event = server.handle_datagram(
+        network.now,
+        from,
+        LocalAddress::default(),
+        None,
+        &out,
+        &mut answer,
+    );
     assert!(matches!(event, Some(DatagramEvent::Response(_))));
 
     // It offers version 1, so this client goes on.

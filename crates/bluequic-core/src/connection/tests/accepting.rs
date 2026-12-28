@@ -20,8 +20,14 @@ impl Server {
     fn deliver(&mut self, port: u16, data: &[u8]) -> Option<DatagramEvent> {
         let from = SocketAddr::new(address(CLIENT).ip(), port);
         let mut out = Vec::new();
-        self.endpoint
-            .handle_datagram(self.now, from, None, None, data, &mut out)
+        self.endpoint.handle_datagram(
+            self.now,
+            from,
+            LocalAddress::default(),
+            None,
+            data,
+            &mut out,
+        )
     }
 
     /// Accepts a client that sent these datagrams.

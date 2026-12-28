@@ -161,7 +161,8 @@ impl Connection {
     fn transmit_to(&self, to: Addresses, size: usize) -> Transmit {
         Transmit {
             // A client lets the system choose: its address may have changed.
-            source_ip: to.local.filter(|_| self.side.is_server()),
+            source_ip: to.local.ip.filter(|_| self.side.is_server()),
+            socket: to.local.socket,
             ..Transmit::new(to.remote, size)
         }
     }

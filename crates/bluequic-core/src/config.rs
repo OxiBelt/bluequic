@@ -140,11 +140,16 @@ pub struct ServerConfig {
     /// default is 2.
     pub tokens_per_connection: u32,
     /// Whether clients may change their address, on purpose or because a NAT
-    /// does. The default is `true`.
+    /// does. The default is `true`. With a preferred address, `false` has no
+    /// effect if the I/O layer does not report local addresses.
     pub migration: bool,
     /// The addresses clients should move to after the handshake (RFC 9000
-    /// §9.6). The endpoint must receive datagrams for them. The default is
-    /// none.
+    /// §9.6). The endpoint must receive datagrams for them. A client that
+    /// moved there may change its own address even if `migration` is `false`,
+    /// so the endpoint must be able to tell the addresses apart then, by the
+    /// socket or by the local address. A NAT that sends both to one address
+    /// takes that from it, and clients that move are lost.
+    /// The default is none.
     pub preferred_address: (Option<SocketAddrV4>, Option<SocketAddrV6>),
     /// How many connection attempts may wait: for the application's decision,
     /// and once accepted, until the endpoint hears that their connection

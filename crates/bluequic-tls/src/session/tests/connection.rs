@@ -65,7 +65,13 @@ impl Pair {
     fn connect(&mut self, client: &ClientConfig, name: &str) {
         let config = quic::ClientConfig::new(Arc::new(client.clone()));
         let endpoint = &mut self.client.endpoint;
-        let connected = endpoint.connect(self.now, config, address(false), name);
+        let connected = endpoint.connect(
+            self.now,
+            config,
+            quic::SocketId::default(),
+            address(false),
+            name,
+        );
         self.client.connection = Some(connected.unwrap());
         self.client.events.clear();
     }
@@ -112,7 +118,14 @@ impl Pair {
         };
         let (from, mut out) = (address(from_client), Vec::new());
         let endpoint = &mut host.endpoint;
-        match endpoint.handle_datagram(now, from, None, None, data, &mut out) {
+        match endpoint.handle_datagram(
+            now,
+            from,
+            quic::LocalAddress::default(),
+            None,
+            data,
+            &mut out,
+        ) {
             Some(DatagramEvent::Connection(handle, event)) => {
                 if let Some((current, connection)) = &mut host.connection
                     && *current == handle

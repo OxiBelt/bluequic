@@ -49,7 +49,7 @@ impl Connection {
         let meta = Meta {
             addresses: Addresses {
                 remote: datagram.remote,
-                local: datagram.local_ip,
+                local: datagram.local,
             },
             ecn: datagram.ecn,
             datagram_len: datagram.data.len(),
@@ -277,9 +277,13 @@ impl Connection {
         makes_path: bool,
     ) -> Result<(), TransportError> {
         if self.path.addresses.matches(&meta.addresses) || self.side.is_client() {
-            if makes_path && self.path.addresses.remote == meta.addresses.remote {
+            let (path, from) = (&mut self.path.addresses, meta.addresses);
+            // What a client gets at a socket it moved away from was on its
+            // way before.
+            let is_here = path.remote == from.remote && path.local.socket == from.local.socket;
+            if makes_path && is_here {
                 self.used_local_id = packet.dst_id;
-                self.path.addresses.local = meta.addresses.local.or(self.path.addresses.local);
+                path.local.ip = from.local.ip.or(path.local.ip);
             }
             return Ok(());
         }
