@@ -247,9 +247,27 @@ lock that nobody holds while waiting.
   `ServerConfigChooser`, whatever the driver. A failure of TLS on this side is a
   `ConnectionError::Tls` with the browntls error. The peer gets only the alert.
 
-An endpoint keeps the socket it started with. It follows peers that move, but
-offers no call to move its own connections to another socket, and it receives
-for a preferred address only if its one socket does.
+An endpoint follows peers that move, and has sockets of three kinds:
+
+| Socket | Receives for | Closes |
+|---|---|---|
+| Main | All connections; new ones start and arrive here | When `Endpoint::rebind` puts another one in its place, it becomes an old one |
+| Added (`EndpointBuilder::add_socket`) | A server's preferred address; clients can connect here too | With the endpoint |
+| Old | The connections and undecided attempts that still need it; new attempts are refused | When none is left |
+
+- **Moving.** After `rebind`, connections that this side started go on from the
+  new socket once their handshake is confirmed. The old one still receives for
+  them until something arrives at the new one. Connections that this side
+  accepted stay, because the address of a server does not change (RFC 9000 §9),
+  and so do those to a server that forbids moving or has no connection IDs.
+- **Failure.** If the main or an added socket keeps failing, the endpoint ends.
+  If an old one does, only the connections that cannot move away from it are
+  lost, by their idle timeout.
+- **Preferred address.** The application names it in
+  `ServerConfig::preferred_address`, because the endpoint cannot tell the
+  public address of a socket. One socket will do if it receives for both
+  addresses. With `ServerConfig::migration` off, it must also tell which of
+  them a datagram was sent to, or not report local addresses at all.
 
 ### Datagram sockets
 
@@ -310,6 +328,7 @@ contradiction.
 | browntls session, reset tokens and address validation tokens | Implemented |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |
+| Moving an endpoint to another socket, a socket for the preferred address | Implemented; tested on a simulated network and on loopback |
 | Tokio endpoints, connections and streams | Implemented; tested on a simulated network and on loopback, there also by hand against quinn 0.11 |
 | Certificate status lookups (`ocsp`) | Implemented |
 | TLS failures and session data in `bluequic-tokio` | Implemented |
