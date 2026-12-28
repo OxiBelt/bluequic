@@ -128,11 +128,11 @@ pub(crate) fn client(config: &ClientConfig) -> Peer {
     Peer::new(concrete(session.unwrap()))
 }
 
-pub(crate) fn server_with(config: &ServerConfig, params: Vec<u8>) -> Peer {
+pub(crate) fn server_with(config: &impl ServerCrypto, params: Vec<u8>) -> Peer {
     Peer::new(concrete(config.start_session(Version::V1, params).unwrap()))
 }
 
-pub(crate) fn server(config: &ServerConfig) -> Peer {
+pub(crate) fn server(config: &impl ServerCrypto) -> Peer {
     server_with(config, params(SERVER_MAX_DATA))
 }
 

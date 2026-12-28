@@ -118,6 +118,8 @@ macro_rules! initial_crypto {
     };
 }
 
+pub(crate) use initial_crypto;
+
 initial_crypto!(ClientConfig);
 initial_crypto!(ServerConfig);
 

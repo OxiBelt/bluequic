@@ -1,6 +1,8 @@
 use alloc::sync::Arc;
 use alloc::vec;
 
+use bluequic_core::crypto::ServerCrypto;
+use bluequic_core::{Side, TransportParameters};
 use browntls::AlertDescription;
 use browntls::crypto::native::{self, kx_group};
 
@@ -8,6 +10,7 @@ use super::*;
 use crate::testing::*;
 use crate::{ClientConfig, ServerConfig};
 
+mod choosing;
 mod compression;
 mod connection;
 mod protected;
@@ -26,7 +29,7 @@ fn peer_max_data(peer: &Peer, sender: Side) -> Option<u64> {
     Some(params.initial_max_data)
 }
 
-fn completed(client_config: &ClientConfig, server_config: &ServerConfig) -> (Peer, Peer) {
+fn completed(client_config: &ClientConfig, server_config: &impl ServerCrypto) -> (Peer, Peer) {
     let (mut c, mut s) = (client(client_config), server(server_config));
     run(&mut c, &mut s).unwrap();
     assert!(!c.session.is_handshaking() && !s.session.is_handshaking());

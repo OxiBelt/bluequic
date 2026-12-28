@@ -8,6 +8,10 @@
 //!
 //!   Endpoints use it for every connection; see
 //!   [`EndpointBuilder::session_driver`](crate::EndpointBuilder::session_driver).
+//! * [`ServerConfigChooser`](bluequic_tls::ServerConfigChooser): chooses a
+//!   server's configuration by ClientHello. Endpoints run its future in the
+//!   connection's task, whatever their session driver. The connection stands
+//!   still while it is polled, so it must not block or use this connection.
 //! * [`Connection::with_tls`]: what TLS negotiated.
 //! * [`ConnectionError::Tls`](crate::ConnectionError::Tls): why TLS failed.
 //!
@@ -24,11 +28,27 @@
 pub mod revocation;
 
 use std::any::Any;
+use std::task::{Context, Poll};
 
+use bluequic_core::crypto::Session;
 pub use bluequic_tls;
 use bluequic_tls::TlsSession;
 
 use crate::Connection;
+
+/// Runs the choice of a server's TLS configuration, if `session` waits for
+/// one. `Ready` means that it no longer does.
+pub(crate) fn poll_server_config(cx: &mut Context<'_>, session: &mut dyn Session) -> Poll<()> {
+    let session: &mut dyn Any = session;
+    let Some(session) = session.downcast_mut::<TlsSession>() else {
+        return Poll::Pending;
+    };
+    match session.poll_server_config(cx) {
+        Ok(false) => Poll::Pending,
+        // The transport hears of an error from the session.
+        Ok(true) | Err(_) => Poll::Ready(()),
+    }
+}
 
 impl Connection {
     /// Reads from the browntls session, or returns `None` if the application
@@ -41,7 +61,7 @@ impl Connection {
     /// /// The certificate of the peer, once the handshake is complete.
     /// fn certificate(connection: &Connection) -> Option<CertificateDer<'static>> {
     ///     connection.with_tls(|session| {
-    ///         let chain = session.tls().peer_certificates()?;
+    ///         let chain = session.tls()?.peer_certificates()?;
     ///         chain.first().map(|cert| cert.clone().into_owned())
     ///     })?
     /// }

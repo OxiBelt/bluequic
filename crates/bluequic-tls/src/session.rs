@@ -6,13 +6,14 @@
 //! key changes among it tell the level TLS reads at from then on, and data at
 //! any other level is refused before TLS sees it (§4.1.3).
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
 use bluequic_core::crypto::{CryptoError, DirectionalKeys, EncryptionLevel, KeyChange, Session};
-use bluequic_core::{Side, TransportError, TransportErrorCode, TransportParameters};
+use bluequic_core::{TransportError, TransportErrorCode};
 use browntls::Error;
 use browntls::pki_types::ServerName;
 use browntls::quic::{self, Connection};
@@ -22,10 +23,30 @@ use crate::early_data;
 use crate::error::transport_error;
 use crate::keys::{directional, key_change};
 
+mod accept;
+
+use accept::{Choosing, Reading, zero_rtt_terms};
+
 /// Handshake bytes of one level, and the keys that follow them.
 struct Flight {
     bytes: Vec<u8>,
     change: Option<quic::KeyChange>,
+}
+
+/// How far TLS is.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a session spends its life in the largest one"
+)]
+enum Tls {
+    /// A server without a configuration reads the ClientHello.
+    Reading(Box<Reading>),
+    /// It waits for the choice of its configuration.
+    Choosing(Box<Choosing>),
+    /// All others: browntls has a connection.
+    Running(Connection),
+    /// The session failed before there was one, or the choice panicked.
+    Over,
 }
 
 /// The TLS session of one connection.
@@ -38,8 +59,14 @@ struct Flight {
 /// with a query in [`Self::pending_revocation`]. Whoever can answer it
 /// downcasts the transport's session to this type, passes the answer to
 /// [`Self::resolve_revocation`], and has the transport ask for output.
+///
+/// # Servers that choose their configuration
+///
+/// The session of a [`ServerConfigChooser`](crate::ServerConfigChooser) may
+/// stop in the same way until the choice is made: see
+/// [`Self::poll_server_config`].
 pub struct TlsSession {
-    conn: Connection,
+    tls: Tls,
     /// What the transport has not taken yet.
     to_send: VecDeque<Flight>,
     /// Whether TLS moved on from the Initial level.
@@ -63,13 +90,12 @@ impl TlsSession {
         params: Vec<u8>,
     ) -> Result<Self, Error> {
         let conn = quic::ClientConnection::new(config, version, name, params)?;
-        let mut session = Self::new(conn.into());
+        let mut session = Self::new(Tls::Running(conn.into()));
         session.collect();
-        if session.conn.zero_rtt_keys().is_some() {
-            let remembered = session.conn.quic_transport_parameters();
-            session.remembered = remembered.map(<[u8]>::to_vec);
-        } else {
-            session.zero_rtt_accepted = Some(false);
+        let offer = session.tls().filter(|conn| conn.zero_rtt_keys().is_some());
+        match offer.map(Connection::quic_transport_parameters) {
+            Some(remembered) => session.remembered = remembered.map(<[u8]>::to_vec),
+            None => session.zero_rtt_accepted = Some(false),
         }
         Ok(session)
     }
@@ -79,11 +105,9 @@ impl TlsSession {
         version: quic::Version,
         params: Vec<u8>,
     ) -> Result<Self, Error> {
-        let limits = TransportParameters::decode(Side::Server, &params)
-            .ok()
-            .and_then(|limits| Some((early_data::stored(&limits)?, limits)));
+        let terms = zero_rtt_terms(&params);
         let mut conn = quic::ServerConnection::new(config, version, params)?;
-        match limits {
+        match terms {
             Some((stored, limits)) => {
                 conn.set_resumption_data(&stored);
                 conn.set_zero_rtt_check(move |attempt| {
@@ -93,12 +117,12 @@ impl TlsSession {
             // Nothing to compare: without a check TLS would accept 0-RTT.
             None => conn.reject_early_data(),
         }
-        Ok(Self::new(conn.into()))
+        Ok(Self::new(Tls::Running(conn.into())))
     }
 
-    fn new(conn: Connection) -> Self {
+    fn new(tls: Tls) -> Self {
         Self {
-            conn,
+            tls,
             to_send: VecDeque::new(),
             past_initial: false,
             remembered: None,
@@ -110,8 +134,20 @@ impl TlsSession {
 
     /// The browntls connection, for what TLS negotiated: the cipher suite,
     /// key exchange group, peer certificates, resumption and more.
-    pub fn tls(&self) -> &Connection {
-        &self.conn
+    ///
+    /// `None` on a server that has yet to
+    /// [choose](crate::ServerConfigChooser) its configuration, or failed
+    /// before.
+    pub fn tls(&self) -> Option<&Connection> {
+        match &self.tls {
+            Tls::Running(conn) => Some(conn),
+            Tls::Reading(_) | Tls::Choosing(_) | Tls::Over => None,
+        }
+    }
+
+    /// The application protocol as TLS has it, even if it refused it.
+    fn noted_alpn(&self) -> Option<&[u8]> {
+        self.tls()?.alpn_protocol()
     }
 
     /// Why TLS failed, if it did, with details that the peer does not get.
@@ -124,7 +160,7 @@ impl TlsSession {
     pub fn pending_revocation(&self) -> Option<&RevocationQuery> {
         match self.failed {
             Some(_) => None,
-            None => self.conn.pending_revocation(),
+            None => self.tls()?.pending_revocation(),
         }
     }
 
@@ -145,13 +181,16 @@ impl TlsSession {
         if self.pending_revocation().map(RevocationQuery::id) != Some(id) {
             return Ok(false);
         }
-        let result = self.conn.resolve_peer_revocation(id, response);
+        let Tls::Running(conn) = &mut self.tls else {
+            return Ok(false);
+        };
+        let result = conn.resolve_peer_revocation(id, response);
         self.after_input(result).map(|()| true)
     }
 
     /// The level TLS reads handshake bytes at now.
     fn read_level(&self) -> EncryptionLevel {
-        if !self.conn.is_handshaking() {
+        if !self.is_handshaking() {
             EncryptionLevel::OneRtt
         } else if self.past_initial {
             EncryptionLevel::Handshake
@@ -170,13 +209,17 @@ impl TlsSession {
     /// Ends the session. What it still had to send is void.
     fn fail(&mut self, error: TransportError, source: Option<Error>) -> TransportError {
         self.to_send.clear();
+        if self.tls().is_none() {
+            // Ends the choice in progress.
+            self.tls = Tls::Over;
+        }
         self.failed = Some((error.clone(), source));
         error
     }
 
     fn after_input(&mut self, result: Result<(), Error>) -> Result<(), TransportError> {
         if let Err(source) = result {
-            let error = transport_error(&source, self.conn.alert());
+            let error = transport_error(&source, self.tls().and_then(Connection::alert));
             return Err(self.fail(error, Some(source)));
         }
         self.collect();
@@ -188,9 +231,12 @@ impl TlsSession {
 
     /// Takes all that TLS has to send, with the key changes in between.
     fn collect(&mut self) {
+        let Tls::Running(conn) = &mut self.tls else {
+            return;
+        };
         loop {
             let mut bytes = Vec::new();
-            let change = self.conn.write_hs(&mut bytes);
+            let change = conn.write_hs(&mut bytes);
             let last = change.is_none();
             self.past_initial |= !last;
             if !last || !bytes.is_empty() {
@@ -205,11 +251,11 @@ impl TlsSession {
     /// Whether a client has the server's EncryptedExtensions. TLS notes the
     /// application protocol from them, and fails without one (RFC 9001 §8.1).
     fn has_encrypted_extensions(&self) -> bool {
-        self.conn.alpn_protocol().is_some()
+        self.noted_alpn().is_some()
     }
 
     fn decide_zero_rtt(&self) -> Option<bool> {
-        match &self.conn {
+        match self.tls()? {
             // The keys go when a HelloRetryRequest or ServerHello refuses
             // 0-RTT. Otherwise the EncryptedExtensions decide.
             Connection::Client(conn) => (conn.zero_rtt_keys().is_none()
@@ -244,7 +290,10 @@ impl Session for TlsSession {
             let error = violation("handshake data at the wrong encryption level");
             return Err(self.fail(error, None));
         }
-        let result = self.conn.read_hs(data);
+        let Tls::Running(conn) = &mut self.tls else {
+            return self.read_client_hello(data);
+        };
+        let result = conn.read_hs(data);
         self.after_input(result)
     }
 
@@ -260,13 +309,13 @@ impl Session for TlsSession {
     }
 
     fn is_handshaking(&self) -> bool {
-        self.conn.is_handshaking()
+        self.tls().is_none_or(|conn| conn.is_handshaking())
     }
 
     fn peer_transport_parameters(&self) -> Option<&[u8]> {
         // TLS may have failed halfway through the message that has them.
         self.check_usable().ok()?;
-        match &self.conn {
+        match self.tls()? {
             // Those of a ClientHello that a HelloRetryRequest answers are not
             // final.
             Connection::Server(_) if !self.past_initial => None,
@@ -282,14 +331,17 @@ impl Session for TlsSession {
 
     fn zero_rtt_keys(&mut self) -> Option<DirectionalKeys> {
         // A client has them until 0-RTT is refused, a server once it accepts.
-        let usable = match self.conn {
+        let Tls::Running(conn) = &mut self.tls else {
+            return None;
+        };
+        let usable = match conn {
             Connection::Client(_) => self.zero_rtt_accepted != Some(false),
             Connection::Server(_) => self.zero_rtt_accepted == Some(true),
         };
         if !usable || self.zero_rtt_keys_taken || self.failed.is_some() {
             return None;
         }
-        let keys = self.conn.zero_rtt_keys().map(directional);
+        let keys = conn.zero_rtt_keys().map(directional);
         self.zero_rtt_keys_taken = keys.is_some();
         keys
     }
@@ -301,11 +353,11 @@ impl Session for TlsSession {
     fn alpn_protocol(&self) -> Option<&[u8]> {
         // TLS notes a protocol before it refuses it.
         self.check_usable().ok()?;
-        self.conn.alpn_protocol()
+        self.noted_alpn()
     }
 
     fn server_name(&self) -> Option<&str> {
-        match &self.conn {
+        match self.tls()? {
             Connection::Client(_) => None,
             Connection::Server(conn) => conn.server_name(),
         }
@@ -317,7 +369,8 @@ impl Session for TlsSession {
         label: &[u8],
         context: Option<&[u8]>,
     ) -> Result<(), CryptoError> {
-        match self.conn.export_keying_material(out, label, context) {
+        let conn = self.tls().ok_or(CryptoError::NotReady)?;
+        match conn.export_keying_material(out, label, context) {
             Ok(_) => Ok(()),
             Err(Error::HandshakeNotComplete) => Err(CryptoError::NotReady),
             Err(_) => Err(CryptoError::Other(
@@ -331,6 +384,7 @@ impl fmt::Debug for TlsSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsSession")
             .field("read_level", &self.read_level())
+            .field("has_config", &self.tls().is_some())
             .field("zero_rtt_accepted", &self.zero_rtt_accepted)
             .field("failed", &self.failed)
             .finish_non_exhaustive()

@@ -34,7 +34,7 @@ fn server_flight(id: &Identity, algorithm: Option<usize>) -> (Vec<u8>, usize) {
     c.read(&flights).unwrap();
     run(&mut c, &mut s).unwrap();
     assert!(!c.session.is_handshaking() && !s.session.is_handshaking());
-    assert!(c.session.tls().peer_certificates().is_some());
+    assert!(c.session.tls().unwrap().peer_certificates().is_some());
     (types, len)
 }
 
