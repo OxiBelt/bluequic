@@ -6,36 +6,39 @@ use core::net::SocketAddr;
 use super::path::{Addresses, Path};
 use super::{Connection, ConnectionError, Role, ToEndpoint};
 use crate::cid::ConnectionId;
+use crate::datagram::{LocalAddress, SocketId};
 use crate::error::TransportError;
 use crate::recovery::Space;
 use crate::time::Instant;
 use crate::transport_parameters::PreferredAddress;
 
 impl Connection {
-    /// Tells a client that its local address changed, for example because it
-    /// now uses another socket. It goes on with another connection ID and
+    /// Has a client go on from another local address: that of another socket,
+    /// or a new one of the same socket. It takes another connection ID and
     /// learns the properties of the new path (RFC 9000 §9.2).
     ///
-    /// Returns whether it does. It cannot before the handshake is confirmed,
-    /// on a server, if the server forbids it or if the server left no
-    /// connection ID to use; the connection then goes on as if nothing had
-    /// changed, and the server may find out by itself.
-    pub fn change_local_address(&mut self, now: Instant) -> bool {
-        if self.side.is_server()
-            || !self.is_confirmed
-            || self.is_closed()
-            || self.peer.disable_active_migration
-        {
+    /// Returns whether it does. If not, nothing changed, and the connection
+    /// still sends from where it did. A client cannot move before the
+    /// handshake is confirmed, or while the server left no connection ID to
+    /// use; it can try again after the next events. If the server forbids it,
+    /// it can only once it uses the server's preferred address (§18.2). It
+    /// never can if the server has no connection IDs and so might not find the
+    /// connection again (§9.5), and a server never can.
+    ///
+    /// Datagrams on their way to the old address still count if they arrive.
+    pub fn change_local_address(&mut self, now: Instant, socket: SocketId) -> bool {
+        if !self.is_confirmed || self.is_closed() || !self.may_move() {
             return false;
         }
-        let (Some(remote), Ok(data), Ok(spin)) =
-            (self.remote_ids.take(), self.random_u64(), self.random_u64())
-        else {
+        let (Ok(data), Ok(spin)) = (self.random_u64(), self.random_u64()) else {
+            return false;
+        };
+        let Some(remote) = self.remote_ids.take() else {
             return false;
         };
         let addresses = Addresses {
             remote: self.path.addresses.remote,
-            local: None,
+            local: LocalAddress { socket, ip: None },
         };
         let mut path = self.new_path(addresses, remote.sequence, true);
         path.spin = spin & 1 == 1;
@@ -43,8 +46,29 @@ impl Connection {
         let old = core::mem::replace(&mut self.path, path);
         self.retire(old.remote_id);
         self.recovery.reset_backoff();
+        // A client has no other path than one to the preferred address. That
+        // one starts again too, from the new address (§9.6.3).
+        if self.other.is_some() {
+            self.replace_other(None);
+            if let Err(error) = self.probe_preferred_address(now) {
+                self.fail(now, error);
+            }
+        }
         self.update_reset_tokens();
         true
+    }
+
+    /// Whether the server lets this client move. What it forbids is a new
+    /// address toward the one that the handshake used (RFC 9000 §18.2).
+    fn may_move(&self) -> bool {
+        match &self.role {
+            Role::Client { first_remote, .. } => {
+                let is_first = self.path.addresses.remote == *first_remote;
+                !self.remote_ids.is_zero_length()
+                    && !(self.peer.disable_active_migration && is_first)
+            }
+            Role::Server(_) => false,
+        }
     }
 
     fn new_path(&mut self, addresses: Addresses, remote_id: u64, is_validated: bool) -> Path {
@@ -68,9 +92,15 @@ impl Connection {
                 [self.path.addresses.remote, *first_remote].contains(&addresses.remote)
             }
             Role::Server(config) => {
+                // At the preferred address, the client may have any address:
+                // `disable_active_migration` does not concern it (§18.2), and
+                // a NAT may show another one there (§9.6.3). Without knowing
+                // the local addresses, every packet may have come there.
                 let has_preferred = config.preferred_address != (None, None);
                 let is_same_client = addresses.remote == self.path.addresses.remote;
-                self.is_complete && (config.migration || (has_preferred && is_same_client))
+                let is_first = addresses.local.ip.is_some() && addresses.local == self.first_local;
+                self.is_complete
+                    && (config.migration || (has_preferred && (is_same_client || !is_first)))
             }
         }
     }
@@ -86,9 +116,13 @@ impl Connection {
         if self.side.is_client() || self.is_known_path(&addresses) {
             return Ok(());
         }
-        // The path to fall back to is worth more than a new one.
+        // The path to fall back to is worth more than a new one, unless the
+        // client is known to be where the probe comes from: it moved, and now
+        // wants to reach the preferred address from there.
+        let is_same_client = addresses.remote == self.path.addresses.remote;
         let is_free = self.path.is_validated
-            && (self.other.as_ref()).is_none_or(|other| other.challenge.is_none());
+            && (self.other.as_ref())
+                .is_none_or(|other| is_same_client || other.challenge.is_none());
         if !is_free {
             return Ok(());
         }
@@ -133,8 +167,10 @@ impl Connection {
 
         // Without a new connection ID, the client did not move on purpose: a
         // NAT changed its address, and it does not even know. Answers may use
-        // the old connection ID then too (§9.5).
-        let remote_id = if local_id == self.used_local_id {
+        // the old connection ID then too, from the same local address (§9.5).
+        let is_unaware =
+            local_id == self.used_local_id && addresses.local.matches(&self.path.addresses.local);
+        let remote_id = if is_unaware {
             self.path.remote_id
         } else {
             match self.remote_ids.take() {
@@ -146,7 +182,7 @@ impl Connection {
         let is_rebound = addresses.remote.ip() == self.path.addresses.remote.ip()
             && addresses.local == self.path.addresses.local;
         let mut path = self.new_path(addresses, remote_id, false);
-        path.spin = self.path.spin ^ (local_id != self.used_local_id && data[0] & 1 == 1);
+        path.spin = self.path.spin ^ (!is_unaware && data[0] & 1 == 1);
         if is_rebound {
             // Only the port changed: it is the same path otherwise (§9.4).
             path.state = self.path.state.clone();
@@ -310,9 +346,11 @@ impl Connection {
         let Some(PreferredAddress { ipv4, ipv6, .. }) = self.peer.preferred_address else {
             return Ok(());
         };
-        let is_usable =
-            |address: &SocketAddr| address.port() != 0 && !address.ip().is_unspecified();
-        let address = match self.path.addresses.remote {
+        let current = self.path.addresses;
+        let is_usable = |address: &SocketAddr| {
+            address.port() != 0 && !address.ip().is_unspecified() && *address != current.remote
+        };
+        let address = match current.remote {
             SocketAddr::V4(_) => ipv4.map(SocketAddr::V4),
             SocketAddr::V6(_) => ipv6.map(SocketAddr::V6),
         };
@@ -324,7 +362,10 @@ impl Connection {
         };
         let addresses = Addresses {
             remote,
-            local: None,
+            local: LocalAddress {
+                socket: current.local.socket,
+                ip: None,
+            },
         };
         // The address could be that of a victim, so it gets nothing but a few
         // challenges until the server answers there (§21.5.3).

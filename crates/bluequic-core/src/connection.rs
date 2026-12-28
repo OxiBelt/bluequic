@@ -13,7 +13,7 @@ use crate::cid_state::{LocalIds, RemoteIds};
 use crate::codec::VarInt;
 use crate::config::{EndpointConfig, ServerConfig, TransportConfig};
 use crate::crypto::{ClientCrypto, EncryptionLevel, Keys, PacketProtection, Session};
-use crate::datagram::EcnCodepoint;
+use crate::datagram::{EcnCodepoint, LocalAddress, SocketId};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::recovery::{ReceivedPackets, Recovery, Space, TimerContext};
 use crate::streams::{
@@ -37,6 +37,7 @@ mod transmit;
 use close::State;
 pub use error::{ConnectError, ConnectionError};
 pub(crate) use handshake::local_parameters;
+use mtu::Mtu;
 use path::{Addresses, Path};
 
 /// Something that happened to a connection.
@@ -83,7 +84,7 @@ pub(crate) enum ToConnection {
 #[derive(Debug)]
 pub(crate) struct Datagram {
     pub(crate) remote: SocketAddr,
-    pub(crate) local_ip: Option<IpAddr>,
+    pub(crate) local: LocalAddress,
     pub(crate) ecn: Option<EcnCodepoint>,
     pub(crate) data: Vec<u8>,
 }
@@ -150,7 +151,7 @@ pub(crate) struct Setup {
     pub(crate) session: Box<dyn Session>,
     pub(crate) initial_keys: Keys,
     pub(crate) remote: SocketAddr,
-    pub(crate) local_ip: Option<IpAddr>,
+    pub(crate) local: LocalAddress,
     /// This endpoint's connection ID and its token.
     pub(crate) local_id: (ConnectionId, ResetToken),
     /// The connection ID of the client, or the one a client invents for the
@@ -228,6 +229,8 @@ pub struct Connection {
     waiting: Option<Vec<Datagram>>,
 
     path: Path,
+    /// The local address of the handshake.
+    first_local: LocalAddress,
     /// Another path: one that was used before, or that may be used next.
     other: Option<Path>,
     next_generation: u64,
@@ -310,11 +313,12 @@ impl Connection {
         };
         let addresses = Addresses {
             remote: setup.remote,
-            local: setup.local_ip,
+            local: setup.local,
         };
         let mut connection = Self {
             side,
             path: Path::new(&config, addresses, 0, 0, is_validated),
+            first_local: setup.local,
             streams: Streams::new(side, stream_config(&config)),
             endpoint: setup.endpoint,
             config,
@@ -446,6 +450,20 @@ impl Connection {
         self.ping_pending = true;
     }
 
+    /// Has the connection send no datagrams above 1200 bytes, whatever
+    /// [`mtu_discovery`](TransportConfig::mtu_discovery) says. That is for
+    /// sockets whose datagrams may be fragmented, where every size would seem
+    /// to fit (RFC 9000 §14).
+    pub fn disable_mtu_discovery(&mut self) {
+        if self.config.mtu_discovery.is_some() {
+            Arc::make_mut(&mut self.config).mtu_discovery = None;
+        }
+        self.path.mtu = Mtu::new(None);
+        if let Some(other) = &mut self.other {
+            other.mtu = Mtu::new(None);
+        }
+    }
+
     /// Which side this endpoint is.
     pub fn side(&self) -> Side {
         self.side
@@ -459,7 +477,13 @@ impl Connection {
     /// The local address at which the peer's packets arrive, if the I/O layer
     /// tells it.
     pub fn local_ip(&self) -> Option<IpAddr> {
-        self.path.addresses.local
+        self.path.addresses.local.ip
+    }
+
+    /// The socket the connection currently sends from. That of a server changes
+    /// when the client moves to another address of the server.
+    pub fn local_socket(&self) -> SocketId {
+        self.path.addresses.local.socket
     }
 
     /// Whether the handshake is not complete yet.

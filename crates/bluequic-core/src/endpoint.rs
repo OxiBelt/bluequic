@@ -1,4 +1,4 @@
-//! What the connections on one UDP socket share (RFC 9000 §5.2).
+//! What the connections of an endpoint share (RFC 9000 §5.2).
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
@@ -13,7 +13,7 @@ use crate::connection::{
     SetupRole, ToConnection, ToEndpoint, local_parameters,
 };
 use crate::crypto::CryptoError;
-use crate::datagram::{EcnCodepoint, Transmit};
+use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::packet::{InvariantHeader, LongType, Packet, PacketKind, write_version_negotiation};
 use crate::time::Instant;
@@ -72,7 +72,7 @@ pub enum DatagramEvent {
 pub struct Incoming {
     key: u64,
     remote: SocketAddr,
-    local_ip: Option<IpAddr>,
+    local: LocalAddress,
     dst_id: ConnectionId,
     src_id: ConnectionId,
     validation: Validation,
@@ -87,7 +87,12 @@ impl Incoming {
     /// The local address at which the packet arrived, if the I/O layer tells
     /// it.
     pub fn local_ip(&self) -> Option<IpAddr> {
-        self.local_ip
+        self.local.ip
+    }
+
+    /// The socket at which the packet arrived.
+    pub fn socket(&self) -> SocketId {
+        self.local.socket
     }
 
     /// Whether a token proved that the client receives at its address.
@@ -127,8 +132,8 @@ struct Entry {
 /// anything about tokens (RFC 9000 §10.3.1).
 type HiddenToken = [u8; ResetToken::LEN];
 
-/// The state of a UDP socket: it creates connections and finds the one that a
-/// datagram belongs to.
+/// The state of a UDP socket, or of several that share their connections: it
+/// creates connections and finds the one that a datagram belongs to.
 ///
 /// It does no I/O and owns no connections. Whoever drives it moves events
 /// between the endpoint and its connections, as [`Connection`] describes.
@@ -197,15 +202,22 @@ impl Endpoint {
         self.connections.len()
     }
 
+    /// Whether a client whose packets arrived at this socket waits for a
+    /// decision. The answer has to leave from there.
+    pub fn has_incoming_at(&self, socket: SocketId) -> bool {
+        let mut first = self.incoming.values().filter_map(|waiting| waiting.first());
+        first.any(|datagram| datagram.local.socket == socket)
+    }
+
     /// Processes a datagram that arrived from `remote`.
     ///
-    /// `local_ip` is the local address it was sent to, if known, and `ecn` its
-    /// marking. `out` is a buffer for an answer, which it clears first.
+    /// `local` is where it arrived, and `ecn` its marking. `out` is a buffer for
+    /// an answer, which it clears first.
     pub fn handle_datagram(
         &mut self,
         now: Instant,
         remote: SocketAddr,
-        local_ip: Option<IpAddr>,
+        local: LocalAddress,
         ecn: Option<EcnCodepoint>,
         datagram: &[u8],
         out: &mut Vec<u8>,
@@ -217,7 +229,7 @@ impl Endpoint {
         }
         let received = || Datagram {
             remote,
-            local_ip,
+            local,
             ecn,
             data: datagram.to_vec(),
         };
@@ -280,7 +292,8 @@ impl Endpoint {
             }
         };
         Some(DatagramEvent::Response(Transmit {
-            source_ip: local_ip,
+            source_ip: local.ip,
+            socket: local.socket,
             ..Transmit::new(remote, size)
         }))
     }
@@ -330,7 +343,7 @@ impl Endpoint {
         let incoming = Incoming {
             key: self.next_key,
             remote,
-            local_ip: datagram.local_ip,
+            local: datagram.local,
             dst_id,
             src_id: src_cid,
             validation,
@@ -421,7 +434,7 @@ impl Endpoint {
             session,
             initial_keys: keys.map_err(|_| internal("no Initial keys"))?,
             remote: incoming.remote,
-            local_ip: incoming.local_ip,
+            local: incoming.local,
             local_id,
             remote_id: incoming.src_id,
         };
@@ -495,13 +508,14 @@ impl Endpoint {
         waiting
     }
 
-    /// Starts a connection to a server.
+    /// Starts a connection to a server from a socket.
     ///
     /// `server_name` is the name whose certificate the server must have.
     pub fn connect(
         &mut self,
         now: Instant,
         config: ClientConfig,
+        socket: SocketId,
         remote: SocketAddr,
         server_name: &str,
     ) -> Result<(ConnectionHandle, Connection), ConnectError> {
@@ -526,7 +540,7 @@ impl Endpoint {
             initial_keys: crypto.initial_keys(Version::V1, &remote_id, Side::Client)?,
             role: SetupRole::Client { config },
             remote,
-            local_ip: None,
+            local: LocalAddress { socket, ip: None },
             local_id,
             remote_id,
         };

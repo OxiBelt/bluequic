@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bluequic_core::DatagramEvent;
+use bluequic_core::{DatagramEvent, LocalAddress, SocketId};
 use tokio::sync::mpsc;
 use tokio::time::{Sleep, sleep};
 
@@ -125,7 +125,10 @@ fn dispatch(
     let event = state.transport.handle_datagram(
         shared.clock.now(),
         received.remote,
-        received.local_ip,
+        LocalAddress {
+            socket: SocketId::default(),
+            ip: received.local_ip,
+        },
         received.ecn,
         datagram,
         response,

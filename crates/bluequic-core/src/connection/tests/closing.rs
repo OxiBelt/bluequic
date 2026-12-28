@@ -145,7 +145,8 @@ fn resets_get_shorter_and_end() {
     let mut out = Vec::new();
     let mut count = 0;
     let (now, from) = (Instant::default(), address(CLIENT));
-    while let Some(event) = endpoint.handle_datagram(now, from, None, None, &datagram, &mut out) {
+    let local = LocalAddress::default();
+    while let Some(event) = endpoint.handle_datagram(now, from, local, None, &datagram, &mut out) {
         assert!(matches!(event, DatagramEvent::Response(_)));
         assert!(out.len() < datagram.len() && out[0] & 0xc0 == 0x40);
         core::mem::swap(&mut datagram, &mut out);

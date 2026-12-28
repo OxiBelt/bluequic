@@ -16,7 +16,8 @@ use crate::types::{Side, Version};
 
 fn transmit(incoming: &Incoming, size: usize) -> Transmit {
     Transmit {
-        source_ip: incoming.local_ip,
+        source_ip: incoming.local.ip,
+        socket: incoming.local.socket,
         ..Transmit::new(incoming.remote, size)
     }
 }

@@ -57,7 +57,7 @@ pub use crate::config::{ClientConfig, EndpointConfig, ServerConfig, TransportCon
 pub use crate::connection::{
     ConnectError, Connection, ConnectionError, ConnectionEvent, EndpointEvent, Event,
 };
-pub use crate::datagram::{EcnCodepoint, Transmit};
+pub use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
 pub use crate::endpoint::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 pub use crate::error::{TransportError, TransportErrorCode};
 pub use crate::streams::{ReadError, StreamEvent, WriteError};

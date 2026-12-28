@@ -1,10 +1,11 @@
 //! Network paths and their validation (RFC 9000 §8, §9).
 
-use core::net::{IpAddr, SocketAddr};
+use core::net::SocketAddr;
 use core::time::Duration;
 
 use super::mtu::{MIN_MTU, Mtu};
 use crate::config::TransportConfig;
+use crate::datagram::LocalAddress;
 use crate::recovery::{Congestion, Ecn, PathState, Rtt};
 use crate::time::Instant;
 
@@ -19,18 +20,13 @@ const MIN_DATAGRAM: u64 = 100;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Addresses {
     pub(super) remote: SocketAddr,
-    /// The address of this endpoint, if the I/O layer knows it.
-    pub(super) local: Option<IpAddr>,
+    pub(super) local: LocalAddress,
 }
 
 impl Addresses {
     /// Whether both are the same path, as far as is known.
     pub(super) fn matches(&self, other: &Self) -> bool {
-        let same_local = match (self.local, other.local) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        };
-        self.remote == other.remote && same_local
+        self.remote == other.remote && self.local.matches(&other.local)
     }
 }
 
@@ -185,15 +181,19 @@ impl Path {
 
 #[cfg(test)]
 mod tests {
-    use core::net::Ipv4Addr;
+    use core::net::{IpAddr, Ipv4Addr};
 
     use super::*;
+    use crate::datagram::SocketId;
 
     fn addresses(last: u8, local: Option<u8>) -> Addresses {
         let ip = |last| IpAddr::V4(Ipv4Addr::new(192, 0, 2, last));
         Addresses {
             remote: SocketAddr::new(ip(last), 443),
-            local: local.map(ip),
+            local: LocalAddress {
+                ip: local.map(ip),
+                ..LocalAddress::default()
+            },
         }
     }
 
@@ -207,6 +207,9 @@ mod tests {
         assert!(addresses(1, None).matches(&addresses(1, Some(9))));
         assert!(!addresses(1, Some(8)).matches(&addresses(1, Some(9))));
         assert!(!addresses(1, None).matches(&addresses(2, None)));
+        let mut elsewhere = addresses(1, None);
+        elsewhere.local.socket = SocketId(1);
+        assert!(!addresses(1, None).matches(&elsewhere));
     }
 
     #[test]

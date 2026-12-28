@@ -34,12 +34,41 @@ impl EcnCodepoint {
     }
 }
 
+/// Tells the sockets of an endpoint apart.
+///
+/// The I/O layer chooses the numbers and must not use one again for another
+/// socket. With a single socket the default will do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SocketId(pub u64);
+
+/// Where a datagram arrived.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalAddress {
+    /// The socket that received it.
+    pub socket: SocketId,
+    /// The address it was sent to, if known. A socket can have several.
+    pub ip: Option<IpAddr>,
+}
+
+impl LocalAddress {
+    /// Whether both are the same address, as far as is known.
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        let same_ip = match (self.ip, other.ip) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        self.socket == other.socket && same_ip
+    }
+}
+
 /// One or more datagrams to send, whose bytes are in the caller's buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Transmit {
     /// Where to send.
     pub destination: SocketAddr,
+    /// The socket to send from. The peer knows the path by its address.
+    pub socket: SocketId,
     /// The local address to send from, if it matters: the address the
     /// connection's packets arrive at on this path.
     pub source_ip: Option<IpAddr>,
@@ -53,10 +82,11 @@ pub struct Transmit {
 }
 
 impl Transmit {
-    /// One datagram of `size` bytes to `destination`.
+    /// One datagram of `size` bytes to `destination`, from the default socket.
     pub const fn new(destination: SocketAddr, size: usize) -> Self {
         Self {
             destination,
+            socket: SocketId(0),
             source_ip: None,
             ecn: None,
             size,

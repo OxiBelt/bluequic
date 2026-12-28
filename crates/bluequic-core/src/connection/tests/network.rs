@@ -1,7 +1,7 @@
 //! The simulation.
 
 use super::*;
-use crate::datagram::Transmit;
+use crate::datagram::{LocalAddress, SocketId, Transmit};
 
 /// What the server does with a client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +136,10 @@ pub(super) struct Network {
     in_flight: Vec<Packet>,
     /// The address of the client as the server sees it.
     pub(super) client_address: SocketAddr,
+    /// The addresses of further sockets, from [`SocketId`] 1 on. These do not
+    /// tell to which address a datagram went.
+    pub(super) client_sockets: Vec<SocketAddr>,
+    pub(super) server_sockets: Vec<SocketAddr>,
     /// How many datagrams the client and the server sent, and the bytes.
     pub(super) sent: [(usize, usize); 2],
     pub(super) max_datagrams: usize,
@@ -162,6 +166,8 @@ impl Network {
             mtu: 1500,
             in_flight: Vec::new(),
             client_address: address(CLIENT),
+            client_sockets: Vec::new(),
+            server_sockets: Vec::new(),
             sent: [(0, 0); 2],
             max_datagrams: 1,
             segments: 0,
@@ -169,10 +175,9 @@ impl Network {
     }
 
     pub(super) fn connect(&mut self, config: ClientConfig) -> ConnectionHandle {
-        let result = self
-            .client
-            .endpoint
-            .connect(self.now, config, address(SERVER), "server.test");
+        let (socket, remote) = (SocketId::default(), address(SERVER));
+        let endpoint = &mut self.client.endpoint;
+        let result = endpoint.connect(self.now, config, socket, remote, "server.test");
         let (handle, connection) = result.unwrap();
         self.client.connections.insert(handle, connection);
         handle
@@ -259,16 +264,27 @@ impl Network {
     pub(super) fn deliver_packet(&mut self, packet: Packet) {
         let now = self.now;
         // The client is behind a NAT, which knows only its last address.
-        let to_client = packet.to == self.client_address;
-        let host = if to_client {
-            &mut self.client
+        let to_client = self.is_client(packet.to);
+        let (host, sockets) = if to_client {
+            (&mut self.client, &self.client_sockets)
         } else if packet.to.ip() == address(CLIENT).ip() {
             return;
         } else {
-            &mut self.server
+            (&mut self.server, &self.server_sockets)
+        };
+        let index = sockets.iter().position(|address| *address == packet.to);
+        let local = match index {
+            Some(index) => LocalAddress {
+                socket: SocketId(index as u64 + 1),
+                ip: None,
+            },
+            None => LocalAddress {
+                socket: SocketId(0),
+                ip: Some(packet.to.ip()),
+            },
         };
         let mut out = Vec::new();
-        let (data, local) = (&packet.data, Some(packet.to.ip()));
+        let data = &packet.data;
         let endpoint = &mut host.endpoint;
         let event = endpoint.handle_datagram(now, packet.from, local, packet.ecn, data, &mut out);
         let transmit = match event {
@@ -323,22 +339,30 @@ impl Network {
             if transmits.is_empty() && drained.is_empty() {
                 return;
             }
-            let from = if is_client {
-                self.client_address
-            } else {
-                address(SERVER)
-            };
             for (transmit, data) in transmits {
+                let (first, others) = if is_client {
+                    (self.client_address, &self.client_sockets)
+                } else {
+                    (address(SERVER), &self.server_sockets)
+                };
+                let from = match transmit.socket {
+                    SocketId(0) => first,
+                    SocketId(id) => others[id as usize - 1],
+                };
                 self.put(from, transmit, &data, fate);
             }
         }
+    }
+
+    fn is_client(&self, address: SocketAddr) -> bool {
+        address == self.client_address || self.client_sockets.contains(&address)
     }
 
     fn put(&mut self, from: SocketAddr, transmit: Transmit, data: &[u8], fate: &mut Fate<'_>) {
         let from = SocketAddr::new(transmit.source_ip.unwrap_or(from.ip()), from.port());
         let segment = transmit.segment_size.unwrap_or(transmit.size);
         self.segments = self.segments.max(data.len().div_ceil(segment));
-        let is_client = from == self.client_address;
+        let is_client = self.is_client(from);
         for data in data.chunks(segment) {
             let sent = &mut self.sent[usize::from(!is_client)];
             *sent = (sent.0 + 1, sent.1 + data.len());

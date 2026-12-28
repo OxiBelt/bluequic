@@ -164,10 +164,11 @@ ask for the same certificate get it again and are refused too.
 
 ## The transport
 
-An `Endpoint` stands for a UDP socket, a `Connection` for one connection. Both
-are state machines that own no socket, clock or task, and neither holds the
-other: they exchange `ConnectionEvent` and `EndpointEvent` values, so each
-connection can run in a task of its own.
+An `Endpoint` stands for a UDP socket, or for several that share their
+connections, and a `Connection` for one connection. Both are state machines that
+own no socket, clock or task, and neither holds the other: they exchange
+`ConnectionEvent` and `EndpointEvent` values, so each connection can run in a
+task of its own.
 
 - **Endpoint.** `handle_datagram` finds the connection that a datagram belongs
   to, answers it (Version Negotiation, refusal, stateless reset), or reports an
@@ -177,6 +178,10 @@ connection can run in a task of its own.
   returns a connection that TLS has not seen yet. The connection's first timeout,
   due at once, or its first event gives TLS the ClientHello. The expensive part
   of accepting is thus in the connection.
+- **Sockets.** The I/O layer numbers its sockets (`SocketId`). A received
+  datagram brings the number of its socket, and a `Transmit` names the one to
+  send from, so an answer leaves from the address that the peer knows. Two
+  sockets are two paths.
 - **Time** enters as `Instant` with every call. `poll_timeout` returns the next
   deadline and `handle_timeout` acts on it.
 - **Sending.** `poll_transmit` fills the caller's buffer and returns a
@@ -200,7 +205,9 @@ Decisions that the RFCs leave open:
 | Full congestion window during the handshake | Handshake data that waits for the window gets a probe timeout as if it were in flight, because the peer may be unable to acknowledge 1-RTT packets before it arrives. |
 | Packet numbers | Some 1-RTT numbers are left out to detect acknowledgments of packets that were never sent (RFC 9000 §21.4). |
 | Spin bit | Disabled: a random value per connection ID (RFC 9000 §17.4). |
-| Preferred address | A client probes it once the handshake is confirmed and moves there when it answers. |
+| Preferred address | A client probes it once the handshake is confirmed and moves there when it answers. If the client moves meanwhile, it starts the probe again from its new address. |
+| `disable_active_migration` | It covers the address of the handshake only (RFC 9000 §18.2): at the preferred address, a client may change its address, and a server accepts it from any. |
+| Clients that move | `Connection::change_local_address` moves at once, without a probe first, because the old path may be gone. |
 | Congestion control | NewReno with pacing (RFC 9002). |
 
 ## The Tokio I/O layer

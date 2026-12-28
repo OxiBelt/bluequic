@@ -225,7 +225,7 @@ fn a_small_budget_leaves_no_timer_due() {
         for data in data {
             let datagram = Datagram {
                 remote: elsewhere,
-                local_ip: None,
+                local: LocalAddress::default(),
                 ecn: None,
                 data,
             };
@@ -248,7 +248,14 @@ fn waiting_datagrams_are_bounded() {
     let server = &mut network.server.endpoint;
     let mut deliver = |port, data: &[u8]| {
         let from = SocketAddr::new(address(CLIENT).ip(), port);
-        server.handle_datagram(now, from, None, None, data, &mut Vec::new())
+        server.handle_datagram(
+            now,
+            from,
+            LocalAddress::default(),
+            None,
+            data,
+            &mut Vec::new(),
+        )
     };
     let mut large = out.clone();
     large.resize(1473, 0);

@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use bluequic_core::{
     ClientConfig, Connection as TransportConnection, ConnectionEvent, ConnectionHandle,
-    Endpoint as Transport, EndpointConfig, Incoming as TransportIncoming, ServerConfig, Transmit,
-    TransportConfig, VarInt,
+    Endpoint as Transport, EndpointConfig, Incoming as TransportIncoming, ServerConfig, SocketId,
+    Transmit, TransportConfig, VarInt,
 };
 use tokio::runtime;
 use tokio::sync::{Notify, mpsc};
@@ -203,7 +203,7 @@ impl Endpoint {
         let now = shared.clock.now();
         let (handle, connection) = state
             .transport
-            .connect(now, config, remote, server_name)
+            .connect(now, config, SocketId::default(), remote, server_name)
             .map_err(ConnectError::Refused)?;
         Ok(shared.start(state, handle, connection, session_driver))
     }
