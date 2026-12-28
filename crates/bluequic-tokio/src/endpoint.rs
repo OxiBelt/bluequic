@@ -212,8 +212,9 @@ impl Endpoint {
     /// was closed.
     ///
     /// Attempts wait here until they are taken. Once
-    /// [`max_incoming`](ServerConfig::max_incoming) of them wait here or for
-    /// a decision, further ones are refused. Cancel safe.
+    /// [`max_incoming`](ServerConfig::max_incoming) of them wait here, for a
+    /// decision or for their handshake to start, further ones are refused.
+    /// Cancel safe.
     pub async fn accept(&self) -> Option<Incoming> {
         let shared = &*self.0.0;
         loop {

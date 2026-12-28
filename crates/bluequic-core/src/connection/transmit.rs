@@ -77,6 +77,8 @@ impl Connection {
         out.clear();
         self.paced_until = None;
         let transmit = match self.state {
+            // An acknowledgment alone would waste a datagram.
+            State::Active if self.is_waiting_to_start() => None,
             State::Active => self.poll_active(now, out, max_datagrams.max(1)),
             State::Closing {
                 is_pending: true, ..

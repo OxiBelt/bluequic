@@ -146,8 +146,9 @@ pub struct ServerConfig {
     /// §9.6). The endpoint must receive datagrams for them. The default is
     /// none.
     pub preferred_address: (Option<SocketAddrV4>, Option<SocketAddrV6>),
-    /// How many connection attempts may wait for the application's decision.
-    /// More are refused. The default is 4096.
+    /// How many connection attempts may wait: for the application's decision,
+    /// and once accepted, for their connection to start the handshake. More
+    /// are refused. The default is 4096.
     pub max_incoming: usize,
 }
 

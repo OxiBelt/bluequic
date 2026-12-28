@@ -95,6 +95,7 @@ impl Connection {
             self.drain();
             return;
         }
+        self.stop_waiting();
         self.state = State::Closing {
             reason,
             is_pending: true,
@@ -127,6 +128,7 @@ impl Connection {
             State::Closing { until, .. } => until,
             State::Draining { .. } | State::Drained => return,
         };
+        self.stop_waiting();
         self.state = State::Draining { until };
     }
 

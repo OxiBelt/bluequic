@@ -246,7 +246,7 @@ fn an_unknown_version_is_negotiated_down_to_nothing() {
     ));
 }
 
-fn zero_rtt_configs() -> (ServerConfig, ClientConfig, Vec<u8>) {
+pub(super) fn zero_rtt_configs() -> (ServerConfig, ClientConfig, Vec<u8>) {
     let mut server = server_config();
     server.crypto = Arc::new(TestCrypto::new(20).with_zero_rtt());
     let mut network = Network::connected(server.clone(), client_config());

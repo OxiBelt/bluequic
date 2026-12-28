@@ -16,6 +16,8 @@ impl Connection {
     /// wait for this alone.
     pub fn poll_timeout(&self) -> Option<Instant> {
         match self.state {
+            // In the past, so at once.
+            State::Active if self.is_waiting_to_start() => return Some(self.active_at),
             State::Active => {}
             State::Closing { until, .. } | State::Draining { until } => return Some(until),
             State::Drained => return None,
@@ -41,6 +43,11 @@ impl Connection {
     /// Does what is due. Afterwards there may be something to send.
     pub fn handle_timeout(&mut self, now: Instant) {
         match self.state {
+            State::Active if self.is_waiting_to_start() => {
+                self.start_handshake(now);
+                self.update_reset_tokens();
+                return;
+            }
             State::Active => {}
             State::Closing { until, .. } | State::Draining { until } => {
                 if until <= now {

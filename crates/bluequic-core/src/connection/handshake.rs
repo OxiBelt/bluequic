@@ -106,6 +106,9 @@ impl Connection {
         now: Instant,
         level: EncryptionLevel,
     ) -> Result<(), TransportError> {
+        if self.is_waiting_to_start() {
+            return Ok(());
+        }
         let assembler = &mut self.spaces[Space::from(level) as usize].crypto_in;
         let mut data = alloc::vec![0; assembler.readable()];
         if data.is_empty() {

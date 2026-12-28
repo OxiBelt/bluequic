@@ -136,7 +136,7 @@ impl ConnectionDriver {
     }
 
     /// Answers what the TLS session waits for. Called after the transport
-    /// got everything received, as that is what makes a session wait.
+    /// read what the peer sent, as that is what makes a session wait.
     fn drive_session(&mut self, cx: &mut Context<'_>) {
         let state = &mut *self.shared.lock();
         while let Some(session) = &mut self.session {
@@ -271,10 +271,11 @@ impl ConnectionDriver {
                 return Poll::Ready(());
             }
         };
-        self.drive_session(cx);
         // Datagrams came first: one may hold the acknowledgment that a timer
         // waits for.
         self.run_timers();
+        // After both, as either can start a server's handshake.
+        self.drive_session(cx);
         more |= self.transmit(cx);
         if self.notify_endpoint() {
             return Poll::Ready(());

@@ -64,8 +64,9 @@ pub enum DatagramEvent {
 ///
 /// The endpoint keeps the packets of the client until one of them is called,
 /// and refuses more clients once
-/// [`max_incoming`](ServerConfig::max_incoming) of them wait. Nothing about
-/// the client is authenticated.
+/// [`max_incoming`](ServerConfig::max_incoming) of them wait, with those that
+/// were accepted but whose handshake has not started. Nothing about the client
+/// is authenticated.
 #[derive(Debug)]
 #[must_use = "the endpoint keeps the packets until it learns the decision"]
 pub struct Incoming {
@@ -117,6 +118,9 @@ struct Entry {
     /// The server of a client without connection IDs.
     address: Option<SocketAddr>,
     tokens: Vec<(SocketAddr, HiddenToken)>,
+    /// The size of the datagrams that wait in the connection until its
+    /// handshake starts.
+    starting: Option<usize>,
 }
 
 /// A reset token after a pseudorandom function: comparing these tells nobody
@@ -142,7 +146,9 @@ pub struct Endpoint {
     reset_tokens: BTreeMap<(SocketAddr, HiddenToken), ConnectionHandle>,
     /// The datagrams of clients that wait for a decision.
     incoming: BTreeMap<u64, Vec<Datagram>>,
-    /// The size of all of them.
+    /// How many accepted connections have not started their handshake.
+    starting: usize,
+    /// The size of all datagrams that wait for either.
     waiting_bytes: usize,
     used_tokens: BTreeSet<TokenId>,
     used_order: VecDeque<TokenId>,
@@ -173,6 +179,7 @@ impl Endpoint {
             addresses: BTreeMap::new(),
             reset_tokens: BTreeMap::new(),
             incoming: BTreeMap::new(),
+            starting: 0,
             waiting_bytes: 0,
             used_tokens: BTreeSet::new(),
             used_order: VecDeque::new(),
@@ -330,7 +337,7 @@ impl Endpoint {
         };
         let refusal = if validation == Validation::InvalidRetry {
             TransportErrorCode::INVALID_TOKEN
-        } else if self.incoming.len() >= server.max_incoming {
+        } else if self.incoming.len() + self.starting >= server.max_incoming {
             TransportErrorCode::CONNECTION_REFUSED
         } else {
             self.next_key += 1;
@@ -359,7 +366,10 @@ impl Endpoint {
     }
 
     /// Accepts a client. The connection may be closed already, if the client's
-    /// first packets contain an error; then it only has to tell the client.
+    /// first packet contains an error; then it only has to tell the client.
+    ///
+    /// The handshake starts later, in the [`Connection`]. This call computes
+    /// no signature, so that the endpoint can go on with other datagrams.
     pub fn accept(
         &mut self,
         incoming: Incoming,
@@ -417,16 +427,10 @@ impl Endpoint {
         };
         let mut connection = Connection::new(setup, incoming.dst_id, now)?;
 
-        let mut waiting = waiting.into_iter();
-        let is_genuine = waiting
-            .next()
-            .is_some_and(|first| connection.on_datagram(now, first));
-        if !is_genuine {
+        let size = size_of_all(&waiting);
+        if !connection.accept_client(now, waiting) {
             let code = TransportErrorCode::PROTOCOL_VIOLATION;
             return Err(TransportError::new(code, "the first packet is not genuine").into());
-        }
-        for datagram in waiting {
-            connection.on_datagram(now, datagram);
         }
 
         let handle = self.new_handle();
@@ -434,12 +438,16 @@ impl Endpoint {
         self.initial_ids.insert(initial, Target::Connection(handle));
         let mut entry = Entry {
             initial: Some(initial),
+            starting: Some(size),
             ..Entry::default()
         };
         for (id, _) in [Some(local_id), preferred_id].into_iter().flatten() {
             self.ids.insert(id, handle);
             entry.ids.insert(id);
         }
+        // Until its event `Started`.
+        self.starting += 1;
+        self.waiting_bytes += size;
         self.connections.insert(handle, entry);
         Ok((handle, connection))
     }
@@ -483,7 +491,7 @@ impl Endpoint {
     fn forget_incoming(&mut self, incoming: &Incoming) -> Vec<Datagram> {
         self.initial_ids.remove(&(incoming.remote, incoming.dst_id));
         let waiting = self.incoming.remove(&incoming.key).unwrap_or_default();
-        self.waiting_bytes -= waiting.iter().map(|d| d.data.len()).sum::<usize>();
+        self.waiting_bytes -= size_of_all(&waiting);
         waiting
     }
 
@@ -580,7 +588,9 @@ impl Endpoint {
                     self.reset_tokens.insert(key, handle);
                 }
             }
+            ToEndpoint::Started => self.on_started(handle),
             ToEndpoint::Drained => {
+                self.on_started(handle);
                 let entry = self.connections.remove(&handle)?;
                 for id in &entry.ids {
                     self.ids.remove(id);
@@ -597,6 +607,15 @@ impl Endpoint {
             }
         }
         None
+    }
+
+    /// Notes that nothing waits in a connection any more.
+    fn on_started(&mut self, handle: ConnectionHandle) {
+        let entry = self.connections.get_mut(&handle);
+        if let Some(size) = entry.and_then(|entry| entry.starting.take()) {
+            self.starting -= 1;
+            self.waiting_bytes -= size;
+        }
     }
 
     fn hide(&self, token: &[u8; ResetToken::LEN]) -> Option<HiddenToken> {
@@ -661,6 +680,10 @@ impl Endpoint {
         self.next_key += 1;
         handle
     }
+}
+
+fn size_of_all(datagrams: &[Datagram]) -> usize {
+    datagrams.iter().map(|datagram| datagram.data.len()).sum()
 }
 
 impl fmt::Debug for Endpoint {
