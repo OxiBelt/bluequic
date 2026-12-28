@@ -8,7 +8,8 @@ workflow; [AGENTS.md](AGENTS.md) provides concise orientation.
 
 Rust code lives in `crates/` ([Architecture](docs/Architecture.md) says what goes
 into which crate), design and maintenance guidance in `docs/`,
-repository checkers and their regression tests in `tests/scripts/`, CI helpers
+repository checkers and their regression tests in `tests/scripts/`, the Docker
+end-to-end tests in `tests/e2e/`, CI helpers
 in `scripts/ci/`, and automation and templates in `.github/`. The canonical
 [delegation skill](.agents/skills/subagent-delegation/SKILL.md) lives in
 `.agents/skills/`; Claude discovery uses a relative symlink to the same copy.
@@ -61,6 +62,15 @@ pyflakes integrations are disabled for reproducibility.
 
 Every tracked Rust file is limited to 1,000 lines, counting comments, blanks,
 tests, and generated content without exceptions. CI enforces this separately.
+
+Changes to certificate status lookups also need the
+[Docker end-to-end tests](tests/e2e/README.md), which CI runs for every change:
+
+```sh
+python3 -B -m unittest discover -s tests/e2e -p 'test_*.py'
+python3 -B tests/e2e/e2e.py build --arch amd64
+python3 -B tests/e2e/e2e.py run --arch amd64 --suite openssl
+```
 
 The IPv6 tests of `bluequic-tokio` skip on a host without IPv6 unless
 `BLUEQUIC_REQUIRE_IPV6` is set, as CI does. Say so when they were skipped.

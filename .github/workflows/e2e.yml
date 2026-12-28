@@ -1,0 +1,151 @@
+name: Docker E2E
+
+# bluequic clients and servers against real OCSP responders, each in a
+# container of its own, on every architecture. tests/e2e/e2e.py defines the
+# matrix, the scenarios and the checks; tests/e2e/README.md tells how to run
+# them locally.
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '0 1 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  matrix:
+    name: Generate E2E matrices
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      images: ${{ steps.matrix.outputs.images }}
+      e2e: ${{ steps.matrix.outputs.e2e }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the harness
+        run: python3 -B -m unittest discover -s tests/e2e -p 'test_*.py'
+      - name: Generate matrices
+        id: matrix
+        run: |
+          {
+            echo "images=$(python3 -B tests/e2e/e2e.py matrix images)"
+            echo "e2e=$(python3 -B tests/e2e/e2e.py matrix e2e)"
+          } >> "${GITHUB_OUTPUT}"
+
+  # Static musl binaries, all compiled on x86-64: that is much faster than
+  # compiling on the RISC-V runners.
+  image:
+    name: E2E image (${{ matrix.arch }})
+    needs: matrix
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.images) }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: scripts/ci/install-rust.sh "${{ matrix.rust_target }}"
+      - name: Build image
+        run: python3 -B tests/e2e/e2e.py build --arch "${{ matrix.arch }}" --save "${RUNNER_TEMP}/bluequic-e2e.tar"
+      - name: Upload image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bluequic-e2e-image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/bluequic-e2e.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  e2e:
+    name: E2E ${{ matrix.arch }}, ${{ matrix.description }}
+    needs:
+      - matrix
+      - image
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.e2e) }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Jobs on the RISE riscv64 runners can start before the Docker daemon
+      # answers (seen in browntls).
+      - name: Wait for the Docker daemon
+        run: |
+          for _ in $(seq 60); do
+            if timeout 10 docker version > /dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          timeout 10 docker version
+
+      - name: Download image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bluequic-e2e-image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image
+      - name: Load image
+        run: docker load --input "${RUNNER_TEMP}/image/bluequic-e2e.tar"
+
+      # Distribution archives can be slow, so a responder's image is kept for an
+      # ISO week and until tests/e2e/peer/ changes. Only runs on main save it.
+      - name: Responder image cache key
+        id: peer-key
+        run: |
+          peer_tree="$(git rev-parse --verify HEAD:tests/e2e/peer)"
+          {
+            printf 'tree=%s\n' "${peer_tree}"
+            printf 'week=%s\n' "$(date -u +%G-W%V)"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Restore responder image
+        id: peer-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bluequic-e2e-peer.tar
+          key: bluequic-e2e-peer-${{ matrix.suite }}-${{ matrix.arch }}-${{ steps.peer-key.outputs.tree }}-${{ steps.peer-key.outputs.week }}
+      - name: Load responder image
+        if: steps.peer-cache.outputs.cache-hit == 'true'
+        run: docker load --input "${RUNNER_TEMP}/bluequic-e2e-peer.tar"
+      - name: Build responder image
+        if: steps.peer-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 -B tests/e2e/e2e.py build-peer --suite "${{ matrix.suite }}" \
+            --save "${RUNNER_TEMP}/bluequic-e2e-peer.tar"
+      - name: Save responder image
+        if: steps.peer-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bluequic-e2e-peer.tar
+          key: ${{ steps.peer-cache.outputs.cache-primary-key }}
+
+      - name: Run scenarios
+        run: |
+          python3 -B tests/e2e/e2e.py run --arch "${{ matrix.arch }}" \
+            --suite "${{ matrix.suite }}" --skip-peer-build \
+            --artifact-dir "${RUNNER_TEMP}/bluequic-e2e-logs"
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bluequic-e2e-logs-${{ matrix.arch }}-${{ matrix.suite }}
+          path: ${{ runner.temp }}/bluequic-e2e-logs
+          if-no-files-found: ignore
+          retention-days: 7

@@ -330,6 +330,6 @@ contradiction.
 | Tokio datagram sockets | Implemented |
 | Moving an endpoint to another socket, a socket for the preferred address | Implemented; tested on a simulated network and on loopback |
 | Tokio endpoints, connections and streams | Implemented; tested on a simulated network and on loopback, there also by hand against quinn 0.11 |
-| Certificate status lookups (`ocsp`) | Implemented |
+| Certificate status lookups (`ocsp`) | Implemented; tested in [Docker](../tests/e2e/README.md) against the OCSP responders of OpenSSL and cfssl |
 | TLS failures and session data in `bluequic-tokio` | Implemented |
 | Choosing a server's TLS configuration by ClientHello | Implemented; with Encrypted Client Hello the choice sees the outer ClientHello |

@@ -11,9 +11,11 @@ design and lists what is implemented. Current layout:
 - `crates/bluequic-tls/`: the browntls session behind those traits, Sans-IO.
 - `crates/bluequic-tokio/`: Tokio endpoints; its `tls` module is the TLS I/O.
 - `crates/bluequic/`: the facade applications depend on; it holds no code.
+- `crates/bluequic-e2e/`: the client and server of the Docker end-to-end tests.
 
 `docs/` holds architecture, roadmap and maintenance guidance;
 `tests/scripts/` contains repository checks and their Python regression tests;
+`tests/e2e/` contains the Docker end-to-end matrix and its harness tests;
 `scripts/ci/` contains toolchain setup; `.github/` contains workflows and templates.
 No runtime assets exist yet. Add protocol tests alongside the implementation.
 
@@ -29,8 +31,8 @@ cargo test --workspace --all-features --locked
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked
 ```
 
-These build, format-check, lint, test, and document the workspace. Nothing is
-executable yet. See [CONTRIBUTING.md](CONTRIBUTING.md#local-checks) for Python,
+These build, format-check, lint, test, and document the workspace. The only
+executable is the peer of the [Docker tests](tests/e2e/README.md). See [CONTRIBUTING.md](CONTRIBUTING.md#local-checks) for Python,
 Markdown, module-size, whitespace, and pinned actionlint checks.
 
 ## Coding Style & Naming Conventions

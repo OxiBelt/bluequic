@@ -5,6 +5,7 @@ members = [
   "crates/bluequic-tls",
   "crates/bluequic-tokio",
   "crates/bluequic",
+  "crates/bluequic-e2e",
 ]
 
 [workspace.package]

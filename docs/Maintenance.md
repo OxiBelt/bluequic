@@ -72,6 +72,14 @@ backends for processor instructions, and says of itself that it is unaudited.
 Its decoders read data from a peer that is not authenticated yet, so the
 features are off by default.
 
+### End-to-end test images
+
+The [Docker end-to-end tests](../tests/e2e/README.md) build their peers from base
+images pinned by digest, which Dependabot updates weekly. The packages in them
+follow the distribution. cfssl is pinned by version in
+`tests/e2e/peer/cfssl.Dockerfile`, where Go checks it and its modules against the
+Go checksum database; raise it by hand. None of this is part of the library.
+
 ## Adding dependencies and implementation
 
 Inventory every new manifest, lockfile, vendored source, native dependency, build
