@@ -10,3 +10,15 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+  # Base images of the Docker end-to-end tests, pinned by digest.
+  - package-ecosystem: docker
+    directory: /tests/e2e/peer
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      # The suites are for the OpenSSL versions of these releases.
+      - dependency-name: ubuntu
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor

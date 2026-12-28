@@ -27,7 +27,9 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --lock
 On x86-64 the build needs a CPU with x86-64-v3 (AVX2), and an explicit
 `RUSTFLAGS` must keep the flag in `.cargo/config.toml`.
 
-There is no executable to run. Maintenance tooling has its own regression tests.
+The only executable is the peer of the
+[Docker end-to-end tests](tests/e2e/README.md). Maintenance tooling has its own
+regression tests.
 
 ## Contributing
 

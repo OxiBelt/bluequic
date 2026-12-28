@@ -1,0 +1,21 @@
+[package]
+name = "bluequic-e2e"
+description = "Command-line QUIC peer used by the Docker end-to-end test matrix"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "bluequic-e2e"
+path = "src/main.rs"
+
+[dependencies]
+# The facade only, as an application depends on it.
+bluequic = { path = "../bluequic", version = "=0.1.0-dev", default-features = false, features = ["std", "native", "ocsp"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

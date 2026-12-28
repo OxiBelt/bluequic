@@ -141,6 +141,14 @@ name = "bluequic-core"
 version = "0.1.0-dev"
 
 [[package]]
+name = "bluequic-e2e"
+version = "0.1.0-dev"
+dependencies = [
+ "bluequic",
+ "tokio",
+]
+
+[[package]]
 name = "bluequic-tls"
 version = "0.1.0-dev"
 dependencies = [
