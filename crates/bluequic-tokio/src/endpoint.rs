@@ -1,4 +1,4 @@
-//! An endpoint: one socket and all its connections.
+//! An endpoint: its sockets and all their connections.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -11,23 +11,28 @@ use std::time::Duration;
 
 use bluequic_core::{
     ClientConfig, Connection as TransportConnection, ConnectionEvent, ConnectionHandle,
-    Endpoint as Transport, EndpointConfig, Incoming as TransportIncoming, ServerConfig, SocketId,
-    Transmit, TransportConfig, VarInt,
+    Endpoint as Transport, EndpointConfig, Incoming as TransportIncoming, ServerConfig, Transmit,
+    VarInt,
 };
 use tokio::runtime;
 use tokio::sync::{Notify, mpsc};
 
 use crate::clock::Clock;
-use crate::connection::{Connecting, ConnectionDriver, Inbox, Report, Shared as SharedConnection};
+use crate::connection::{
+    Answer, Connecting, ConnectionDriver, Inbox, Report, Shared as SharedConnection,
+};
 use crate::error::{ConnectError, ConnectionError};
 use crate::session::{SessionDriver, SessionDrivers};
 use crate::socket::{DatagramSocket, UdpSocket};
 
 mod driver;
 mod incoming;
+mod sockets;
 
 use driver::EndpointDriver;
 pub use incoming::Incoming;
+use sockets::{Held, Sockets};
+pub(crate) use sockets::{InUse, Links};
 
 /// Received datagrams a connection's task has not handled yet. More are
 /// dropped.
@@ -37,7 +42,6 @@ const DATAGRAM_QUEUE: usize = 256;
 struct Shared {
     state: Mutex<State>,
     clock: Clock,
-    socket: Arc<dyn DatagramSocket>,
     runtime: runtime::Handle,
     session_drivers: Option<SessionDrivers>,
     /// For the tasks of new connections.
@@ -52,6 +56,7 @@ struct Shared {
 /// What the lock protects. Nothing waits while holding it.
 struct State {
     transport: Transport,
+    sockets: Sockets,
     connections: HashMap<ConnectionHandle, Link>,
     /// Attempts the application has not decided on.
     incoming: VecDeque<TransportIncoming>,
@@ -64,8 +69,21 @@ struct State {
 /// The endpoint's side of a connection's task.
 struct Link {
     datagrams: mpsc::Sender<ConnectionEvent>,
-    answers: mpsc::UnboundedSender<ConnectionEvent>,
+    answers: mpsc::UnboundedSender<Answer>,
+    sockets: Held,
     connection: Arc<SharedConnection>,
+}
+
+impl State {
+    /// Has the endpoint's task see whether a socket can be closed. For when a
+    /// connection attempt was decided on, which kept its socket open.
+    fn check_sockets(&mut self) {
+        if self.sockets.has_retired()
+            && let Some(waker) = self.driver.take()
+        {
+            waker.wake();
+        }
+    }
 }
 
 impl Shared {
@@ -86,18 +104,23 @@ impl Shared {
         &self,
         state: &mut State,
         handle: ConnectionHandle,
-        connection: TransportConnection,
+        mut connection: TransportConnection,
         session_driver: Option<Box<dyn SessionDriver>>,
     ) -> Connecting {
         // For the timer: the caller may be on another runtime or on none.
         let _guard = self.runtime.enter();
         let (datagrams, received) = mpsc::channel(DATAGRAM_QUEUE);
         let (answers, answered) = mpsc::unbounded_channel();
+        let sockets = Links::new(&state.sockets);
+        if sockets.may_fragment() {
+            connection.disable_mtu_discovery();
+        }
+        let held = Held::new(&mut state.sockets, connection.local_socket());
         let driver = ConnectionDriver::new(
             connection,
             handle,
             self.clock,
-            self.socket.clone(),
+            sockets,
             Inbox {
                 datagrams: received,
                 answers: answered,
@@ -112,6 +135,7 @@ impl Shared {
             Link {
                 datagrams,
                 answers,
+                sockets: held,
                 connection,
             },
         );
@@ -122,23 +146,26 @@ impl Shared {
     /// Sends a datagram that belongs to no connection. If the socket is
     /// busy, it is dropped: the peer asks again, and nothing a stranger
     /// sends should make the endpoint keep state.
-    fn respond(&self, transmit: Option<Transmit>, buf: &[u8]) {
-        if let Some(transmit) = transmit {
-            let _ = self.socket.try_send(&transmit, buf);
+    fn respond(state: &State, transmit: Option<Transmit>, buf: &[u8]) {
+        if let Some(transmit) = transmit
+            && let Some(socket) = state.sockets.get(transmit.socket)
+        {
+            let _ = socket.try_send(&transmit, buf);
         }
     }
 
-    fn refuse(&self, state: &mut State, incoming: TransportIncoming) {
+    fn refuse(state: &mut State, incoming: TransportIncoming) {
         let mut buf = Vec::new();
         let transmit = state.transport.refuse(incoming, &mut buf);
-        self.respond(transmit, &buf);
+        Self::respond(state, transmit, &buf);
+        state.check_sockets();
     }
 
     /// Starts no connection from now on, and refuses the attempts that wait.
     fn stop_accepting(&self, state: &mut State) {
         state.closed = true;
         while let Some(incoming) = state.incoming.pop_front() {
-            self.refuse(state, incoming);
+            Self::refuse(state, incoming);
         }
         self.incoming.notify_waiters();
         if let Some(waker) = state.driver.take() {
@@ -165,11 +192,13 @@ impl Drop for Handle {
     }
 }
 
-/// A QUIC endpoint: one socket that carries any number of connections, as a
-/// client, a server or both.
+/// A QUIC endpoint: a socket that carries any number of connections, as a
+/// client, a server or both. It can move to another socket
+/// ([`rebind`](Self::rebind)), and a server can have more than one
+/// ([`EndpointBuilder::add_socket`]).
 ///
 /// Clones are handles to the same endpoint. When the last one is dropped, it
-/// accepts nothing more, and its socket closes after its last connection is
+/// accepts nothing more, and its sockets close after its last connection is
 /// gone; the connections go on until then.
 #[derive(Clone)]
 pub struct Endpoint(Handle);
@@ -180,6 +209,7 @@ impl Endpoint {
         EndpointBuilder {
             config,
             server: None,
+            sockets: Vec::new(),
             session_drivers: default_session_drivers(),
         }
     }
@@ -189,7 +219,7 @@ impl Endpoint {
     /// `server_name` is the name the server has to prove, not one to look up.
     pub fn connect(
         &self,
-        mut config: ClientConfig,
+        config: ClientConfig,
         remote: SocketAddr,
         server_name: &str,
     ) -> Result<Connecting, ConnectError> {
@@ -199,11 +229,10 @@ impl Endpoint {
         if state.closed {
             return Err(ConnectError::EndpointStopped);
         }
-        limit_mtu(&mut config.transport, &*shared.socket);
-        let now = shared.clock.now();
+        let (now, socket) = (shared.clock.now(), state.sockets.main());
         let (handle, connection) = state
             .transport
-            .connect(now, config, SocketId::default(), remote, server_name)
+            .connect(now, config, socket, remote, server_name)
             .map_err(ConnectError::Refused)?;
         Ok(shared.start(state, handle, connection, session_driver))
     }
@@ -269,9 +298,65 @@ impl Endpoint {
         }
     }
 
-    /// The address the socket is bound to.
+    /// Moves the endpoint to a new UDP socket bound to `addr`, for example
+    /// because the device changed to another network.
+    ///
+    /// Connections that this side started go on from the new socket (RFC 9000
+    /// §9), as soon as their handshake is confirmed. What the peer sent to the
+    /// old one before it learned of the move still arrives there. Connections
+    /// to a server that forbids moving, or that uses no connection IDs, stay on
+    /// the old socket. So do those that this side accepted, because the
+    /// address of a server must not change.
+    ///
+    /// New connections start and arrive at the new socket only. The old one
+    /// closes when no connection needs it, and until then its port is in use.
+    ///
+    /// Works outside a runtime too. If it fails, nothing changed.
+    pub fn rebind(&self, addr: SocketAddr) -> io::Result<()> {
+        let socket = {
+            let _guard = self.0.0.runtime.enter();
+            UdpSocket::bind(addr)?
+        };
+        self.rebind_to(Arc::new(socket))
+    }
+
+    /// Moves the endpoint to `socket`.
+    ///
+    /// Like [`rebind`](Self::rebind) otherwise. Fails only if the endpoint was
+    /// closed or has this very socket already.
+    pub fn rebind_to(&self, socket: Arc<dyn DatagramSocket>) -> io::Result<()> {
+        let state = &mut *self.0.0.lock();
+        if state.closed {
+            let error = ConnectError::EndpointStopped;
+            return Err(io::Error::new(io::ErrorKind::NotConnected, error));
+        }
+        if state.sockets.has(&socket) {
+            let reason = "the endpoint has this socket already";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
+        }
+        let link = Arc::downgrade(&socket);
+        let id = state.sockets.replace_main(socket);
+        for connection in state.connections.values_mut() {
+            connection.sockets.add(&mut state.sockets, id);
+            // Fails when the connection's task just ended.
+            let _ = connection.answers.send(Answer::Socket(id, link.clone()));
+        }
+        // It has to receive there.
+        if let Some(waker) = state.driver.take() {
+            waker.wake();
+        }
+        Ok(())
+    }
+
+    /// The address that the socket is bound to: the one the endpoint started
+    /// with or moved to last, not those
+    /// [added](EndpointBuilder::add_socket) to it.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0.0.socket.local_addr()
+        let state = self.0.0.lock();
+        match state.sockets.get(state.sockets.main()) {
+            Some(socket) => socket.local_addr(),
+            None => Err(io::ErrorKind::NotConnected.into()),
+        }
     }
 
     /// The number of connections, closed ones that still answer late packets
@@ -284,9 +369,9 @@ impl Endpoint {
 impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("Endpoint");
-        debug.field("socket", &self.0.0.socket);
         if let Ok(state) = self.0.0.state.try_lock() {
             debug
+                .field("sockets", &state.sockets)
                 .field("connections", &state.connections.len())
                 .field("incoming", &state.incoming.len())
                 .field("closed", &state.closed);
@@ -301,6 +386,7 @@ impl fmt::Debug for Endpoint {
 pub struct EndpointBuilder {
     config: EndpointConfig,
     server: Option<ServerConfig>,
+    sockets: Vec<Arc<dyn DatagramSocket>>,
     session_drivers: Option<SessionDrivers>,
 }
 
@@ -313,6 +399,23 @@ impl EndpointBuilder {
     /// system's clock.
     pub fn server(mut self, config: ServerConfig) -> Self {
         self.server = Some(config);
+        self
+    }
+
+    /// Receives at `socket` too, for the preferred address of a server (RFC
+    /// 9000 §9.6).
+    ///
+    /// A server names that address in
+    /// [`ServerConfig::preferred_address`]; the endpoint does not take it from
+    /// the socket, which may be bound to a wildcard address or be behind a
+    /// NAT. Clients move there after the handshake, and are answered from
+    /// there. A socket for each of IPv4 and IPv6 is possible.
+    ///
+    /// Clients can also connect at this socket. This side starts no
+    /// connections from it, and it stays when the endpoint
+    /// [moves](Endpoint::rebind).
+    pub fn add_socket(mut self, socket: Arc<dyn DatagramSocket>) -> Self {
+        self.sockets.push(socket);
         self
     }
 
@@ -354,7 +457,6 @@ impl EndpointBuilder {
         drop(tokio::time::sleep(Duration::ZERO));
         let clock = Clock::new();
         let server = self.server.map(|mut config| {
-            limit_mtu(&mut config.transport, &*socket);
             config.unix_time_of_origin = clock.unix_time_of_origin();
             Arc::new(config)
         });
@@ -362,13 +464,13 @@ impl EndpointBuilder {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 transport: Transport::new(Arc::new(self.config), server),
+                sockets: Sockets::new(socket, self.sockets),
                 connections: HashMap::new(),
                 incoming: VecDeque::new(),
                 closed: false,
                 driver: None,
             }),
             clock,
-            socket,
             runtime,
             session_drivers: self.session_drivers,
             outbox,
@@ -394,23 +496,16 @@ fn default_session_drivers() -> Option<SessionDrivers> {
     None
 }
 
-/// Keeps connections from looking for a larger datagram size on a socket
-/// whose datagrams may be fragmented: every size would seem to fit (RFC 9000
-/// §14).
-fn limit_mtu(config: &mut Arc<TransportConfig>, socket: &dyn DatagramSocket) {
-    if socket.may_fragment() && config.mtu_discovery.is_some() {
-        Arc::make_mut(config).mtu_discovery = None;
-    }
-}
-
 /// Accepts `incoming` for its handle.
 fn accept(shared: &Shared, incoming: TransportIncoming) -> Result<Connecting, ConnectionError> {
     let session_driver = shared.make_session_driver();
     let state = &mut *shared.lock();
     if state.closed {
-        shared.refuse(state, incoming);
+        Shared::refuse(state, incoming);
         return Err(ConnectionError::EndpointStopped);
     }
-    let (handle, connection) = state.transport.accept(incoming, shared.clock.now())?;
+    let accepted = state.transport.accept(incoming, shared.clock.now());
+    state.check_sockets();
+    let (handle, connection) = accepted?;
     Ok(shared.start(state, handle, connection, session_driver))
 }

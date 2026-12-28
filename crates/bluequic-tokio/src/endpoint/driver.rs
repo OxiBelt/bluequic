@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 use tokio::time::{Sleep, sleep};
 
 use super::{Shared, State};
-use crate::connection::Report;
-use crate::socket::{MAX_UDP_PAYLOAD, Received};
+use crate::connection::{Answer, Report, ReportKind};
+use crate::socket::{DatagramSocket, MAX_UDP_PAYLOAD, Received};
 
 /// The most receive operations and the most events handled before the task
 /// lets others run.
@@ -29,16 +29,24 @@ const FAILURE_PAUSE: Duration = Duration::from_millis(50);
 /// Receives datagrams and hands each to the connection it belongs to.
 ///
 /// Ends when no handle and no connection is left, after the endpoint was
-/// closed and its last connection is gone, or when the socket keeps failing.
+/// closed and its last connection is gone, or when a socket keeps failing that
+/// new connections need.
 pub(super) struct EndpointDriver {
     shared: Arc<Shared>,
     reports: mpsc::UnboundedReceiver<Report>,
+    receivers: Vec<Receiver>,
     buf: Vec<u8>,
+    /// For datagrams that answer without a connection.
+    response: Vec<u8>,
+}
+
+/// What the task keeps for each socket.
+struct Receiver {
+    id: SocketId,
+    socket: Arc<dyn DatagramSocket>,
     failures: u32,
     /// Receive again only after this.
     pause: Option<Pin<Box<Sleep>>>,
-    /// For datagrams that answer without a connection.
-    response: Vec<u8>,
 }
 
 impl EndpointDriver {
@@ -46,9 +54,8 @@ impl EndpointDriver {
         Self {
             shared,
             reports,
+            receivers: Vec::new(),
             buf: vec![0; MAX_UDP_PAYLOAD],
-            failures: 0,
-            pause: None,
             response: Vec::new(),
         }
     }
@@ -60,25 +67,83 @@ impl EndpointDriver {
             let Poll::Ready(Some((handle, event))) = self.reports.poll_recv(cx) else {
                 return false;
             };
-            let Some(event) = event else {
-                state.connections.remove(&handle);
-                if state.connections.is_empty() {
-                    self.shared.idle.notify_waiters();
+            let event = match event {
+                ReportKind::Event(event) => event,
+                ReportKind::Sockets(in_use) => {
+                    if let Some(link) = state.connections.get_mut(&handle) {
+                        link.sockets.on_report(&mut state.sockets, in_use);
+                    }
+                    continue;
                 }
-                continue;
+                ReportKind::Gone => {
+                    if let Some(mut link) = state.connections.remove(&handle) {
+                        link.sockets.release_all(&mut state.sockets);
+                    }
+                    if state.connections.is_empty() {
+                        self.shared.idle.notify_waiters();
+                    }
+                    continue;
+                }
             };
             if let Some(answer) = state.transport.handle_event(handle, event)
                 && let Some(link) = state.connections.get(&handle)
             {
                 // Fails when the connection's task just ended.
-                let _ = link.answers.send(answer);
+                let _ = link.answers.send(Answer::Transport(answer));
             }
         }
         true
     }
 
-    /// Receives datagrams. Returns whether more may be waiting.
+    /// Closes retired sockets that nothing needs, and brings
+    /// [`Self::receivers`] up to date.
+    fn update_receivers(&mut self, state: &mut State) {
+        let transport = &state.transport;
+        let sockets = &mut state.sockets;
+        sockets.close_unused(|id| transport.has_incoming_at(id));
+        self.receivers.retain(|r| sockets.get(r.id).is_some());
+        for (id, socket) in sockets.iter() {
+            if !self.receivers.iter().any(|receiver| receiver.id == id) {
+                self.receivers.push(Receiver {
+                    id,
+                    socket: socket.clone(),
+                    failures: 0,
+                    pause: None,
+                });
+            }
+        }
+    }
+
+    /// Receives datagrams at all sockets. Returns whether more may be waiting.
     fn receive(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        let mut more = false;
+        for receiver in &mut self.receivers {
+            match receiver.receive(&self.shared, &mut self.buf, &mut self.response, cx) {
+                Ok(received) => more |= received,
+                Err(error) => {
+                    let sockets = &mut self.shared.lock().sockets;
+                    if !sockets.is_retired(receiver.id) {
+                        return Err(error);
+                    }
+                    // Those who cannot move away run into their idle timeout.
+                    sockets.close(receiver.id);
+                    more = true;
+                }
+            }
+        }
+        Ok(more)
+    }
+}
+
+impl Receiver {
+    /// Receives datagrams. Returns whether more may be waiting.
+    fn receive(
+        &mut self,
+        shared: &Shared,
+        buf: &mut [u8],
+        response: &mut Vec<u8>,
+        cx: &mut Context<'_>,
+    ) -> io::Result<bool> {
         if let Some(pause) = &mut self.pause {
             if pause.as_mut().poll(cx).is_pending() {
                 return Ok(false);
@@ -86,7 +151,7 @@ impl EndpointDriver {
             self.pause = None;
         }
         for _ in 0..BUDGET {
-            let received = match self.shared.socket.poll_recv(cx, &mut self.buf) {
+            let received = match self.socket.poll_recv(cx, buf) {
                 Poll::Ready(Ok(received)) => received,
                 Poll::Ready(Err(error)) => {
                     self.failures += 1;
@@ -103,11 +168,11 @@ impl EndpointDriver {
                 }
             };
             self.failures = 0;
-            let datagrams = self.buf.get(..received.len).unwrap_or_default();
+            let datagrams = buf.get(..received.len).unwrap_or_default();
             // Per receive, so that handles get their turn.
-            let state = &mut *self.shared.lock();
+            let state = &mut *shared.lock();
             for datagram in datagrams.chunks(received.stride.max(1)) {
-                dispatch(&self.shared, state, &received, datagram, &mut self.response);
+                dispatch(shared, state, self.id, &received, datagram, response);
             }
         }
         Ok(true)
@@ -118,6 +183,7 @@ impl EndpointDriver {
 fn dispatch(
     shared: &Shared,
     state: &mut State,
+    socket: SocketId,
     received: &Received,
     datagram: &[u8],
     response: &mut Vec<u8>,
@@ -126,7 +192,7 @@ fn dispatch(
         shared.clock.now(),
         received.remote,
         LocalAddress {
-            socket: SocketId::default(),
+            socket,
             ip: received.local_ip,
         },
         received.ecn,
@@ -135,21 +201,23 @@ fn dispatch(
     );
     match event {
         Some(DatagramEvent::Connection(handle, event)) => {
-            if let Some(link) = state.connections.get(&handle) {
+            if let Some(link) = state.connections.get_mut(&handle) {
+                link.sockets.on_datagram(&mut state.sockets, socket);
                 // A full queue loses the datagram, as a congested network
                 // would. A closed one belongs to a task that just ended.
                 let _ = link.datagrams.try_send(event);
             }
         }
         Some(DatagramEvent::Incoming(incoming)) => {
-            if state.closed {
-                shared.refuse(state, incoming);
+            // At a retired socket, the endpoint only waits for the end.
+            if state.closed || state.sockets.is_retired(socket) {
+                Shared::refuse(state, incoming);
             } else {
                 state.incoming.push_back(incoming);
                 shared.incoming.notify_waiters();
             }
         }
-        Some(DatagramEvent::Response(transmit)) => shared.respond(Some(transmit), response),
+        Some(DatagramEvent::Response(transmit)) => Shared::respond(state, Some(transmit), response),
         None => {}
     }
 }
@@ -161,14 +229,18 @@ impl Future for EndpointDriver {
         let this = &mut *self;
         this.shared.lock().driver = Some(cx.waker().clone());
         let mut more = this.handle_events(cx);
+        let shared = this.shared.clone();
+        this.update_receivers(&mut shared.lock());
         match this.receive(cx) {
             Ok(received) => more |= received,
             // `drop` tells everyone.
             Err(_) => return Poll::Ready(()),
         }
         {
-            let state = this.shared.lock();
-            let unused = state.closed || this.shared.handles.load(Ordering::Acquire) == 0;
+            let state = &mut *shared.lock();
+            // What arrived may have been the last thing to wait for.
+            this.update_receivers(state);
+            let unused = state.closed || shared.handles.load(Ordering::Acquire) == 0;
             if unused && state.connections.is_empty() {
                 return Poll::Ready(());
             }

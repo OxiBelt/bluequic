@@ -5,19 +5,20 @@ use std::future::Future;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bluequic_core::{
-    Connection as Transport, ConnectionEvent, ConnectionHandle, EndpointEvent, Instant, Transmit,
-    VarInt,
+    Connection as Transport, ConnectionEvent, ConnectionHandle, EndpointEvent, Instant, SocketId,
+    Transmit, VarInt,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Sleep, sleep_until};
 
 use super::Shared;
 use crate::clock::Clock;
+use crate::endpoint::{InUse, Links};
 use crate::error::ConnectionError;
 use crate::session::SessionDriver;
 use crate::socket::{DatagramSocket, Writable};
@@ -37,9 +38,25 @@ const TIMER_GRANULARITY: Duration = Duration::from_millis(1);
 
 const FAR_FUTURE: Instant = Instant::from_origin(Duration::MAX);
 
-/// What a connection's task sends to the endpoint's task: an event, or
-/// `None`, once and last, when the task is gone.
-pub(crate) type Report = (ConnectionHandle, Option<EndpointEvent>);
+/// What a connection's task sends to the endpoint's task.
+pub(crate) type Report = (ConnectionHandle, ReportKind);
+
+#[derive(Debug)]
+pub(crate) enum ReportKind {
+    Event(EndpointEvent),
+    /// The sockets it uses changed.
+    Sockets(InUse),
+    /// Once and last: the task is gone.
+    Gone,
+}
+
+/// What the endpoint sends to a connection's task and must not get lost.
+#[derive(Debug)]
+pub(crate) enum Answer {
+    Transport(ConnectionEvent),
+    /// The endpoint moved to this socket.
+    Socket(SocketId, Weak<dyn DatagramSocket>),
+}
 
 /// What the endpoint's task sends to a connection's task.
 #[derive(Debug)]
@@ -47,9 +64,9 @@ pub(crate) struct Inbox {
     /// Received datagrams. Bounded: what does not fit is dropped, as a
     /// congested network would.
     pub(crate) datagrams: mpsc::Receiver<ConnectionEvent>,
-    /// Answers of the endpoint. Never dropped, and no more than the
-    /// connection asked for.
-    pub(crate) answers: mpsc::UnboundedReceiver<ConnectionEvent>,
+    /// Answers of the endpoint, no more than the connection asked for, and
+    /// its new sockets, as many as the application gives it.
+    pub(crate) answers: mpsc::UnboundedReceiver<Answer>,
 }
 
 /// Runs one connection until nothing is left of it.
@@ -60,7 +77,11 @@ pub(crate) struct ConnectionDriver {
     shared: Arc<Shared>,
     handle: ConnectionHandle,
     clock: Clock,
-    socket: Arc<dyn DatagramSocket>,
+    sockets: Links,
+    /// What the endpoint knows about the use of them.
+    in_use: InUse,
+    /// A client has yet to move to the last main socket.
+    wants_move: bool,
     inbox: Inbox,
     outbox: mpsc::UnboundedSender<Report>,
     session: Option<Box<dyn SessionDriver>>,
@@ -80,16 +101,21 @@ impl ConnectionDriver {
         transport: Transport,
         handle: ConnectionHandle,
         clock: Clock,
-        socket: Arc<dyn DatagramSocket>,
+        sockets: Links,
         inbox: Inbox,
         outbox: mpsc::UnboundedSender<Report>,
         session: Option<Box<dyn SessionDriver>>,
     ) -> Self {
         Self {
+            in_use: InUse {
+                current: transport.local_socket(),
+                last_heard: sockets.last_main(),
+            },
             shared: Shared::new(transport, clock),
             handle,
             clock,
-            socket,
+            sockets,
+            wants_move: false,
             inbox,
             outbox,
             session,
@@ -112,8 +138,15 @@ impl ConnectionDriver {
         let mut result = Ok(true);
         loop {
             match self.inbox.answers.poll_recv(cx) {
-                Poll::Ready(Some(answer)) => {
-                    state.transport.handle_event(self.clock.now(), answer);
+                Poll::Ready(Some(Answer::Transport(event))) => {
+                    state.transport.handle_event(self.clock.now(), event);
+                }
+                Poll::Ready(Some(Answer::Socket(id, socket))) => {
+                    self.sockets.add_main(id, socket);
+                    if self.sockets.may_fragment() {
+                        state.transport.disable_mtu_discovery();
+                    }
+                    self.wants_move = state.transport.side().is_client();
                 }
                 Poll::Ready(None) => return Err(ConnectionError::EndpointStopped),
                 Poll::Pending => break,
@@ -159,6 +192,34 @@ impl ConnectionDriver {
         }
     }
 
+    /// Has a client go on from the last main socket, if it can by now.
+    fn follow_endpoint(&mut self) {
+        if !self.wants_move {
+            return;
+        }
+        let state = &mut *self.shared.lock();
+        let (now, socket) = (self.clock.now(), self.sockets.last_main());
+        if state.transport.change_local_address(now, socket) {
+            self.wants_move = false;
+            // The old socket may never take it, and must not hold up the rest.
+            self.blocked = None;
+            self.shared.process_events(state);
+        }
+    }
+
+    /// Tells the endpoint which sockets are in use, if that changed.
+    fn report_sockets(&mut self) {
+        let in_use = InUse {
+            current: self.shared.lock().transport.local_socket(),
+            last_heard: self.sockets.last_main(),
+        };
+        if in_use != self.in_use {
+            self.in_use = in_use;
+            let report = ReportKind::Sockets(in_use);
+            let _ = self.outbox.send((self.handle, report));
+        }
+    }
+
     /// Sends what the transport has to send. Returns whether more may be
     /// left.
     fn transmit(&mut self, cx: &mut Context<'_>) -> bool {
@@ -170,8 +231,10 @@ impl ConnectionDriver {
                     Poll::Pending => return false,
                 },
                 None => {
-                    let batch = self.socket.max_segments().clamp(1, MAX_BATCH);
                     let state = &mut *self.shared.lock();
+                    let socket = self.sockets.get(state.transport.local_socket());
+                    let batch = socket.map_or(1, |socket| socket.max_segments());
+                    let batch = batch.clamp(1, MAX_BATCH);
                     let now = self.clock.now();
                     let transmit = state.transport.poll_transmit(now, &mut self.buf, batch);
                     self.shared.process_events(state);
@@ -181,9 +244,14 @@ impl ConnectionDriver {
                     }
                 }
             };
-            self.blocked = match self.socket.try_send(&transmit, &self.buf) {
+            let Some(socket) = self.sockets.get(transmit.socket) else {
+                // It was closed, and the datagram is lost.
+                self.blocked = None;
+                continue;
+            };
+            self.blocked = match socket.try_send(&transmit, &self.buf) {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    Some((transmit, self.socket.clone().writable()))
+                    Some((transmit, socket.writable()))
                 }
                 // Loss recovery deals with datagrams that did not go out,
                 // and the idle timeout with a path that is gone.
@@ -200,7 +268,7 @@ impl ConnectionDriver {
         while let Some(event) = state.transport.poll_endpoint_event() {
             self.drained |= event.is_drained();
             // `receive` notices when the endpoint is gone.
-            let _ = self.outbox.send((self.handle, Some(event)));
+            let _ = self.outbox.send((self.handle, ReportKind::Event(event)));
         }
         self.drained
     }
@@ -276,6 +344,9 @@ impl ConnectionDriver {
         self.run_timers();
         // After both, as either can start a server's handshake.
         self.drive_session(cx);
+        self.follow_endpoint();
+        // Before the peer can answer to another socket.
+        self.report_sockets();
         more |= self.transmit(cx);
         if self.notify_endpoint() {
             return Poll::Ready(());
@@ -303,7 +374,7 @@ impl Drop for ConnectionDriver {
         // end the process.
         let _ = catch_unwind(AssertUnwindSafe(|| self.drain()));
         self.shared.end(&mut self.shared.lock(), error);
-        let _ = self.outbox.send((self.handle, None));
+        let _ = self.outbox.send((self.handle, ReportKind::Gone));
     }
 }
 

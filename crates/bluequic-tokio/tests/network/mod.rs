@@ -10,6 +10,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -142,12 +143,21 @@ impl Network {
         (state.delivered, state.lost)
     }
 
+    /// Whether the socket that was created for this address still exists.
+    pub(crate) fn is_open(&self, addr: SocketAddr) -> bool {
+        let state = self.0.lock().unwrap();
+        let socket = state.sockets.get(&addr);
+        socket.is_some_and(|socket| !socket.is_closed())
+    }
+
     pub(crate) fn socket(&self, addr: SocketAddr) -> Arc<Socket> {
         let (sender, inbox) = mpsc::unbounded_channel();
         self.0.lock().unwrap().sockets.insert(addr, sender);
         Arc::new(Socket {
             network: self.clone(),
             addr: Mutex::new(addr),
+            broken: AtomicBool::new(false),
+            stuck: AtomicBool::new(false),
             receiving: Mutex::new(Receiving {
                 inbox,
                 waiting: BTreeMap::new(),
@@ -163,6 +173,10 @@ pub(crate) struct Socket {
     network: Network,
     /// What the network sees, which a NAT can change.
     addr: Mutex<SocketAddr>,
+    /// Fails, as with [`Conditions::broken`].
+    pub(crate) broken: AtomicBool,
+    /// Never takes a datagram.
+    pub(crate) stuck: AtomicBool,
     receiving: Mutex<Receiving>,
 }
 
@@ -190,8 +204,11 @@ impl DatagramSocket for Socket {
     fn try_send(&self, transmit: &Transmit, buf: &[u8]) -> io::Result<()> {
         let addr = *self.addr.lock().unwrap();
         let mut state = self.network.0.lock().unwrap();
-        if state.conditions.broken {
+        if state.conditions.broken || self.broken.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if self.stuck.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         let busy = state.conditions.busy;
         if state.chance(busy) {
@@ -205,13 +222,19 @@ impl DatagramSocket for Socket {
     }
 
     fn writable(self: Arc<Self>) -> Writable {
-        Box::pin(async {
+        Box::pin(async move {
+            if self.stuck.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
             sleep(Duration::from_millis(1)).await;
             Ok(())
         })
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<Received>> {
+        if self.broken.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
         let receiving = &mut *self.receiving.lock().unwrap();
         while let Poll::Ready(Some(datagram)) = receiving.inbox.poll_recv(cx) {
             receiving.count += 1;

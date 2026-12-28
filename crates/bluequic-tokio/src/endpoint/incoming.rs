@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use bluequic_core::Incoming as TransportIncoming;
 
-use super::Handle;
+use super::{Handle, Shared};
 use crate::connection::Connecting;
 use crate::error::ConnectionError;
 
@@ -80,11 +80,12 @@ impl Incoming {
     /// Refuses the client if [`may_retry`](Self::may_retry) is false.
     pub fn retry(mut self) {
         if let Some(attempt) = self.attempt.take() {
-            let shared = &self.endpoint.0;
             let mut buf = Vec::new();
-            let now = shared.clock.now();
-            let transmit = shared.lock().transport.retry(attempt, now, &mut buf);
-            shared.respond(transmit, &buf);
+            let now = self.endpoint.0.clock.now();
+            let state = &mut *self.endpoint.0.lock();
+            let transmit = state.transport.retry(attempt, now, &mut buf);
+            Shared::respond(state, transmit, &buf);
+            state.check_sockets();
         }
     }
 
@@ -92,7 +93,9 @@ impl Incoming {
     /// gives up.
     pub fn ignore(mut self) {
         if let Some(attempt) = self.attempt.take() {
-            self.endpoint.0.lock().transport.ignore(attempt);
+            let state = &mut *self.endpoint.0.lock();
+            state.transport.ignore(attempt);
+            state.check_sockets();
         }
     }
 }
@@ -100,8 +103,7 @@ impl Incoming {
 impl Drop for Incoming {
     fn drop(&mut self) {
         if let Some(attempt) = self.attempt.take() {
-            let shared = &self.endpoint.0;
-            shared.refuse(&mut shared.lock(), attempt);
+            Shared::refuse(&mut self.endpoint.0.lock(), attempt);
         }
     }
 }

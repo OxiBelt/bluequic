@@ -23,7 +23,7 @@ use crate::stream::{RecvStream, SendStream};
 
 mod driver;
 
-pub(crate) use driver::{ConnectionDriver, Inbox, Report};
+pub(crate) use driver::{Answer, ConnectionDriver, Inbox, Report, ReportKind};
 
 /// How many tokens for later connections wait for the application. A server
 /// can send any number; the newest are worth the most.
