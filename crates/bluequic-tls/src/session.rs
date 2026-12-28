@@ -200,9 +200,14 @@ impl TlsSession {
     }
 
     fn check_usable(&self) -> Result<(), TransportError> {
-        match &self.failed {
-            Some((error, _)) => Err(error.clone()),
-            None => Ok(()),
+        match (&self.failed, &self.tls) {
+            (Some((error, _)), _) => Err(error.clone()),
+            // The application's choice panicked, and the caller went on.
+            (None, Tls::Over) => Err(TransportError::new(
+                TransportErrorCode::INTERNAL_ERROR,
+                "TLS failed",
+            )),
+            (None, _) => Ok(()),
         }
     }
 

@@ -79,6 +79,9 @@ pub(crate) type Choose = dyn Fn(ClientHello<'_>) -> Answer + Send + Sync;
 /// must share neither `session_storage` nor `ticketer`: a client could get a
 /// ticket from the one that asks for less and use it with the other. Every
 /// browntls configuration that is built has its own, but a clone shares them.
+///
+/// So keep the configurations to choose from. One that is built for a single
+/// connection knows no tickets, and its clients never resume.
 #[derive(Clone)]
 pub struct ServerConfigChooser {
     initial: InitialSuite,
@@ -89,7 +92,8 @@ impl ServerConfigChooser {
     /// Chooses with `choose`, at once.
     ///
     /// `choose` runs while the connection processes the ClientHello and must
-    /// not block; see [`Self::new_async`] for a choice that has to wait.
+    /// not block; see [`Self::new_async`] for a choice that has to wait. If it
+    /// panics, the session has failed.
     ///
     /// Initial packets, which come before the choice, are protected with
     /// `provider`. Fails if it lacks TLS_AES_128_GCM_SHA256.
@@ -128,9 +132,14 @@ impl ServerConfigChooser {
     /// The endpoints of `bluequic-tokio` run the future in the connection's
     /// task. Without them, call [`TlsSession::poll_server_config`].
     ///
-    /// The transport acknowledges packets meanwhile. How long the future may
-    /// take is up to the application: a client that keeps sending keeps its
-    /// connection from timing out. The future is dropped with the session.
+    /// The transport acknowledges packets meanwhile. The future is dropped
+    /// with the session.
+    ///
+    /// One datagram is enough to start the future, and its source address can
+    /// be forged. If the choice is expensive, have clients prove their address
+    /// first (`Incoming::retry`). Nor does the transport limit how long it
+    /// takes, as a client that keeps sending keeps its connection from timing
+    /// out: give the future a timeout.
     pub fn new_async<F>(
         provider: &CryptoProvider,
         choose: impl Fn(ClientHello<'_>) -> F + Send + Sync + 'static,

@@ -172,6 +172,28 @@ fn a_server_can_refuse_a_client() {
     }
 }
 
+/// The transport must hear of it if its caller survives the panic.
+#[test]
+fn a_choice_that_panics_fails_the_session() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let (client_config, _) = configs();
+    let provider = native::default_provider();
+    let later = ServerConfigChooser::new_async(&provider, |_| async { panic!("a bug") });
+    for server_config in [chooser(|_| panic!("a bug")), later.unwrap()] {
+        let mut s = server(&server_config);
+        let hello = client(&client_config).take_output().0;
+        let choice = AssertUnwindSafe(|| s.read(&hello).and_then(|()| poll(&mut s)));
+        assert!(catch_unwind(choice).is_err());
+        assert_eq!(poll(&mut s), Ok(false));
+        let written = s.session.write_handshake(&mut Vec::new()).err();
+        let error = written.unwrap();
+        assert_eq!(error.code, TransportErrorCode::INTERNAL_ERROR);
+        let read = s.session.read_handshake(EncryptionLevel::Initial, b"x");
+        assert_eq!(read, Err(error));
+    }
+}
+
 /// The client has no more to say in Initial packets, and other levels have no
 /// keys. Both can be forged or a mistake, and both end the choice.
 #[test]

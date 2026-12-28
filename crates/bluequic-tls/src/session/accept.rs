@@ -90,7 +90,7 @@ impl TlsSession {
         if !self.is_choosing_config() {
             return Ok(false);
         }
-        // Taken out, so that nothing polls it again if it panics.
+        // Taken out, so that the session has failed if the choice panics.
         let Tls::Choosing(mut choosing) = mem::replace(&mut self.tls, Tls::Over) else {
             return Ok(false);
         };
@@ -113,10 +113,11 @@ impl TlsSession {
                 let error = violation("handshake data behind the ClientHello");
                 return Err(self.fail(error, None));
             }
-            // The application's choice panicked.
-            Tls::Running(_) | Tls::Over => {
-                let code = TransportErrorCode::INTERNAL_ERROR;
-                return Err(self.fail(TransportError::new(code, "TLS failed"), None));
+            // The caller checked that this is a session without a connection
+            // that can go on.
+            tls @ (Tls::Running(_) | Tls::Over) => {
+                self.tls = tls;
+                return self.check_usable();
             }
         };
         let accepted = match reading.acceptor.read_hs(data) {
