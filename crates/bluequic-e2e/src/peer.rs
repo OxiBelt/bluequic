@@ -184,7 +184,7 @@ fn report(role: &str, index: usize, connection: &Connection, handshake: Duration
         .number("handshake_ms", millis(handshake))
         .text("received", String::from_utf8_lossy(received));
     let event = connection.with_tls(|session| {
-        let tls = session.tls();
+        let tls = session.tls()?;
         let certificates = tls.peer_certificates().map_or(0, <[_]>::len);
         let mut event = event.number("peer_certificates", certificates as u64);
         if let Some(suite) = tls.negotiated_cipher_suite() {
@@ -196,9 +196,9 @@ fn report(role: &str, index: usize, connection: &Connection, handshake: Duration
         if let Some(status) = tls.peer_revocation_status() {
             event = event.text("revocation", format_args!("{status:?}"));
         }
-        event
+        Some(event)
     });
-    if let Some(event) = event {
+    if let Some(event) = event.flatten() {
         event.print();
     }
 }
