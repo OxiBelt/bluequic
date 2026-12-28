@@ -7,21 +7,27 @@ mod network;
 mod peers;
 
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bluequic_tokio::bluequic::crypto::Session;
 use bluequic_tokio::bluequic::{
     ClientConfig, ConnectionError as Lost, EndpointConfig, ServerConfig, TransportConfig,
     TransportError, VarInt,
 };
-use bluequic_tokio::tls::bluequic_tls::{Random, ResetKey, TokenKey};
+use bluequic_tokio::tls::bluequic_tls::{self, Random, ResetKey, ServerConfigChooser, TokenKey};
 use bluequic_tokio::{
     Connection, ConnectionError, Endpoint, EndpointBuilder, HandshakeCompleted, ReadError,
-    WriteError,
+    SessionDriver, WriteError,
 };
 use browntls::crypto::native;
-use browntls::{CertificateError, Error, HandshakeKind};
+use browntls::{AlertDescription, CertificateError, Error, HandshakeKind};
 use network::{Conditions, Network};
 use peers::*;
+use tokio::time::{Instant, sleep};
+
+/// Longer than a client waits before it sends again.
+const SLOW: Duration = Duration::from_secs(4);
 
 struct Peers {
     network: Network,
@@ -29,6 +35,8 @@ struct Peers {
     server: Endpoint,
     config: ClientConfig,
     server_config: ServerConfig,
+    /// The TLS part of `server_config`.
+    tls: bluequic_tls::ServerConfig,
 }
 
 fn endpoint_config(seed: u8) -> EndpointConfig {
@@ -46,6 +54,7 @@ fn peers(queries: u8, configure: impl FnOnce(EndpointBuilder) -> EndpointBuilder
     let network = Network::new(5, conditions);
     let (client, server) = common::configs(queries);
     let token_key = TokenKey::new(&native::default_provider(), &[3; 32]).unwrap();
+    let tls = server.clone();
     let server = ServerConfig::new(Arc::new(server), Arc::new(token_key));
     Peers {
         server: start_server(&network, server.clone()),
@@ -54,6 +63,7 @@ fn peers(queries: u8, configure: impl FnOnce(EndpointBuilder) -> EndpointBuilder
             .unwrap(),
         config: ClientConfig::new(Arc::new(client)),
         server_config: server,
+        tls,
         network,
     }
 }
@@ -141,7 +151,7 @@ async fn the_browntls_session_tells_what_was_negotiated() {
     let (client, server) = connect(&peers(0, |builder| builder)).await;
     let (client, server) = (client.unwrap(), server.unwrap());
     let certificates = |connection: &Connection| {
-        connection.with_tls(|session| session.tls().peer_certificates().map(<[_]>::len))
+        connection.with_tls(|session| session.tls()?.peer_certificates().map(<[_]>::len))
     };
     assert_eq!(certificates(&client), Some(Some(1)));
     assert_eq!(certificates(&server), Some(None));
@@ -215,21 +225,107 @@ async fn early_data_is_refused_after_a_limit_went_down() {
     assert_eq!(written, Err(WriteError::ZeroRttRejected));
     let read = early_recv.read(&mut [0; 1]).await;
     assert_eq!(read, Err(ReadError::ZeroRttRejected));
-    let kind = client.with_tls(|session| session.tls().handshake_kind());
+    let kind = client.with_tls(|session| session.tls()?.handshake_kind());
     assert_eq!(kind, Some(Some(HandshakeKind::Resumed)));
     exchange((client, server)).await;
+}
+
+impl Peers {
+    /// Has the server choose its TLS configuration, which takes a while.
+    /// `localhost` is the only name it knows.
+    fn choose_slowly(&mut self) {
+        let tls = self.tls.clone();
+        let chooser = ServerConfigChooser::new_async(&native::default_provider(), move |hello| {
+            let known = hello.server_name() == Some("localhost");
+            let choice = known.then(|| tls.clone());
+            async {
+                sleep(SLOW).await;
+                choice.ok_or(AlertDescription::UnrecognisedName)
+            }
+        });
+        self.server_config.crypto = Arc::new(chooser.unwrap());
+        self.server = start_server(&self.network, self.server_config.clone());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_can_take_time_to_choose_its_configuration() {
+    let mut peers = peers(0, |builder| builder);
+    peers.choose_slowly();
+    let start = Instant::now();
+    let (client, server) = connect(&peers).await;
+    assert!(start.elapsed() >= SLOW);
+    exchange((client.unwrap(), server.unwrap())).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_is_told_that_no_configuration_fits() {
+    let mut peers = peers(0, |builder| builder);
+    peers.choose_slowly();
+    let config = peers.config.clone();
+    let connecting = peers.client.connect(config, SERVER, "other.test");
+    let accepting = async {
+        let incoming = peers.server.accept().await.unwrap();
+        incoming.accept().unwrap().await
+    };
+    let (client, server) = tokio::join!(connecting.unwrap(), accepting);
+    let Err(ConnectionError::Lost(Lost::ClosedByPeer(told))) = client else {
+        panic!("{client:?}");
+    };
+    let expected = u8::from(AlertDescription::UnrecognisedName);
+    assert_eq!(told.code.alert(), Some(expected));
+    let Err(ConnectionError::Lost(Lost::Transport(error))) = server else {
+        panic!("{server:?}");
+    };
+    assert_eq!(error.code, told.code);
+}
+
+/// 0-RTT data arrives before there is a configuration that could accept it.
+#[tokio::test(start_paused = true)]
+async fn early_data_waits_for_the_choice() {
+    let mut peers = peers(0, |builder| builder);
+    peers.choose_slowly();
+    let (client, completed) = resume(&mut peers, TransportConfig::default()).await;
+    let start = Instant::now();
+    let mut send = client.open_uni().await.unwrap();
+    send.write_all(b"early").await.unwrap();
+    send.finish().unwrap();
+    let incoming = peers.server.accept().await.unwrap();
+    let (server, _) = incoming.accept().unwrap().into_early();
+    assert_eq!(zero_rtt_accepted(&server), None);
+    let mut recv = server.accept_uni().await.unwrap();
+    assert_eq!(read_all(&mut recv).await, b"early");
+    assert!(start.elapsed() >= SLOW && !server.is_connected());
+    completed.await.unwrap();
+    assert_eq!(zero_rtt_accepted(&client), Some(true));
+    assert_eq!(zero_rtt_accepted(&server), Some(true));
+}
+
+/// Knows nothing of the choice.
+struct Idle;
+
+impl SessionDriver for Idle {
+    fn poll(&mut self, _: &mut Context<'_>, _: &mut dyn Session) -> Poll<()> {
+        Poll::Pending
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_driver_need_not_know_of_the_choice() {
+    let mut peers = peers(0, |builder| builder);
+    peers.choose_slowly();
+    let builder = Endpoint::builder(endpoint_config(1)).server(peers.server_config.clone());
+    let builder = builder.session_driver(|| Idle);
+    peers.server = builder.start(peers.network.socket(SERVER)).unwrap();
+    let (client, server) = connect(&peers).await;
+    exchange((client.unwrap(), server.unwrap())).await;
 }
 
 #[cfg(feature = "ocsp")]
 #[tokio::test(start_paused = true)]
 async fn a_handshake_goes_on_once_status_queries_are_answered() {
-    use std::time::Duration;
-
     use bluequic_tokio::tls::revocation::{FetchLimits, RevocationAnswers, RevocationFetcher};
     use browntls::revocation::RevocationQuery;
-    use tokio::time::{Instant, sleep};
-
-    const SLOW: Duration = Duration::from_secs(4);
     let fetcher = RevocationFetcher::new(|_: RevocationQuery, _: FetchLimits| async {
         sleep(SLOW).await;
         Ok(common::GOOD.to_vec())

@@ -146,7 +146,12 @@ impl ConnectionDriver {
                 self.session = None;
                 return;
             }
-            if session.poll(cx, state.transport.session_mut()).is_pending() {
+            let waiting = state.transport.session_mut();
+            #[cfg(feature = "tls")]
+            let chosen = crate::tls::poll_server_config(cx, waiting).is_ready();
+            #[cfg(not(feature = "tls"))]
+            let chosen = false;
+            if !chosen && session.poll(cx, waiting).is_pending() {
                 return;
             }
             state.transport.resume_handshake(self.clock.now());

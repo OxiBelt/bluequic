@@ -144,7 +144,7 @@ fn every_suite_protects_a_connection_across_key_updates() {
 
         let (mut c, mut s) = connect(&client_config, &server_config);
         finish(&mut c, &mut s);
-        let negotiated = c.peer.session.tls().negotiated_cipher_suite();
+        let negotiated = c.peer.session.tls().unwrap().negotiated_cipher_suite();
         assert_eq!(negotiated.map(|suite| suite.suite()), Some(name));
 
         assert_eq!(exchange(&mut c, &mut s), 0);

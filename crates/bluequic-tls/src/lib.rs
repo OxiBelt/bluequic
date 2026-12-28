@@ -5,7 +5,8 @@
 //! module of `bluequic-tokio`.
 //!
 //! * [`ClientConfig`] and [`ServerConfig`] wrap a browntls configuration that
-//!   suits QUIC and start sessions.
+//!   suits QUIC and start sessions. [`ServerConfigChooser`] chooses a
+//!   [`ServerConfig`] for each connection by its ClientHello.
 //! * [`TlsSession`] is the handshake of one connection. The transport drives
 //!   it through [`Session`](bluequic_core::crypto::Session); downcast to it
 //!   to answer a certificate status query or to read what TLS negotiated.
@@ -25,6 +26,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod chooser;
 pub mod compress;
 mod config;
 mod early_data;
@@ -39,6 +41,7 @@ mod testing;
 pub use bluequic_core;
 pub use browntls;
 
+pub use crate::chooser::ServerConfigChooser;
 pub use crate::config::{ClientConfig, ServerConfig};
 pub use crate::endpoint::{Random, ResetKey, TokenKey};
 pub use crate::error::ConfigError;

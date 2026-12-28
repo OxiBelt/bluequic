@@ -130,6 +130,13 @@ packets, an application protocol, and a permitted 0-RTT limit.
 - **0-RTT.** A server stores its transport parameters with each ticket. It
   refuses 0-RTT if one went down that the client may have relied on (RFC 9000
   §7.4.1).
+- **Choice of the configuration.** With a `ServerConfigChooser` in place of
+  the `ServerConfig`, the application chooses one for each connection by its
+  ClientHello, or refuses the client with an alert. The choice is immediate or a
+  future. While a future runs, the session waits as it does for a certificate
+  status, and any further handshake data is a PROTOCOL_VIOLATION, because the
+  client has nothing to say before it has an answer. The transport parameters
+  are the server's own and do not depend on the choice.
 - **Tokens.** `ResetKey` and `TokenKey` derive from secrets of the application,
   which servers behind one address share. Every address validation token has a
   key of its own, from a random 256-bit salt.
@@ -221,7 +228,8 @@ lock that nobody holds while waiting.
   IDs.
 - **TLS.** A `SessionDriver` answers what a session waits for. With the `tls`
   feature the default one is `RevocationAnswers`, `Connection::with_tls` reads
-  what TLS negotiated, and a failure of TLS on this side is a
+  what TLS negotiated. The connection's task also runs the future of a
+  `ServerConfigChooser`, whatever the driver. A failure of TLS on this side is a
   `ConnectionError::Tls` with the browntls error. The peer gets only the alert.
 
 An endpoint keeps the socket it started with. It follows peers that move, but
@@ -290,4 +298,4 @@ contradiction.
 | Tokio endpoints, connections and streams | Implemented; tested on a simulated network and on loopback, there also by hand against quinn 0.11 |
 | Certificate status lookups (`ocsp`) | Implemented |
 | TLS failures and session data in `bluequic-tokio` | Implemented |
-| Choosing a server's TLS configuration by ClientHello | Not implemented |
+| Choosing a server's TLS configuration by ClientHello | Implemented; with Encrypted Client Hello the choice sees the outer ClientHello |
