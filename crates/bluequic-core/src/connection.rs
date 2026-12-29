@@ -801,10 +801,37 @@ impl Connection {
         self.streams.bytes_written(id)
     }
 
+    /// How many bytes [`Self::write`] would take now. Zero does not make a
+    /// [`StreamEvent::Writable`] follow; only a write that blocks does.
+    pub fn writable(&self, id: StreamId) -> Result<u64, WriteError> {
+        if self.is_closed() {
+            return Err(WriteError::Closed);
+        }
+        self.streams.writable(id)
+    }
+
     /// Sets the priority of a stream. Data of streams with a higher priority
     /// goes first. The default is zero.
     pub fn set_priority(&mut self, id: StreamId, priority: i32) -> Result<(), WriteError> {
         self.streams.set_priority(id, priority)
+    }
+
+    /// Sets whether a stream shares the bandwidth with others of the same
+    /// priority, which is the default.
+    ///
+    /// Streams that are not incremental go one after another, the lowest ID
+    /// first, while each of them has data to send. If there are incremental
+    /// ones of the same priority too, those still get their share. This is
+    /// what RFC 9218 §10 recommends for HTTP responses.
+    pub fn set_incremental(&mut self, id: StreamId, incremental: bool) -> Result<(), WriteError> {
+        self.streams.set_incremental(id, incremental)
+    }
+
+    /// How many streams of a kind the peer may have opened in total, by the
+    /// limit it was given: the ones it can use have a lower
+    /// [`index`](StreamId::index).
+    pub fn remote_stream_limit(&self, dir: Dir) -> u64 {
+        self.streams.remote_limit(dir)
     }
 }
 

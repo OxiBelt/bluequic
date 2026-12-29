@@ -91,7 +91,7 @@ impl Streams {
         send.data.write(data);
         self.data_written += data.len() as u64;
         self.buffered += data.len() as u64;
-        self.schedule(id);
+        self.schedule.insert(id, send);
         Ok(data.len())
     }
 
@@ -101,7 +101,7 @@ impl Streams {
         send.check_open()?;
         send.finish();
         self.waiting.remove(&id);
-        self.schedule(id);
+        self.schedule.insert(id, send);
         Ok(())
     }
 
@@ -143,9 +143,35 @@ impl Streams {
     /// with a higher one is sent first.
     pub(crate) fn set_priority(&mut self, id: StreamId, priority: i32) -> Result<(), WriteError> {
         let send = self.send.get_mut(&id).ok_or(WriteError::Closed)?;
-        unschedule(&mut self.schedule, id, send);
+        self.schedule.remove(id, send);
         send.priority = priority;
-        self.schedule(id);
+        self.schedule.insert(id, send);
         Ok(())
+    }
+
+    /// Sets whether a stream takes turns with others of its priority, which
+    /// is the default, or goes in the order of the stream IDs.
+    pub(crate) fn set_incremental(
+        &mut self,
+        id: StreamId,
+        incremental: bool,
+    ) -> Result<(), WriteError> {
+        let send = self.send.get_mut(&id).ok_or(WriteError::Closed)?;
+        self.schedule.remove(id, send);
+        send.incremental = incremental;
+        self.schedule.insert(id, send);
+        Ok(())
+    }
+
+    /// How many bytes [`Self::write`] would take now.
+    pub(crate) fn writable(&self, id: StreamId) -> Result<u64, WriteError> {
+        let send = self.send.get(&id).ok_or(WriteError::Closed)?;
+        send.check_open()?;
+        Ok(self.write_credit().min(send.credit()))
+    }
+
+    /// How many streams of a kind the peer may have opened in total.
+    pub(crate) fn remote_limit(&self, dir: Dir) -> u64 {
+        self.remote[dir as usize].max
     }
 }

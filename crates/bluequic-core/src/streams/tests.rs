@@ -391,6 +391,121 @@ fn higher_priorities_go_first_and_equal_ones_take_turns() {
     assert!(firsts.count() >= 3, "{order:?}");
 }
 
+/// Sends everything in small packets and returns which stream was in each.
+fn send_order(client: &mut Streams) -> Vec<u64> {
+    let mut order = Vec::new();
+    while client.has_pending() {
+        for frame in packet(client, 104).1 {
+            let SentFrame::Stream { id, .. } = frame else {
+                panic!("{frame:?}");
+            };
+            order.push(id.index());
+        }
+    }
+    order
+}
+
+#[test]
+fn streams_that_are_not_incremental_go_one_after_another() {
+    let (mut client, _) = pair();
+    let ids: Vec<_> = (0..3).map(|_| client.open(Dir::Uni).unwrap()).collect();
+    // The order of the IDs counts, not that of the writes.
+    for id in ids.iter().rev() {
+        client.set_incremental(*id, false).unwrap();
+        client.write(*id, &[0; 200]).unwrap();
+    }
+    assert_eq!(send_order(&mut client), [0, 0, 0, 1, 1, 1, 2, 2, 2]);
+
+    // A stream without data holds up no other.
+    client.write(ids[1], &[0; 50]).unwrap();
+    assert_eq!(send_order(&mut client), [1]);
+    client.write(ids[2], &[0; 300]).unwrap();
+    client.set_priority(ids[2], -1).unwrap();
+    client.write(ids[1], &[0; 200]).unwrap();
+    client.set_incremental(ids[1], true).unwrap();
+    client.set_incremental(ids[1], false).unwrap();
+    assert_eq!(send_order(&mut client), [1, 1, 1, 2, 2, 2, 2]);
+}
+
+#[test]
+fn incremental_streams_keep_their_share_next_to_others() {
+    let (mut client, _) = pair();
+    let ids: Vec<_> = (0..4).map(|_| client.open(Dir::Uni).unwrap()).collect();
+    for id in &ids {
+        client.write(*id, &[0; 200]).unwrap();
+    }
+    client.set_incremental(ids[0], false).unwrap();
+    client.set_incremental(ids[1], false).unwrap();
+    let order = send_order(&mut client);
+    let position = |index, nth| {
+        let mut of = order.iter().enumerate().filter(|(_, id)| **id == index);
+        of.nth(nth).unwrap().0
+    };
+    // The first two in their order, while the last two take turns.
+    assert!(position(0, 2) < position(1, 0), "{order:?}");
+    assert!(position(2, 0) < position(0, 2), "{order:?}");
+    assert!(position(3, 0) < position(0, 2), "{order:?}");
+    assert!(position(2, 1) < position(3, 2), "{order:?}");
+    assert!(position(3, 1) < position(2, 2), "{order:?}");
+}
+
+/// A reset with partial delivery keeps the place of its stream until the part
+/// that it promises was sent.
+#[test]
+fn a_partial_reset_keeps_the_order() {
+    let (mut client, mut server) = pair();
+    let ids: Vec<_> = (0..3).map(|_| client.open(Dir::Uni).unwrap()).collect();
+    for id in &ids {
+        client.set_incremental(*id, false).unwrap();
+        client.write(*id, &[0; 200]).unwrap();
+    }
+    client.reset_at(ids[0], CODE, 150).unwrap();
+    client.reset_at(ids[1], CODE, 0).unwrap();
+    let mut out = Vec::new();
+    client.write_control_frames(&mut out, 2000, &mut Vec::new());
+    receive(&mut server, &out);
+    assert_eq!(client.writable(ids[0]), Err(WriteError::Closed));
+    assert_eq!(send_order(&mut client), [0, 0, 2, 2, 2]);
+    assert!(client.schedule.is_empty());
+}
+
+/// Datagrams of the application go between priorities, whatever the order of
+/// the streams in them.
+#[test]
+fn only_streams_above_a_priority_are_sent_if_asked() {
+    let (mut client, _) = pair();
+    let ids: Vec<_> = (0..3).map(|_| client.open(Dir::Uni).unwrap()).collect();
+    for (id, priority) in ids.iter().zip([1, 2, 2]).rev() {
+        client.set_incremental(*id, false).unwrap();
+        client.set_priority(*id, priority).unwrap();
+        client.write(*id, &[0; 50]).unwrap();
+    }
+    for (above, expected) in [(2, &[][..]), (1, &[1, 2]), (1, &[]), (0, &[0])] {
+        let mut sent = Vec::new();
+        client.write_data(&mut Vec::new(), 2000, Some(above), &mut sent);
+        let order = sent.iter().map(|frame| match frame {
+            SentFrame::Stream { id, .. } => id.index(),
+            _ => panic!("{frame:?}"),
+        });
+        assert!(order.eq(expected.iter().copied()), "{sent:?}");
+    }
+}
+
+#[test]
+fn the_writable_size_is_what_a_write_takes() {
+    let (mut client, _) = pair();
+    let ids: Vec<_> = (0..3).map(|_| client.open(Dir::Uni).unwrap()).collect();
+    for (id, takes) in ids.iter().zip([1000, 1000, 500]) {
+        assert_eq!(client.writable(*id), Ok(takes));
+        assert_eq!(client.write(*id, &[0; 2000]), Ok(takes as usize));
+        assert_eq!(client.writable(*id), Ok(0));
+    }
+    client.finish(ids[0]).unwrap();
+    assert_eq!(client.writable(ids[0]), Err(WriteError::Closed));
+    let unknown = id(Side::Client, Dir::Uni, 3);
+    assert_eq!(client.writable(unknown), Err(WriteError::Closed));
+}
+
 mod partial;
 
 /// Both sides send on several streams while packets are lost, duplicated and

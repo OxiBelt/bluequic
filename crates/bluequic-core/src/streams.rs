@@ -2,7 +2,6 @@
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
-use core::cmp::Reverse;
 
 use crate::codec::VarInt;
 use crate::error::{TransportError, TransportErrorCode};
@@ -13,6 +12,7 @@ use crate::types::{Dir, Side, StreamId};
 mod api;
 mod assembler;
 mod recv;
+mod schedule;
 mod send;
 mod send_buffer;
 mod transmit;
@@ -20,6 +20,7 @@ mod transmit;
 pub(crate) use assembler::Assembler;
 pub use recv::ReadError;
 use recv::{Received, Recv};
+use schedule::Schedule;
 use send::Send;
 pub use send::{ResetAtError, WriteError};
 pub(crate) use send_buffer::SendBuffer;
@@ -140,10 +141,7 @@ pub(crate) struct Streams {
     data_released: u64,
     max_data_pending: bool,
 
-    /// Streams with data to send: the highest priority first, then the one
-    /// that waits longest.
-    schedule: BTreeSet<(Reverse<i32>, u64, StreamId)>,
-    next_turn: u64,
+    schedule: Schedule,
     /// Streams with a frame other than STREAM to send.
     control: BTreeSet<StreamId>,
     events: VecDeque<StreamEvent>,
@@ -187,8 +185,7 @@ impl Streams {
             data_received: 0,
             data_released: 0,
             max_data_pending: false,
-            schedule: BTreeSet::new(),
-            next_turn: 0,
+            schedule: Schedule::default(),
             control: BTreeSet::new(),
             events: VecDeque::new(),
         }
@@ -425,7 +422,7 @@ impl Streams {
         if let Some(send) = self.send.get_mut(&id)
             && !send.has_pending_data()
         {
-            unschedule(&mut self.schedule, id, send);
+            self.schedule.remove(id, send);
         }
         self.control.insert(id);
         self.waiting.remove(&id);
@@ -479,7 +476,7 @@ impl Streams {
 
     fn remove_send(&mut self, id: StreamId) {
         if let Some(mut send) = self.send.remove(&id) {
-            unschedule(&mut self.schedule, id, &mut send);
+            self.schedule.remove(id, &mut send);
             self.waiting.remove(&id);
             self.on_part_removed(id);
         }
@@ -510,17 +507,6 @@ impl Streams {
             remote.max = max;
             remote.max_pending = true;
         }
-    }
-}
-
-/// Takes a stream out of the schedule.
-fn unschedule(
-    schedule: &mut BTreeSet<(Reverse<i32>, u64, StreamId)>,
-    id: StreamId,
-    send: &mut Send,
-) {
-    if let Some(turn) = send.turn.take() {
-        schedule.remove(&(Reverse(send.priority), turn, id));
     }
 }
 
