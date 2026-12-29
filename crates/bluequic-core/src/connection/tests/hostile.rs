@@ -233,7 +233,7 @@ fn a_small_budget_leaves_no_timer_due() {
                 local: LocalAddress::default(),
                 ecn: None,
                 #[cfg(feature = "receive-timestamps")]
-                received_at: None,
+                received_at: now,
                 data,
             };
             server.on_datagram(now, datagram);

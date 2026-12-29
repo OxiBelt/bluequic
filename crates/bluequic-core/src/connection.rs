@@ -113,10 +113,9 @@ pub(crate) struct Datagram {
     pub(crate) remote: SocketAddr,
     pub(crate) local: LocalAddress,
     pub(crate) ecn: Option<EcnCodepoint>,
-    /// When it arrived, if that is known better than from the call that
-    /// brought it.
+    /// When it arrived.
     #[cfg(feature = "receive-timestamps")]
-    pub(crate) received_at: Option<Instant>,
+    pub(crate) received_at: Instant,
     pub(crate) data: Vec<u8>,
 }
 
@@ -302,9 +301,11 @@ pub struct Connection {
     endpoint_events: VecDeque<ToEndpoint>,
     #[cfg(feature = "ack-frequency")]
     ack_frequency: crate::ack_frequency::AckFrequencyState,
-    /// What the peer told and the application did not ask for yet.
     #[cfg(feature = "receive-timestamps")]
-    receive_timestamps: VecDeque<crate::receive_timestamps::ReceiveTimestamp>,
+    receive_timestamps: crate::receive_timestamps::TimestampReader,
+    /// The time from which the timestamps for the peer count.
+    #[cfg(feature = "receive-timestamps")]
+    timestamp_basis: Instant,
 }
 
 /// A packet whose keys may still come.
@@ -314,6 +315,8 @@ struct Undecryptable {
     ecn: Option<EcnCodepoint>,
     datagram_len: usize,
     since: Instant,
+    #[cfg(feature = "receive-timestamps")]
+    received_at: Instant,
     packet: Vec<u8>,
 }
 
@@ -407,7 +410,9 @@ impl Connection {
             #[cfg(feature = "ack-frequency")]
             ack_frequency: Default::default(),
             #[cfg(feature = "receive-timestamps")]
-            receive_timestamps: VecDeque::new(),
+            receive_timestamps: Default::default(),
+            #[cfg(feature = "receive-timestamps")]
+            timestamp_basis: now,
         };
         let random = connection.random_u64()?;
         connection.path.spin = random & 1 == 1;

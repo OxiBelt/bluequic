@@ -21,6 +21,10 @@ impl Connection {
             return false;
         };
         self.waiting = Some(datagrams.collect());
+        #[cfg(feature = "receive-timestamps")]
+        {
+            self.timestamp_basis = self.timestamp_basis.min(first.received_at);
+        }
         self.on_datagram(now, first)
     }
 

@@ -241,7 +241,7 @@ impl Endpoint {
             local,
             ecn,
             #[cfg(feature = "receive-timestamps")]
-            received_at: None,
+            received_at: now,
             data: datagram.to_vec(),
         };
         let header = InvariantHeader::parse(datagram).ok()?;

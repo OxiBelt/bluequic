@@ -5,6 +5,8 @@ use core::time::Duration;
 
 use super::Space;
 use crate::datagram::EcnCodepoint;
+#[cfg(feature = "receive-timestamps")]
+use crate::frame::write_ack_with_timestamps;
 use crate::frame::{EcnCounts, SentFrame, write_ack};
 use crate::range_set::RangeSet;
 use crate::time::Instant;
@@ -53,6 +55,9 @@ pub(crate) struct Arrival {
     pub(crate) ecn: Option<EcnCodepoint>,
     /// Whether the peer asked to acknowledge it at once.
     pub(crate) immediate: bool,
+    /// What to tell a peer that asks when it arrived.
+    #[cfg(feature = "receive-timestamps")]
+    pub(crate) timestamp: Instant,
 }
 
 /// The packets received in one packet number space.
@@ -77,6 +82,9 @@ pub(crate) struct ReceivedPackets {
     reported: Option<(u64, Instant)>,
     /// When to send an ACK frame at the latest.
     deadline: Option<Instant>,
+    /// What the peer should know of the times when packets arrived.
+    #[cfg(feature = "receive-timestamps")]
+    pub(crate) reporter: Option<crate::receive_timestamps::Reporter>,
 }
 
 impl ReceivedPackets {
@@ -106,6 +114,10 @@ impl ReceivedPackets {
             && let Some(range) = self.numbers.pop_first()
         {
             self.floor = self.floor.max(range.end);
+            #[cfg(feature = "receive-timestamps")]
+            if let Some(reporter) = &mut self.reporter {
+                reporter.forget(&range);
+            }
         }
         if self.largest.is_none_or(|(largest, _)| largest < number) {
             self.largest = Some((number, received));
@@ -123,6 +135,13 @@ impl ReceivedPackets {
             return;
         }
         self.is_marked = is_marked;
+        // The peer may not remember other packets.
+        #[cfg(feature = "receive-timestamps")]
+        if self.numbers.contains(number)
+            && let Some(reporter) = &mut self.reporter
+        {
+            reporter.on_received(number, arrival.timestamp);
+        }
 
         let is_first = self.unacknowledged == 0;
         self.unacknowledged += 1;
@@ -209,7 +228,9 @@ impl ReceivedPackets {
         let all = self.numbers.range_count();
         let mut count = all;
         while count > 0 {
-            write_ack(out, self.numbers.descending().take(count), delay, ecn);
+            if count < all || !self.write_timestamps(out, limit, delay, ecn) {
+                write_ack(out, self.numbers.descending().take(count), delay, ecn);
+            }
             if out.len() <= limit {
                 self.on_reported();
                 self.reported = Some((largest, now));
@@ -223,6 +244,34 @@ impl ReceivedPackets {
             out.truncate(start);
             count /= 2;
         }
+    }
+
+    /// Writes an ACK frame with timestamps instead of a usual one, if there are
+    /// any and it has room for at least one. The peer gets all ranges, so each
+    /// packet with a timestamp was acknowledged now or before.
+    #[cfg(feature = "receive-timestamps")]
+    fn write_timestamps(
+        &mut self,
+        out: &mut Vec<u8>,
+        limit: usize,
+        delay: u64,
+        ecn: Option<EcnCounts>,
+    ) -> bool {
+        let Some(reporter) = &mut self.reporter else {
+            return false;
+        };
+        // One byte must stay for a PING frame.
+        let limit = limit.saturating_sub(1);
+        let (ranges, times) = (self.numbers.descending(), reporter.pending());
+        let count = write_ack_with_timestamps(out, limit, ranges, delay, ecn, times);
+        reporter.on_written(count);
+        count > 0
+    }
+
+    #[cfg(not(feature = "receive-timestamps"))]
+    #[allow(clippy::unused_self, reason = "without the extension there are none")]
+    fn write_timestamps(&self, _: &[u8], _: usize, _: u64, _: Option<EcnCounts>) -> bool {
+        false
     }
 
     fn on_reported(&mut self) {
@@ -264,6 +313,8 @@ mod tests {
             ack_eliciting: true,
             ecn: None,
             immediate: false,
+            #[cfg(feature = "receive-timestamps")]
+            timestamp: at(ms),
         }
     }
 

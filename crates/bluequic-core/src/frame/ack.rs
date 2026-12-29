@@ -25,6 +25,9 @@ pub(crate) struct Ack<'a> {
     /// The Gap and ACK Range Length pairs.
     ranges: &'a [u8],
     pub(crate) ecn: Option<EcnCounts>,
+    /// Those of an ACK_RECEIVE_TIMESTAMPS frame.
+    #[cfg(feature = "receive-timestamps")]
+    pub(crate) timestamps: Option<super::Timestamps<'a>>,
 }
 
 /// A packet number would be negative.
@@ -46,6 +49,8 @@ impl<'a> Ack<'a> {
             first_range,
             ranges,
             ecn,
+            #[cfg(feature = "receive-timestamps")]
+            timestamps: None,
         };
         let mut smallest = largest
             .checked_sub(first_range)
@@ -91,6 +96,18 @@ impl fmt::Debug for Ack<'_> {
 /// `delay` is the encoded ACK Delay.
 pub(crate) fn write_ack(
     out: &mut Vec<u8>,
+    ranges: impl ExactSizeIterator<Item = RangeInclusive<u64>>,
+    delay: u64,
+    ecn: Option<EcnCounts>,
+) {
+    let ty = if ecn.is_some() { ty::ACK_ECN } else { ty::ACK };
+    write_ack_as(out, ty, ranges, delay, ecn);
+}
+
+/// Appends an ACK frame whose type is `ty`.
+pub(super) fn write_ack_as(
+    out: &mut Vec<u8>,
+    ty: u64,
     mut ranges: impl ExactSizeIterator<Item = RangeInclusive<u64>>,
     delay: u64,
     ecn: Option<EcnCounts>,
@@ -98,7 +115,6 @@ pub(crate) fn write_ack(
     let Some(first) = ranges.next() else {
         return;
     };
-    let ty = if ecn.is_some() { ty::ACK_ECN } else { ty::ACK };
     let more = ranges.len() as u64;
     let first_len = first.end() - first.start();
     put_fields(out, ty, &[*first.end(), delay, more, first_len]);

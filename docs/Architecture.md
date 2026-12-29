@@ -274,6 +274,27 @@ draft leaves open:
 | Many gaps | 32 new ranges are acknowledged at once, so that hardly any is forgotten before it was reported. This holds without the extension too. |
 | `max_ack_delay` in the PTO | The longest that the peer may use at the moment. It is never left out. |
 
+### When packets arrived
+
+With the `receive-timestamps` feature, an endpoint can ask its peer when each
+packet arrived (draft-ietf-quic-receive-ts-04), for example to estimate the
+available bandwidth. It asks if `TransportConfig::receive_timestamps` is set, and
+gives the answers through `Connection::poll_receive_timestamp`. It answers a peer
+that asks unless `TransportConfig::report_receive_timestamps` is off. What the
+draft leaves open:
+
+| Subject | Decision |
+|---|---|
+| Which packets | Ack-eliciting ones only, because a sender need not remember others. |
+| Which frames | Those that acknowledge anyway, if they have room for all ranges. No packet is sent just for timestamps, and each one is sent once: if the frame is lost, so are they. |
+| Too many timestamps | The newest ones go first. At most 256 wait for the next frame. |
+| Basis | When the connection was created, or its first datagram arrived. Timestamps are one unit of the exponent later than they should, which keeps them above the basis and changes no difference. |
+| Time of arrival | What the I/O layer tells with `ConnectionEvent::set_received_at`, otherwise the time of the call. A packet from before the basis has no timestamp. |
+| Plausibility (§7.3 of the draft) | Each timestamp is compared with an earlier one, for up to 10 seconds with the same. Allowed are 1 ms, one unit of the exponent, and a drift of the clocks of 0.1 %. One that fails is dropped, and those after it are compared with it, so that a clock that jumped costs one timestamp. |
+| Memory | The last 1024 acknowledged packets wait for their timestamps, and 1024 timestamps for the application. |
+
+Congestion control does not use the timestamps.
+
 ## The Tokio I/O layer
 
 An `Endpoint` binds a socket and has a task that receives for all of its
@@ -417,7 +438,7 @@ contradiction.
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |
-| Receive Timestamps (draft-ietf-quic-receive-ts-04) | Public interface and transport parameters; no connection offers or uses it yet |
+| Receive Timestamps (draft-ietf-quic-receive-ts-04) | Implemented; tested on a simulated network between bluequic endpoints only |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |
 | Congestion control and datagram size with Tokio's timers and sockets | Implemented; tested on a simulated network, and by hand between Linux network namespaces with a small MTU and a slow link |

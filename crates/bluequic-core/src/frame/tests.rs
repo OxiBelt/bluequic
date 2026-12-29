@@ -320,6 +320,10 @@ fn frames_are_limited_to_their_packet_types() {
         ty::IMMEDIATE_ACK,
         #[cfg(feature = "ack-frequency")]
         ty::ACK_FREQUENCY,
+        #[cfg(feature = "receive-timestamps")]
+        ty::ACK_RECEIVE_TIMESTAMPS,
+        #[cfg(feature = "receive-timestamps")]
+        ty::ACK_RECEIVE_TIMESTAMPS_ECN,
     ];
     for ty in one_rtt_only {
         assert_eq!(
