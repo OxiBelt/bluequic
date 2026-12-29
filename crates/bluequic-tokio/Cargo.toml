@@ -15,6 +15,11 @@ tls = ["dep:bluequic-tls"]
 # Fetch certificate status (OCSP) responses for handshakes that wait for one,
 # through an HTTP callback of the application (`tls::revocation`).
 ocsp = ["tls", "dep:browntls", "browntls/ocsp"]
+# Extended Key Update: wait for new keys (`Connection::keys_updated`).
+extended-key-update = [
+  "bluequic-core/extended-key-update",
+  "bluequic-tls?/extended-key-update",
+]
 
 [dependencies]
 bluequic-core = { workspace = true, features = ["std"] }
@@ -41,6 +46,14 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 # as well.
 socket2 = "0.6.7"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "test-util"] }
+
+[[test]]
+name = "extended_key_update"
+required-features = ["extended-key-update"]
+
+[[test]]
+name = "tls_extended_key_update"
+required-features = ["extended-key-update", "tls"]
 
 [[test]]
 name = "revocation"

@@ -55,7 +55,7 @@ to the facade in the change that adds it to one of those crates;
 | `logging` (default) | `bluequic-tls` | Log messages of browntls |
 | `key-log` | `bluequic-tls` | Session secrets for diagnostics; not for production |
 | `zlib`, `brotli`, `zstd` | `bluequic-tls` | Certificate compression with titanium-press (`bluequic::tls::compress`) |
-| `extended-key-update` | `bluequic-core`, `bluequic-tls` | [Extended Key Update](#extended-key-update), for browntls configurations that ask for it |
+| `extended-key-update` | all | [Extended Key Update](#extended-key-update), for browntls configurations that ask for it |
 | `testing` | `bluequic-core` only | The session without security; the facade does not offer it |
 
 `tls` is a default because QUIC cannot run without a cryptographic handshake
@@ -281,6 +281,11 @@ lock that nobody holds while waiting.
   what TLS negotiated. The connection's task also runs the future of a
   `ServerConfigChooser`, whatever the driver. A failure of TLS on this side is a
   `ConnectionError::Tls` with the browntls error. The peer gets only the alert.
+- **Extended Key Update.** The transport decides and times everything, so the
+  I/O layer has no task or timer for it. `Connection::keys_updated` takes the
+  generation that the application knows and waits for a later one, so none is
+  missed between two calls. The key exchange is computed in the connection's
+  task or in the call of `update_keys`, under the lock of the connection.
 
 An endpoint follows peers that move, and has sockets of three kinds:
 
@@ -360,7 +365,7 @@ contradiction.
 | Streams, flow control, connection IDs | Implemented |
 | Loss detection, NewReno, pacing, ECN validation, ACK generation | Implemented |
 | Packet protection state (`PacketProtection`) | Implemented |
-| Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network. browntls uses provisional code points; not tested with another implementation |
+| Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, MTU discovery, stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
