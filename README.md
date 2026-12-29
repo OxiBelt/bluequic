@@ -37,6 +37,7 @@ regression tests.
 - [Repository guidelines](AGENTS.md)
 - [Contributor workflow and checks](CONTRIBUTING.md)
 - [Architecture and status](docs/Architecture.md)
+- [Using QUIC through bluequic](docs/Applicability.md)
 - [Roadmap and deferred design](docs/Roadmap.md)
 - [Maintenance and release prerequisites](docs/Maintenance.md)
 - [Security policy](SECURITY.md)
