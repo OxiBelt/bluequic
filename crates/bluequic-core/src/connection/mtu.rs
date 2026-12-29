@@ -97,6 +97,28 @@ impl Mtu {
         self.in_flight = Some(size);
     }
 
+    /// Learns that datagrams of `size` bytes cannot leave this host. Returns
+    /// whether the size changed.
+    pub(super) fn on_too_large(&mut self, size: u16) -> bool {
+        // Nothing helps a path that is too small for QUIC.
+        if size <= MIN_MTU || size > self.upper {
+            return false;
+        }
+        self.upper = size - 1;
+        self.lost = 0;
+        if self.in_flight == Some(size) {
+            self.in_flight = None;
+        }
+        if self.current < size {
+            return false;
+        }
+        // The interface got smaller, or the route has another one.
+        self.current = MIN_MTU;
+        self.suspicious_losses = 0;
+        self.search_at = None;
+        true
+    }
+
     /// Learns from acknowledged and lost packets. Returns whether the size
     /// changed.
     pub(super) fn on_outcome(&mut self, outcome: &Outcome, now: Instant) -> bool {
@@ -105,7 +127,9 @@ impl Mtu {
             self.current = self.current.max(size).min(self.max);
             self.in_flight = None;
             self.lost = 0;
-        } else if let Some(size) = outcome.lost_probe.filter(|_| self.in_flight.is_some()) {
+        } else if let Some(size) = outcome.lost_probe
+            && self.in_flight == Some(size)
+        {
             self.in_flight = None;
             self.lost += 1;
             if self.lost == MAX_PROBES {
@@ -185,6 +209,30 @@ mod tests {
         mtu = Mtu::new(Some(100));
         mtu.set_peer_max(1 << 40);
         assert_eq!((mtu.next_probe(now()), mtu.current()), (None, 1200));
+    }
+
+    #[test]
+    fn a_refused_size_is_not_tried_again_soon() {
+        let mut mtu = Mtu::new(Some(9000));
+        assert_eq!(mtu.next_probe(now()), Some(9000));
+        mtu.on_probe_sent(9000);
+        assert!(!mtu.on_too_large(9000));
+        // The loss of the packet, which never left, says nothing new.
+        mtu.on_probe_sent(mtu.clone().next_probe(now()).unwrap_or_default());
+        let lost = Outcome {
+            lost_probe: Some(9000),
+            ..Outcome::default()
+        };
+        assert!(!mtu.on_outcome(&lost, now()));
+        assert_eq!((mtu.upper, mtu.lost, mtu.in_flight), (8999, 0, Some(5100)));
+
+        let mut mtu = Mtu::new(Some(1452));
+        search(&mut mtu, 1452, now());
+        assert!(mtu.on_too_large(1452), "the interface got smaller");
+        assert_eq!(mtu.current(), 1200);
+        search(&mut mtu, 1400, now());
+        assert!((1381..=1400).contains(&mtu.current()));
+        assert!(!mtu.on_too_large(1200) && !mtu.on_too_large(1500));
     }
 
     #[test]

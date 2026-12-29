@@ -180,6 +180,58 @@ fn a_shrinking_path_does_not_stop_the_data() {
     assert_eq!(network.server.conn().max_datagram_size(), 1200);
 }
 
+/// The system refuses datagrams that the network interface does not carry.
+#[test]
+fn a_smaller_interface_limits_the_datagrams() {
+    let mut network = Network::new(server_config());
+    network.interface_mtu = 1300;
+    network.connect(client_config());
+    network.run(ms(1000));
+    for shrunk in [1300, 1280] {
+        network.interface_mtu = shrunk;
+        let id = network.server.conn().open(Dir::Uni).unwrap();
+        network.server.send(id, pattern(300_000));
+        network.run(ms(2000));
+        assert_eq!(network.client.received[&id], (pattern(300_000), true));
+        let stats = network.server.conn().path_stats();
+        let size = usize::from(stats.max_datagram_size);
+        assert!((shrunk - 20..=shrunk).contains(&size), "{size}");
+    }
+}
+
+#[test]
+fn the_statistics_describe_the_path() {
+    let mut network = Network::new(server_config());
+    network.connect(client_config());
+    let stats = network.client.conn().path_stats();
+    assert_eq!((stats.latest_rtt, stats.min_rtt), (None, None));
+    assert!(!stats.ecn_capable && stats.congestion_window == 12_000);
+
+    network.run(ms(200));
+    let id = network.client.conn().open(Dir::Uni).unwrap();
+    network.client.send(id, pattern(400_000));
+    network.run(ms(5));
+    let stats = network.client.conn().path_stats();
+    assert_eq!(stats.min_rtt, Some(ms(20)));
+    assert!(stats.latest_rtt >= stats.min_rtt && stats.smoothed_rtt >= ms(20));
+    assert!((1..=stats.congestion_window).contains(&stats.bytes_in_flight));
+    assert!(stats.pacing_rate > stats.congestion_window * 20);
+    assert!(stats.ecn_capable && stats.max_datagram_size == 1452);
+    assert_eq!((stats.congestion_events, stats.lost_packets), (0, 0));
+    assert_eq!(stats.slow_start_threshold, None);
+
+    let mut count = 0;
+    network.run_with(ms(1000), &mut |_| {
+        count += 1;
+        count != 3
+    });
+    let stats = network.client.conn().path_stats();
+    assert_eq!((stats.congestion_events, stats.lost_packets), (1, 1));
+    assert_eq!((stats.lost_bytes, stats.bytes_in_flight), (1452, 0));
+    let threshold = stats.slow_start_threshold;
+    assert!(threshold.is_some_and(|threshold| threshold <= stats.congestion_window));
+}
+
 #[test]
 fn duplicates_and_garbage_change_nothing() {
     let mut network = Network::connected(server_config(), client_config());

@@ -36,6 +36,20 @@ impl Rtt {
         self.smoothed
     }
 
+    /// How much the samples vary.
+    pub(crate) const fn variation(&self) -> Duration {
+        self.variation
+    }
+
+    /// The last sample, as it was measured.
+    pub(crate) const fn latest(&self) -> Duration {
+        self.latest
+    }
+
+    pub(crate) const fn min(&self) -> Duration {
+        self.min
+    }
+
     pub(crate) const fn first_sample(&self) -> Option<Instant> {
         self.first_sample
     }

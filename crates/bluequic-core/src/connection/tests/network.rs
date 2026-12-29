@@ -133,6 +133,8 @@ pub(super) struct Network {
     pub(super) latency: Duration,
     /// Larger datagrams do not arrive.
     pub(super) mtu: usize,
+    /// Larger datagrams do not even leave the host.
+    pub(super) interface_mtu: usize,
     in_flight: Vec<Packet>,
     /// The address of the client as the server sees it.
     pub(super) client_address: SocketAddr,
@@ -164,6 +166,7 @@ impl Network {
             server: Host::new(server),
             latency: ms(10),
             mtu: 1500,
+            interface_mtu: usize::MAX,
             in_flight: Vec::new(),
             client_address: address(CLIENT),
             client_sockets: Vec::new(),
@@ -327,6 +330,11 @@ impl Network {
                 }
                 while let Some(transmit) = connection.poll_transmit(now, &mut out, max_datagrams) {
                     assert_eq!(transmit.size, out.len());
+                    let size = transmit.segment_size.unwrap_or(transmit.size);
+                    if size > self.interface_mtu {
+                        connection.handle_datagram_too_large(&transmit);
+                        continue;
+                    }
                     transmits.push((transmit, out.clone()));
                 }
                 while let Some(event) = host.connections.get_mut(&handle).unwrap().poll() {

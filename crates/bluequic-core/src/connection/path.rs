@@ -6,7 +6,7 @@ use core::time::Duration;
 use super::mtu::{MIN_MTU, Mtu};
 use crate::config::TransportConfig;
 use crate::datagram::LocalAddress;
-use crate::recovery::{Congestion, Ecn, PathState, Rtt};
+use crate::recovery::{PathState, Rtt};
 use crate::time::Instant;
 
 /// How much larger than what arrived the answer to an address that is not
@@ -78,12 +78,7 @@ impl Path {
             addresses,
             remote_id,
             spin: false,
-            state: PathState {
-                generation,
-                rtt: Rtt::new(config.initial_rtt),
-                congestion: Congestion::new(MIN_MTU),
-                ecn: Ecn::new(config.ecn),
-            },
+            state: PathState::new(generation, config, MIN_MTU),
             mtu: Mtu::new(config.mtu_discovery),
             is_validated,
             received: 0,
@@ -100,6 +95,14 @@ impl Path {
     /// Counts a datagram to the address.
     pub(super) fn on_sent(&mut self, size: usize) {
         self.sent = self.sent.saturating_add(size as u64);
+    }
+
+    /// Notes that datagrams of `size` bytes cannot leave this host.
+    pub(super) fn on_too_large(&mut self, size: u16) {
+        if self.mtu.on_too_large(size) {
+            let current = self.mtu.current();
+            self.state.congestion.set_max_datagram_size(current);
+        }
     }
 
     /// The size a datagram may have now, or `None` if the anti-amplification
@@ -172,6 +175,12 @@ impl Path {
         }
     }
 
+    /// Goes back to the smallest datagrams and stays there.
+    pub(super) fn disable_mtu_discovery(&mut self) {
+        self.mtu = Mtu::new(None);
+        self.state.congestion.set_max_datagram_size(MIN_MTU);
+    }
+
     /// Prepares the path for being used, after another one was.
     pub(super) fn restart(&mut self, generation: u64) {
         self.state.restart(generation);
@@ -226,6 +235,16 @@ mod tests {
         assert_eq!(path.datagram_limit(), Some(300));
         path.is_validated = true;
         assert_eq!(path.datagram_limit(), Some(1200));
+    }
+
+    #[test]
+    fn without_mtu_discovery_everything_counts_in_small_datagrams() {
+        let mut path = path(true);
+        path.state.congestion.set_max_datagram_size(1452);
+        assert_eq!(path.state.congestion.window(), 14_520);
+        path.disable_mtu_discovery();
+        assert_eq!(path.mtu.current(), 1200);
+        assert_eq!(path.state.congestion.window(), 12_000);
     }
 
     #[test]
