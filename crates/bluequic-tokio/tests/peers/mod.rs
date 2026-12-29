@@ -59,6 +59,17 @@ impl Pair {
         }
     }
 
+    /// The same address with a server that does not know the tickets of the
+    /// other.
+    pub(crate) fn with_other_server(self) -> Self {
+        drop(self.server);
+        let builder = Endpoint::builder(endpoint_config(8)).server(server_config());
+        Self {
+            server: builder.start(self.network.socket(SERVER)).unwrap(),
+            ..self
+        }
+    }
+
     /// Connects, and returns the client's and the server's connection.
     pub(crate) async fn connect(&self, config: ClientConfig) -> (Connection, Connection) {
         let client = async {
