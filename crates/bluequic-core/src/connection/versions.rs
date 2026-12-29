@@ -203,17 +203,18 @@ pub(super) fn choose(config: &ServerConfig, original: Version, client: &[u8]) ->
 
 impl Connection {
     /// Decides on the version of a connection to this server once the client's
-    /// first message is there, and on what depends on it.
-    pub(super) fn decide_version(&mut self) -> Result<(), TransportError> {
+    /// first message is there, and on what depends on it. Returns whether it did,
+    /// and the session can go on.
+    pub(super) fn decide_version(&mut self) -> Result<bool, TransportError> {
         let Role::Server {
             config,
             undecided: params @ Some(_),
         } = &mut self.role
         else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(client) = self.session.undecided_client_parameters() else {
-            return Ok(());
+            return Ok(false);
         };
         let version = choose(config, self.versions.original, client);
         if version != self.versions.current {
@@ -227,14 +228,15 @@ impl Connection {
         }
         self.versions.is_settled = true;
         let Some(mut params) = params.take() else {
-            return Ok(());
+            return Ok(false);
         };
         if let Some(versions) = &mut params.version_information {
             versions.chosen = version;
         }
         let params = params.encode(Side::Server);
         let params = params.map_err(|_| internal_error("the configuration has invalid values"))?;
-        self.session.set_transport_parameters(params)
+        self.session.set_transport_parameters(params)?;
+        Ok(true)
     }
 
     /// Prepares a client to open an Initial packet of a version that the server

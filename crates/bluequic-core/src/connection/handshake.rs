@@ -168,7 +168,8 @@ impl Connection {
                 self.note_key_generation(now);
                 self.on_keys_discarded(now);
             }
-            if is_done {
+            // A session that waited may only now have read the client's message.
+            if is_done && !self.decide_version()? {
                 break;
             }
         }

@@ -288,6 +288,46 @@ fn a_long_first_message_does_not_hide_the_version() {
     }
 }
 
+/// The session reads the client's message only after an answer from outside.
+#[test]
+fn a_waiting_session_does_not_hide_the_version() {
+    let names: Vec<_> = (0..60)
+        .map(|i| alloc::format!("protocol-{i:030}"))
+        .collect();
+    let names: Vec<_> = names.iter().map(|name| name.as_str()).collect();
+    let mut config = client(&[V1, V2]);
+    config.crypto = Arc::new(TestCrypto::new(30).with_alpn_protocols(&names));
+    let mut server = server(&[V2, V1]);
+    server.crypto = Arc::new(TestCrypto::new(20).with_alpn_protocols(&names[..1]));
+    let mut network = Network::new(server);
+    network.connect(config);
+    let mut number = 0;
+    let mut delay_the_rest = |packet: &mut network::Packet| {
+        number += 1;
+        if number == 2 {
+            packet.arrives += ms(5);
+        }
+        true
+    };
+    let end = network.now + ms(100);
+    let has_server = &mut |network: &mut Network| !network.server.connections.is_empty();
+    assert!(network.run_until(end, &mut delay_the_rest, has_server));
+    let session = |network: &mut Network, act: fn(&mut TestSession)| {
+        let session: &mut dyn core::any::Any = network.server.conn().session_mut();
+        act(session.downcast_mut().unwrap());
+    };
+    session(&mut network, TestSession::hold);
+    network.run(ms(100));
+    assert!(network.server.events.is_empty());
+    session(&mut network, TestSession::release);
+    let now = network.now;
+    network.server.conn().resume_handshake(now);
+    network.run(ms(200));
+    assert_eq!(network.client.conn().version(), V2);
+    assert_eq!(network.server.conn().version(), V2);
+    exchange(&mut network);
+}
+
 #[test]
 fn losses_do_not_disturb_a_change_of_version() {
     for lost in 1_u32..256 {
