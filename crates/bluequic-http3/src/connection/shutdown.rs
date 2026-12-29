@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use bluequic_core::{StreamId, VarInt};
+use bluequic_core::{Dir, StreamId, VarInt};
 
 use super::Connection;
 use crate::error::{Error, ErrorCode};
@@ -38,7 +38,7 @@ impl Connection {
         let next = if self.side.is_server() {
             VarInt::from_u64(self.next_request).unwrap_or_default()
         } else {
-            VarInt::default()
+            VarInt::from_u64(self.pushes.next).unwrap_or(VarInt::MAX)
         };
         self.send_goaway(quic, next);
     }
@@ -64,6 +64,8 @@ impl Connection {
         self.events.push_back(Event::GoAway { id });
         if self.side.is_client() {
             self.reject_from(quic, id.into_u64());
+        } else {
+            self.drop_pushes_from(quic, id);
         }
         Ok(())
     }
@@ -72,7 +74,7 @@ impl Connection {
     fn reject_from(&mut self, quic: &mut dyn Transport, first: u64) {
         let streams = self.streams.iter_mut();
         let rejected: Vec<StreamId> = streams
-            .filter(|(id, _)| id.into_u64() >= first)
+            .filter(|(id, _)| id.dir() == Dir::Bidi && id.into_u64() >= first)
             .map(|(id, stream)| {
                 let code = ErrorCode::REQUEST_CANCELLED.into();
                 if stream.send.take().is_some() {

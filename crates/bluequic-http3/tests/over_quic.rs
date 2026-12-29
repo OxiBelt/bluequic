@@ -13,8 +13,8 @@ use bluequic_core::{
     ServerConfig, Side, SocketId, StreamId, TransportConfig,
 };
 use bluequic_http3::{
-    Config, Connection, ErrorCode, Event, ReceiveError, Received, Request, Response, SendError,
-    bluequic_core,
+    Config, Connection, ErrorCode, Event, PushId, ReceiveError, Received, Request, Response,
+    SendError, bluequic_core,
 };
 
 const CLIENT: &str = "192.0.2.1:50000";
@@ -24,6 +24,8 @@ const SERVER: &str = "198.51.100.1:443";
 #[derive(Debug, Default)]
 struct Task {
     unsent: VecDeque<u8>,
+    /// Whether the header section was sent.
+    has_begun: bool,
     is_finished: bool,
     parts: Vec<Received>,
     content: Vec<u8>,
@@ -42,6 +44,11 @@ fn content(id: StreamId, side: Side) -> VecDeque<u8> {
     let len = 50_000 + 7 * id.into_u64() as usize;
     let first = usize::from(side.is_server());
     (first..first + len).map(|i| (i ^ (i >> 8)) as u8).collect()
+}
+
+/// The request that a server pushes.
+fn pushed() -> Request {
+    Request::new("GET", "https", "server.test", "/pushed")
 }
 
 impl Host {
@@ -72,11 +79,19 @@ impl Host {
                 Event::Incoming { id } => {
                     self.tasks.insert(*id, Task::default());
                 }
+                Event::Pushed { id, .. } => {
+                    let task = Task {
+                        is_finished: true,
+                        ..Task::default()
+                    };
+                    self.tasks.insert(*id, task);
+                }
                 Event::Failed(error) => panic!("{error}"),
                 _ => {}
             }
             self.events.push(event);
         }
+        let mut pushes = Vec::new();
         for (id, task) in &mut self.tasks {
             loop {
                 let mut buffer = [0; 3000];
@@ -84,8 +99,14 @@ impl Host {
                     Ok(Received::Data(len)) => task.content.extend_from_slice(&buffer[..len]),
                     Ok(Received::Request(request)) => {
                         let response = Response::new(200);
+                        let promise = self.http.promise_push(quic, *id, &pushed());
+                        if let Ok(push_id) = promise {
+                            let stream = self.http.send_push(quic, push_id, &response);
+                            pushes.push(stream.unwrap());
+                        }
                         self.http.send_response(quic, *id, &response).unwrap();
                         task.unsent = content(*id, Side::Server);
+                        task.has_begun = true;
                         task.parts.push(Received::Request(request));
                     }
                     Ok(part) => task.parts.push(part),
@@ -101,11 +122,20 @@ impl Host {
                     Err(error) => panic!("{error}"),
                 }
             }
-            let has_begun = quic.side().is_client() || !task.parts.is_empty();
-            if task.unsent.is_empty() && !task.is_finished && has_begun {
+            if task.unsent.is_empty() && !task.is_finished && task.has_begun {
                 self.http.finish(quic, *id).unwrap();
                 task.is_finished = true;
             }
+        }
+        for id in pushes {
+            let task = Task {
+                unsent: content(id, Side::Server),
+                has_begun: true,
+                // Nothing is received on the stream.
+                parts: vec![Received::End],
+                ..Task::default()
+            };
+            self.tasks.insert(id, task);
         }
     }
 }
@@ -255,6 +285,7 @@ impl Network {
         let id = self.client.http.send_request(quic, &request).unwrap();
         let task = Task {
             unsent: content(id, Side::Client),
+            has_begun: true,
             ..Task::default()
         };
         self.client.tasks.insert(id, task);
@@ -312,6 +343,34 @@ fn a_graceful_shutdown_ends_with_no_error() {
     assert_eq!(task.parts.last(), Some(&Received::End));
     let goaway = |event: &Event| matches!(event, Event::GoAway { .. });
     assert!(network.client.events.iter().any(goaway));
+}
+
+#[test]
+fn pushes_arrive_in_spite_of_loss() {
+    let mut network = Network::new(&TransportConfig::default(), 11);
+    network.run_until(|it| it.client.events.contains(&Event::Settings));
+    let (_, quic) = network.client.quic.as_mut().unwrap();
+    let max = PushId(4u32.into());
+    network.client.http.allow_pushes(quic, max);
+    let permitted = Event::PushAvailable { max };
+    network.run_until(|it| it.server.events.contains(&permitted));
+    let ids: Vec<StreamId> = (0..8).map(|_| network.request("")).collect();
+    network.run_until(|it| {
+        let ended = |task: &Task| task.is_finished && task.parts.last() == Some(&Received::End);
+        let mut tasks = it.client.tasks.values().chain(it.server.tasks.values());
+        // The requests and the pushes.
+        it.client.tasks.len() == 8 + 5 && tasks.all(ended)
+    });
+    let tasks = &network.client.tasks;
+    for (id, task) in tasks {
+        assert!(content(*id, Side::Server) == task.content);
+    }
+    let promises = ids.iter().flat_map(|id| &tasks[id].parts);
+    let is_promise = |part: &&Received| match part {
+        Received::PushPromise { request, .. } => *request == pushed(),
+        _ => false,
+    };
+    assert_eq!(promises.filter(is_promise).count(), 5);
 }
 
 /// Urgent responses arrive before others, and of two that are not incremental

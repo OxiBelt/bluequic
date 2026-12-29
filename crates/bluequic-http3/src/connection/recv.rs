@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 
 use bluequic_core::{ReadError, StreamId, VarInt};
 
+use crate::codec::read_varint;
 use crate::error::{Error, ErrorCode};
 use crate::event::Received;
 use crate::frame::{HeaderReader, Interrupted, read_part, read_payload, skip, ty};
@@ -21,6 +22,18 @@ pub(super) enum Role {
     /// The response to a CONNECT request. If it is successful, a tunnel
     /// follows.
     ConnectResponse,
+    /// The response of a push. Its request may be unknown, and may be a HEAD
+    /// request.
+    Push,
+}
+
+/// What arrived.
+#[derive(Debug)]
+pub(super) enum Part {
+    Message(Received),
+    /// A PUSH_PROMISE frame. A request that is malformed is a matter of the
+    /// push, not of this stream.
+    Promise(VarInt, Result<Request, InvalidMessage>),
 }
 
 impl Role {
@@ -78,8 +91,12 @@ enum Phase {
 enum State {
     /// Between frames, or in the header of one.
     Header,
-    /// In a HEADERS frame.
-    Section { payload: Vec<u8>, left: u64 },
+    /// In a HEADERS or PUSH_PROMISE frame.
+    Section {
+        payload: Vec<u8>,
+        left: u64,
+        is_promise: bool,
+    },
     /// In a DATA frame.
     Data { left: u64 },
     /// In a frame of an unknown type.
@@ -94,6 +111,7 @@ pub(super) struct Recv {
     header: HeaderReader,
     /// How much content the header section still announces.
     expected: Option<u64>,
+    has_content: bool,
 }
 
 /// How much larger than its decoded lines an encoded section may be: it has a
@@ -108,6 +126,7 @@ impl Recv {
             state: State::Header,
             header: HeaderReader::new(),
             expected: None,
+            has_content: false,
         }
     }
 
@@ -119,7 +138,7 @@ impl Recv {
         decoder: &mut Decoder,
         max_size: usize,
         out: &mut [u8],
-    ) -> Result<Received, Failure> {
+    ) -> Result<Part, Failure> {
         loop {
             let interrupted = match &mut self.state {
                 State::Header => match self.header.read(quic, id) {
@@ -127,10 +146,13 @@ impl Recv {
                         self.on_header(ty, len, max_size)?;
                         continue;
                     }
-                    Err(Interrupted::End) if !self.header.is_partial() => return self.on_end(),
+                    Err(Interrupted::End) if !self.header.is_partial() => {
+                        return self.on_end().map(Part::Message);
+                    }
                     Err(interrupted) => interrupted,
                 },
-                State::Section { payload, left } => match read_payload(quic, id, payload, left) {
+                State::Section { payload, left, .. } => match read_payload(quic, id, payload, left)
+                {
                     Ok(()) => return self.on_section(quic, id, decoder, max_size),
                     Err(interrupted) => interrupted,
                 },
@@ -138,9 +160,11 @@ impl Recv {
                     self.state = State::Header;
                     continue;
                 }
-                State::Data { .. } if out.is_empty() => return Ok(Received::Data(0)),
+                State::Data { .. } if out.is_empty() => {
+                    return Ok(Part::Message(Received::Data(0)));
+                }
                 State::Data { left } => match read_part(quic, id, out, left) {
-                    Ok(len) => return Ok(Received::Data(len)),
+                    Ok(len) => return Ok(Part::Message(Received::Data(len))),
                     Err(interrupted) => interrupted,
                 },
                 State::Unknown { left } => match skip(quic, id, left) {
@@ -167,6 +191,7 @@ impl Recv {
                 if !matches!(self.phase, Phase::Content | Phase::Tunnel) {
                     return Err(unexpected("DATA frame before the header or after trailers"));
                 }
+                self.has_content |= len > 0;
                 if let Some(expected) = &mut self.expected {
                     *expected = expected
                         .checked_sub(len)
@@ -181,13 +206,24 @@ impl Recv {
                 if len > (max_size as u64).saturating_add(SECTION_SLACK) {
                     return Err(Failure::TooLarge);
                 }
-                let payload = Vec::new();
-                State::Section { payload, left: len }
+                State::Section {
+                    payload: Vec::new(),
+                    left: len,
+                    is_promise: false,
+                }
             }
-            ty::PUSH_PROMISE if self.role != Role::Request => {
-                // No push ID was permitted.
-                let reason = "push ID above the limit";
-                return Err(Failure::Connection(Error::new(ErrorCode::ID_ERROR, reason)));
+            ty::PUSH_PROMISE if !matches!(self.role, Role::Request | Role::Push) => {
+                if self.phase == Phase::Tunnel {
+                    return Err(unexpected("PUSH_PROMISE frame in a tunnel"));
+                }
+                if len > (max_size as u64).saturating_add(SECTION_SLACK) {
+                    return Err(Failure::TooLarge);
+                }
+                State::Section {
+                    payload: Vec::new(),
+                    left: len,
+                    is_promise: true,
+                }
             }
             ty::PUSH_PROMISE
             | ty::CANCEL_PUSH
@@ -211,19 +247,31 @@ impl Recv {
         id: StreamId,
         decoder: &mut Decoder,
         max_size: usize,
-    ) -> Result<Received, Failure> {
-        let State::Section { payload, .. } = &self.state else {
+    ) -> Result<Part, Failure> {
+        let State::Section {
+            payload,
+            is_promise,
+            ..
+        } = &self.state
+        else {
             return Err(Failure::Blocked);
         };
+        let (push_id, id_len) = if *is_promise {
+            let error = Error::new(ErrorCode::FRAME_ERROR, "PUSH_PROMISE frame without an ID");
+            let (push_id, len) = read_varint(payload).ok_or(Failure::Connection(error))?;
+            (Some(push_id), len)
+        } else {
+            (None, 0)
+        };
         let kind = match (self.phase, self.role) {
+            _ if push_id.is_some() => Kind::Request,
             (Phase::Start, Role::Request) => Kind::Request,
             (Phase::Start, _) => Kind::Response,
             _ => Kind::Trailers,
         };
         let mut section = Section::new(kind);
-        let decoded = decoder.decode(id, payload, max_size, &mut |name, value, sensitive| {
-            section.push(name, value, sensitive);
-        });
+        let mut push = |name: &[u8], value: &[u8], sensitive| section.push(name, value, sensitive);
+        let decoded = decoder.decode(id, &payload[id_len..], max_size, &mut push);
         match decoded.map_err(Failure::Connection)? {
             Decoded::Done => self.state = State::Header,
             Decoded::Blocked => {
@@ -241,7 +289,10 @@ impl Recv {
                 ));
             }
         }
-        Ok(match kind {
+        if let Some(push_id) = push_id {
+            return Ok(Part::Promise(push_id, section.into_request()));
+        }
+        Ok(Part::Message(match kind {
             Kind::Request => {
                 let request = section.into_request()?;
                 if request.is_connect() {
@@ -276,12 +327,14 @@ impl Recv {
                 self.phase = Phase::Trailers;
                 Received::Trailers(trailers)
             }
-        })
+        }))
     }
 
     fn check_length(&self) -> Result<(), Failure> {
         match self.expected {
             None | Some(0) => Ok(()),
+            // It answers a HEAD request.
+            Some(_) if self.role == Role::Push && !self.has_content => Ok(()),
             Some(_) => Err(malformed("less content than announced")),
         }
     }

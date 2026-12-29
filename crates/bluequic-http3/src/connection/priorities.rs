@@ -43,6 +43,9 @@ impl Connection {
     /// response. It is only a hint: the server may ignore it, and it is not
     /// even sent if the server leaves too many of them unread. A server
     /// decides for itself how to send the response.
+    ///
+    /// Of a push, a client can change the priority once the promise and the
+    /// stream arrived.
     pub fn set_priority(
         &mut self,
         quic: &mut dyn Transport,
@@ -58,11 +61,20 @@ impl Connection {
             return Err(SendError::Closed);
         }
         stream.priority = priority;
-        match self.side {
-            Side::Client => {
-                self.send_priority_update(quic, ty::PRIORITY_UPDATE, id.into_u64(), priority)
+        stream.has_update = true;
+        match (self.side, stream.push_id) {
+            (Side::Server, _) => stream.schedule(quic, id),
+            (Side::Client, None) => {
+                let element = id.into_u64();
+                self.send_priority_update(quic, ty::PRIORITY_UPDATE, element, priority);
             }
-            Side::Server => stream.schedule(quic, id),
+            // A server that is not known to have made the promise would call
+            // it an error.
+            (Side::Client, Some(push_id)) if self.has_promise(push_id) => {
+                let element = push_id.0.into_u64();
+                self.send_priority_update(quic, ty::PRIORITY_UPDATE_PUSH, element, priority);
+            }
+            (Side::Client, Some(_)) => {}
         }
         Ok(())
     }
@@ -120,8 +132,16 @@ impl Connection {
             let reason = "PRIORITY_UPDATE frame without an ID";
             return Err(Error::new(ErrorCode::FRAME_ERROR, reason));
         };
+        // RFC 9218 permits to close the connection if the value is invalid.
+        // As a hint it can be ignored just as well.
+        let parameters = Parameters::read(&payload[len..]).ok();
+        let priority = parameters.map(|parameters| parameters.over(Priority::default()));
         if ty == ty::PRIORITY_UPDATE_PUSH {
-            return error("priority of a push that was not promised");
+            let stream = self.on_push_priority(element, priority)?;
+            if let (Some(id), Some(priority)) = (stream, priority) {
+                self.reprioritize(quic, id, priority);
+            }
+            return Ok(());
         }
         let is_request = |id: &StreamId| id.dir() == Dir::Bidi && id.initiator() == Side::Client;
         let Some(id) = StreamId::from_u64(element.into_u64()).filter(is_request) else {
@@ -130,19 +150,11 @@ impl Connection {
         if id.index() >= quic.remote_stream_limit(Dir::Bidi) {
             return error("priority of a stream above the limit");
         }
-        // RFC 9218 permits to close the connection if the value is invalid.
-        // As a hint it can be ignored just as well.
-        let Ok(parameters) = Parameters::read(&payload[len..]) else {
+        let Some(priority) = priority else {
             return Ok(());
         };
-        let priority = parameters.over(Priority::default());
-        if let Some(stream) = self.streams.get_mut(&id) {
-            stream.has_update = true;
-            if stream.send.is_some() && stream.priority != priority {
-                stream.priority = priority;
-                stream.schedule(quic, id);
-                self.events.push_back(Event::Reprioritized { id, priority });
-            }
+        if self.streams.contains_key(&id) {
+            self.reprioritize(quic, id, priority);
         } else if self.will_accept(id)
             && (self.early_priorities.len() < MAX_EARLY_PRIORITIES
                 || self.early_priorities.contains_key(&id))
@@ -150,6 +162,18 @@ impl Connection {
             self.early_priorities.insert(id, priority);
         }
         Ok(())
+    }
+
+    /// Applies a PRIORITY_UPDATE frame to a stream.
+    fn reprioritize(&mut self, quic: &mut dyn Transport, id: StreamId, priority: Priority) {
+        if let Some(stream) = self.streams.get_mut(&id) {
+            stream.has_update = true;
+            if stream.send.is_some() && stream.priority != priority {
+                stream.priority = priority;
+                stream.schedule(quic, id);
+                self.events.push_back(Event::Reprioritized { id, priority });
+            }
+        }
     }
 
     /// Whether a request stream may still open.

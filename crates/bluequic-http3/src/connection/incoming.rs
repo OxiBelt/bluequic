@@ -26,6 +26,8 @@ pub(super) enum Incoming {
     Control(Control),
     QpackEncoder,
     QpackDecoder,
+    /// A push stream before its push ID.
+    Push(VarIntReader),
 }
 
 /// The control stream of the peer.
@@ -43,6 +45,8 @@ enum Stop {
     Error(Error),
     /// Nobody wants the rest of the stream.
     Unwanted,
+    /// It carries a message, which the application receives.
+    Message,
 }
 
 impl From<Interrupted> for Stop {
@@ -82,22 +86,29 @@ impl Connection {
                 Incoming::Control(control) => self.read_control(quic, id, control),
                 Incoming::QpackEncoder => self.read_encoder(quic, id),
                 Incoming::QpackDecoder => self.read_decoder(quic, id),
+                Incoming::Push(push_id) => match push_id.read(quic, id) {
+                    Ok(push_id) => match self.on_push_stream(quic, id, push_id) {
+                        Ok(()) => Err(Stop::Message),
+                        Err(error) => Err(error.into()),
+                    },
+                    Err(interrupted) => Err(interrupted.into()),
+                },
             };
             if let Err(stop) = result {
                 break stop;
             }
         };
-        let is_critical = !matches!(incoming, Incoming::Unknown(_));
+        let is_critical = !matches!(incoming, Incoming::Unknown(_) | Incoming::Push(_));
         match stop {
             Stop::Interrupted(Interrupted::Blocked) => {
                 self.incoming.insert(id, incoming);
             }
-            // A stream may end before its type is known (RFC 9114 §6.2).
+            // A stream may end before its header is complete (RFC 9114 §6.2).
             Stop::Interrupted(_) if is_critical => self.fail(Error::new(
                 ErrorCode::CLOSED_CRITICAL_STREAM,
                 "the peer closed a stream that the connection needs",
             )),
-            Stop::Interrupted(_) => {}
+            Stop::Interrupted(_) | Stop::Message => {}
             Stop::Unwanted => {
                 let _ = quic.stop(id, ErrorCode::STREAM_CREATION_ERROR.into());
             }
@@ -117,10 +128,7 @@ impl Connection {
             Ok(stream_ty::PUSH) if self.side.is_server() => {
                 return Err(creation_error("the client opened a push stream").into());
             }
-            // No push ID was permitted.
-            Ok(stream_ty::PUSH) => {
-                return Err(Error::new(ErrorCode::ID_ERROR, "push without permission").into());
-            }
+            Ok(stream_ty::PUSH) => return Ok(Incoming::Push(VarIntReader::default())),
             _ => return Err(Stop::Unwanted),
         };
         if core::mem::replace(exists, true) {
@@ -232,7 +240,7 @@ impl Connection {
         match ty {
             ty::GOAWAY => self.on_goaway(quic, value),
             ty::MAX_PUSH_ID => self.on_max_push_id(value),
-            _ => self.on_cancel_push(),
+            _ => self.on_cancel_push(quic, value),
         }
     }
 
@@ -269,22 +277,6 @@ impl Connection {
         self.peer_settings = Some(settings);
         self.events.push_back(Event::Settings);
         Ok(())
-    }
-
-    fn on_max_push_id(&mut self, max: VarInt) -> Result<(), Error> {
-        if self.max_push_id.is_some_and(|last| max < last) {
-            return Err(Error::new(
-                ErrorCode::ID_ERROR,
-                "the highest push ID went down",
-            ));
-        }
-        self.max_push_id = Some(max);
-        Ok(())
-    }
-
-    /// Neither side has promised a push.
-    fn on_cancel_push(&self) -> Result<(), Error> {
-        Err(Error::new(ErrorCode::ID_ERROR, "cancelled an unknown push"))
     }
 }
 
