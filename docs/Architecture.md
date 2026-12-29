@@ -26,7 +26,7 @@ bluequic          the crate applications depend on; no code of its own
 
 | Crate | Standards | I/O |
 |---|---|---|
-| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, and the transport's part of RFC 9001 | None: time, randomness and datagrams come from the caller |
+| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406 and RFC 9438 | None: time, randomness and datagrams come from the caller |
 | `bluequic-tls` | RFC 9001 and RFC 9846, through browntls | None |
 | `bluequic-tokio` | The I/O of the same standards | Sockets and timers at the root; files and network for TLS in `tls` |
 | `bluequic` | None of its own | None |
@@ -246,7 +246,9 @@ Decisions that the RFCs leave open:
 | Preferred address | A client probes it once the handshake is confirmed and moves there when it answers. If the client moves meanwhile, it starts the probe again from its new address. |
 | `disable_active_migration` | It covers the address of the handshake only (RFC 9000 §18.2): at the preferred address, a client may change its address, and a server accepts it from any. |
 | Clients that move | `Connection::change_local_address` moves at once, without a probe first, because the old path may be gone. |
-| Congestion control | `TransportConfig::congestion_control` chooses the algorithm: NewReno (RFC 9002). All of them pace, and up to 2 ms of sending may leave at once, so that timers do not limit the rate. |
+| Congestion control | `TransportConfig::congestion_control` chooses the algorithm: CUBIC (RFC 9438), the default, or NewReno (RFC 9002). All of them pace, and up to 2 ms of sending may leave at once, so that timers do not limit the rate. |
+| CUBIC | HyStart++ (RFC 9406) ends the first slow start. Time in which the application has too little to send does not let the window grow (RFC 9438 §4.2). If all packets whose loss reduced the window arrive after all, the window comes back (RFC 9438 §4.9.2). |
+| ECN | Packets are marked ECT(0) until validation fails (RFC 9000 §13.4). A CE mark counts as a sign of congestion like a loss, but nothing is sent again. |
 
 ## The Tokio I/O layer
 
@@ -357,6 +359,11 @@ contradiction.
 | PATH_CHALLENGE floods | Queued responses are bounded (RFC 9000 erratum 8875) |
 | Skipping path validation | Only for addresses validated recently (RFC 9000 erratum 9283) |
 | RTT variance | Computed before `smoothed_rtt` changes (RFC 9002 erratum 7539) |
+| Congestion control | RFC 9438 (CUBIC) is newer than RFC 9002, whose algorithm stays available as NewReno. |
+| Smallest congestion window | With CUBIC, one datagram after an ECN-CE mark and two after a loss (RFC 9438 §4.6). If marks go on at one datagram, the next one waits for a probe timeout, twice as long each time (RFC 3168 §6.1.2). NewReno keeps two (RFC 9002 §7.2). |
+| Growth of the CUBIC window | By the acknowledged part of the window, however many packets an ACK frame acknowledges (RFC 9438 erratum 9186, reported) |
+| ECN on packets with only ACK frames | Marked as well: RFC 9000 §13.4 permits it and is newer than RFC 3168 §6.1.4. |
+| Datagram size and congestion window | A new size changes the initial window (RFC 9002 §7.2, newer than RFC 8899 §3). |
 | Loss timer selection | Spaces without a loss time do not take part (RFC 9002 erratum 9169) |
 
 ## Status
@@ -366,7 +373,8 @@ contradiction.
 | Crate layout, features, `crypto` traits, `testing` session | Implemented |
 | Packets, frames, transport parameters | Codecs implemented |
 | Streams, flow control, connection IDs | Implemented |
-| Loss detection, NewReno, pacing, ECN validation, ACK generation | Implemented |
+| Loss detection, pacing, ECN validation, ACK generation | Implemented |
+| CUBIC with HyStart++, NewReno | Implemented; tested on a simulated link that queues, drops and marks datagrams |
 | Packet protection state (`PacketProtection`) | Implemented |
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |

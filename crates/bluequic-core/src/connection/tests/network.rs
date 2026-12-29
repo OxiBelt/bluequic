@@ -67,12 +67,12 @@ impl Host {
             return;
         };
         let connection = self.connections.values_mut().next_back().unwrap();
-        while !data.is_empty() {
-            match connection.write(id, &data) {
-                Ok(len) => {
-                    data.drain(..len);
-                }
+        let mut written = 0;
+        while written < data.len() {
+            match connection.write(id, &data[written..]) {
+                Ok(len) => written += len,
                 Err(WriteError::Blocked) => {
+                    data.drain(..written);
                     self.to_write.insert(id, data);
                     return;
                 }

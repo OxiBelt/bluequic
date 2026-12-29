@@ -157,10 +157,10 @@ impl Connection {
             }
             if size == 0 {
                 let congestion = &mut self.path.state.congestion;
-                congestion.set_app_limited(permit == Permit::Data);
+                congestion.set_app_limited(now, permit == Permit::Data);
                 break;
             }
-            self.path.state.congestion.set_app_limited(false);
+            self.path.state.congestion.set_app_limited(now, false);
             let first = *segment.get_or_insert(size);
             result = Some((out.len(), Some(first)));
             if size < first {

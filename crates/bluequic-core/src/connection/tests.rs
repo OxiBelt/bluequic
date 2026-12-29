@@ -12,6 +12,7 @@ use crate::endpoint::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 use crate::testing::TestCrypto;
 
 mod accepting;
+mod bottleneck;
 mod closing;
 #[cfg(feature = "extended-key-update")]
 mod extended;
