@@ -8,7 +8,7 @@ use super::path::Addresses;
 use super::{Connection, Role};
 use crate::config::ServerConfig;
 use crate::crypto::{EncryptionLevel, SealError, TAG_LEN};
-use crate::datagram::Transmit;
+use crate::datagram::{SocketId, Transmit};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{Frame, SentFrame};
 use crate::packet::{FIXED_BIT, LongHeader, LongType, PacketNumber, ShortHeader};
@@ -86,15 +86,30 @@ impl Connection {
         out: &mut Vec<u8>,
         max_datagrams: usize,
     ) -> Option<Transmit> {
+        self.poll_transmit_with(now, out, |_| max_datagrams.max(1))
+    }
+
+    /// Like [`Self::poll_transmit`], but asks `limit` how many datagrams a
+    /// socket takes now. Zero means that the socket is busy: what would leave
+    /// from there waits, or takes a path from another socket.
+    ///
+    /// While a socket is busy, [`Self::poll_timeout`] may stay in the past. Call
+    /// this again when the socket can send.
+    pub fn poll_transmit_with(
+        &mut self,
+        now: Instant,
+        out: &mut Vec<u8>,
+        mut limit: impl FnMut(SocketId) -> usize,
+    ) -> Option<Transmit> {
         out.clear();
         self.paced_until = None;
         let transmit = match self.state {
             // An acknowledgment alone would waste a datagram.
             State::Active if self.is_waiting_to_start() => None,
-            State::Active => self.poll_active(now, out, max_datagrams.max(1)),
+            State::Active => self.poll_active(now, out, &mut limit),
             State::Closing {
                 is_pending: true, ..
-            } => self.write_close(now, out),
+            } if limit(self.local_socket()) > 0 => self.write_close(now, out),
             _ => None,
         };
         self.update_reset_tokens();
@@ -105,15 +120,19 @@ impl Connection {
         &mut self,
         now: Instant,
         out: &mut Vec<u8>,
-        max_datagrams: usize,
+        limit: &mut dyn FnMut(SocketId) -> usize,
     ) -> Option<Transmit> {
         #[cfg(feature = "extended-key-update")]
         if self.start_due_exchange(now).is_err() {
             return self.write_close(now, out);
         }
-        if let Some(transmit) = self.write_to_other_path(now, out) {
+        let other = self.other.as_ref().map(|other| other.addresses.local);
+        if other.is_none_or(|local| limit(local.socket) > 0)
+            && let Some(transmit) = self.write_to_other_path(now, out)
+        {
             return Some(transmit);
         }
+        let max_datagrams = limit(self.local_socket());
         let ecn = self.path.state.ecn.codepoint();
         let addresses = self.path.addresses;
         let mut segment = None;

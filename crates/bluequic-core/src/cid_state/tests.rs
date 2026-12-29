@@ -47,8 +47,7 @@ fn issues_up_to_the_limit_and_replaces_retired_ones() {
     assert_eq!(ids.wanted(), 0);
     ids.set_limit(3);
     assert_eq!(ids.wanted(), 2);
-    ids.issue(cid(1), token(1));
-    ids.issue(cid(2), token(2));
+    ids.issue(&[(cid(1), token(1)), (cid(2), token(2))]);
     assert_eq!(ids.wanted(), 0);
     // The peer cannot retire what it was not told.
     assert_eq!(code(ids.on_retire(1, &cid(0))), VIOLATION);

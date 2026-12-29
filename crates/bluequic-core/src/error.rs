@@ -63,6 +63,14 @@ codes! {
     NO_VIABLE_PATH = 0x10;
     /// Version negotiation failed its authentication (RFC 9368 §4).
     VERSION_NEGOTIATION_ERROR = 0x11;
+    /// The application abandoned the path (RFC 10069 §4.2.1).
+    APPLICATION_ABANDON_PATH = 0x3e;
+    /// The endpoint has no resources for the path (RFC 10069 §4.2.1).
+    PATH_RESOURCE_LIMIT_REACHED = 0x3e75;
+    /// The path is unstable or performs badly (RFC 10069 §4.2.1).
+    PATH_UNSTABLE_OR_POOR = 0x3e76;
+    /// There is no connection ID for the path (RFC 10069 §4.2.1).
+    NO_CID_AVAILABLE_FOR_PATH = 0x3e77;
 }
 
 impl TransportErrorCode {

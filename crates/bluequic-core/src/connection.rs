@@ -38,6 +38,7 @@ mod handshake;
 mod migration;
 mod mtu;
 mod path;
+mod paths;
 mod quic_bit;
 mod receive;
 #[cfg(feature = "receive-timestamps")]
@@ -53,6 +54,7 @@ pub use error::{ConnectError, ConnectionError};
 pub(crate) use handshake::local_parameters;
 pub(crate) use mtu::MIN_MTU;
 use path::{Addresses, Path};
+pub use paths::{OpenPathError, PathError, PathEvent, PathId, PathInfo, PathStatus};
 use quic_bit::QuicBit;
 pub use stats::PathStats;
 pub(crate) use versions::client_setup;
@@ -75,6 +77,8 @@ pub enum Event {
     ZeroRttRejected,
     /// Something happened to a stream.
     Stream(StreamEvent),
+    /// Something happened to one of [multiple paths](Connection::is_multipath).
+    Path(PathEvent),
     /// The server sent a token for a later connection, see
     /// [`ClientConfig::token`](crate::ClientConfig::token). It is not only what
     /// the server sent, but tells the version of QUIC too.
@@ -112,6 +116,8 @@ pub(crate) enum ToConnection {
         requested: usize,
         ids: Vec<(ConnectionId, ResetToken)>,
     },
+    /// The peer is to replace all connection IDs it has.
+    RenewIds,
     /// A stateless reset arrived.
     Reset,
     /// A router dropped a datagram.
@@ -148,8 +154,12 @@ impl EndpointEvent {
 
 #[derive(Debug)]
 pub(crate) enum ToEndpoint {
-    /// The connection can issue this many more connection IDs.
-    NeedIds(usize),
+    /// The connection can issue more connection IDs.
+    NeedIds {
+        count: usize,
+        /// Whether the peer has any that it can keep.
+        has_any: bool,
+    },
     /// The peer retired a connection ID.
     Retired(ConnectionId),
     /// All reset tokens the peer may use now, by address (RFC 9000 §10.3.1).
@@ -493,9 +503,11 @@ impl Connection {
             }
             ToConnection::Ids { requested, ids } => {
                 self.requested_ids = self.requested_ids.saturating_sub(requested);
-                for (id, token) in ids {
-                    self.local_ids.issue(id, token);
-                }
+                self.local_ids.issue(&ids);
+            }
+            ToConnection::RenewIds => {
+                self.local_ids.renew();
+                self.request_ids();
             }
             ToConnection::Reset => self.on_reset(now),
             ToConnection::PacketTooBig {
@@ -776,7 +788,10 @@ impl Connection {
         let wanted = self.local_ids.wanted().saturating_sub(self.requested_ids);
         if wanted > 0 {
             self.requested_ids += wanted;
-            self.endpoint_events.push_back(ToEndpoint::NeedIds(wanted));
+            self.endpoint_events.push_back(ToEndpoint::NeedIds {
+                count: wanted,
+                has_any: self.local_ids.has_current(),
+            });
         }
     }
 
