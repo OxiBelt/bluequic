@@ -65,7 +65,7 @@ to the facade in the change that adds it to one of those crates;
 | `ack-frequency` | `bluequic-core`, `bluequic-tokio` | The ACK Frequency extension: endpoints ask their peers for fewer acknowledgments |
 | `receive-timestamps` | `bluequic-core`, `bluequic-tokio` | The Receive Timestamps extension: endpoints ask their peers when packets arrived |
 | `quic-lb` | `bluequic-core`, `bluequic-tls` | Connection IDs that a load balancer can route by: `bluequic::quic_lb`, and the key `bluequic::tls::LoadBalancerKey` |
-| `qlog` | `bluequic-core` | Logs of connections in the qlog format, for those that ask for it (`bluequic::qlog`) |
+| `qlog` | `bluequic-core`, `bluequic-tokio` | Logs of connections in the qlog format, for those that ask for it (`bluequic::qlog`), and writing them (`bluequic::tokio::qlog`) |
 | `testing` | `bluequic-core` only | The session without security; the facade does not offer it |
 
 `tls` is a default because QUIC cannot run without a cryptographic handshake
@@ -487,6 +487,22 @@ lock that nobody holds while waiting.
   stamps with the time of day, so a time from before the socket was last empty
   is not used: someone set the clock. Datagrams that the kernel coalesced have
   one time.
+- **qlog.** With the `qlog` feature, `EndpointBuilder::qlog` names an output for
+  the traces that the transport records (`bluequic_tokio::qlog`). `QlogDir`
+  makes a file for each connection; a `TraceOutput` can open any `AsyncWrite`, or
+  decline a connection. The connection's task takes the records from the
+  transport and writes them outside the lock, so a slow output delays nothing:
+  events wait in the bounded buffers of the task and the transport, and the
+  trace tells how many were left out. After an error, the connection goes on
+  without a trace. A connection that ended waits up to five seconds for the rest
+  to be written, and `Endpoint::wait_idle` waits with it, unless the endpoint
+  ended because its socket failed.
+  - The application must ask for traces. `QlogDir::from_env` reads `QLOGDIR`,
+    but nothing calls it by itself. `QLOGFILE`, which is optional, is not
+    supported: a file has one vantage point, and an endpoint can be both client
+    and server.
+  - File names contain a random number, because clients choose the Original
+    Destination Connection ID. Only their owner can read the files.
 
 - **Connection IDs.** `Endpoint::set_connection_ids` replaces the generator of a
   running endpoint, for example when the configuration of the load balancer
@@ -688,7 +704,8 @@ contradiction.
 | Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included; tests simulate one with two Tokio servers, also for several paths |
 | Multiple paths (RFC 10069) | Implemented; tested on simulated networks and over loopback, with browntls and with the `testing` session. Not yet tested with another implementation |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
-| Logs in the qlog format | The format, and the events of a connection's start, versions, parameters, state and end, of packets and their frames, keys, loss recovery, congestion control, streams, datagrams, timers and paths. Events of HTTP/3 do not exist yet, and `bluequic-tokio` does not take the records yet. |
+| Logs in the qlog format | The format, and the events of a connection's start, versions, parameters, state and end, of packets and their frames, keys, loss recovery, congestion control, streams, datagrams, timers and paths. Events of HTTP/3 do not exist yet. |
+| Writing qlog traces in `bluequic-tokio` | Implemented; one file for each connection, or an output of the application |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |
 | Receive Timestamps (draft-ietf-quic-receive-ts-04) | Implemented; tested on a simulated network, and with the kernel's times on loopback, between bluequic endpoints only |

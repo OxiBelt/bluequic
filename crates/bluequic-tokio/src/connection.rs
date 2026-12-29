@@ -34,11 +34,13 @@ mod output;
 mod paths;
 #[cfg(feature = "receive-timestamps")]
 mod receive_timestamps;
+mod trace;
 
 #[cfg(feature = "ack-frequency")]
 pub(crate) use driver::TIMER_GRANULARITY;
 pub(crate) use driver::{Answer, ConnectionDriver, Inbox, Report, ReportKind};
 pub use paths::{Path, PathEvents};
+pub(crate) use trace::Output as TraceOutput;
 
 /// How many tokens for later connections wait for the application. A server
 /// can send any number; the newest are worth the most.
@@ -572,6 +574,24 @@ impl Connection {
     /// use this connection.
     pub fn with_session<T>(&self, read: impl FnOnce(&dyn Session) -> T) -> T {
         read(self.0.0.lock().transport.session())
+    }
+
+    /// Records events of the application or of its protocol in the
+    /// connection's qlog trace. Without a trace, `record` is not called and the
+    /// result is `None`.
+    ///
+    /// The connection stands still meanwhile, so `record` must not block or
+    /// use this connection.
+    #[cfg(feature = "qlog")]
+    pub fn with_qlog<T>(
+        &self,
+        record: impl FnOnce(&mut bluequic_core::qlog::Trace) -> T,
+    ) -> Option<T> {
+        let shared = &*self.0.0;
+        let state = &mut *shared.lock();
+        let result = record(state.transport.qlog(shared.clock.now())?);
+        state.wake_driver();
+        Some(result)
     }
 
     /// Waits for a token of the server for a later connection to it.

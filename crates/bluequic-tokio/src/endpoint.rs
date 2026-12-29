@@ -21,7 +21,7 @@ use tokio::sync::{Notify, mpsc};
 
 use crate::clock::Clock;
 use crate::connection::{
-    Answer, Connecting, ConnectionDriver, Inbox, Report, Shared as SharedConnection,
+    Answer, Connecting, ConnectionDriver, Inbox, Report, Shared as SharedConnection, TraceOutput,
 };
 use crate::error::{ConnectError, ConnectionError};
 use crate::session::{SessionDriver, SessionDrivers};
@@ -51,6 +51,7 @@ struct Shared {
     clock: Clock,
     runtime: runtime::Handle,
     session_drivers: Option<SessionDrivers>,
+    trace_output: TraceOutput,
     /// For the tasks of new connections.
     outbox: mpsc::UnboundedSender<Report>,
     handles: AtomicUsize,
@@ -141,6 +142,7 @@ impl Shared {
             },
             self.outbox.clone(),
             session_driver,
+            self.trace_output.clone(),
         );
         let connection = driver.shared().clone();
         let connecting = Connecting::new(connection.clone());
@@ -224,6 +226,7 @@ impl Endpoint {
             server: None,
             sockets: Vec::new(),
             session_drivers: default_session_drivers(),
+            trace_output: TraceOutput::default(),
         }
     }
 
@@ -503,6 +506,7 @@ pub struct EndpointBuilder {
     server: Option<ServerConfig>,
     sockets: Vec<Arc<dyn DatagramSocket>>,
     session_drivers: Option<SessionDrivers>,
+    trace_output: TraceOutput,
 }
 
 impl EndpointBuilder {
@@ -558,6 +562,19 @@ impl EndpointBuilder {
         self
     }
 
+    /// Has the qlog traces of connections, in both roles, written to `output`
+    /// (see [`qlog`](crate::qlog)). By default, nothing is recorded.
+    ///
+    /// [`EndpointConfig::qlog`] chooses what the traces contain; without it, the
+    /// default applies. The endpoint sets its
+    /// [`unix_time_of_origin`](bluequic_core::qlog::Config::unix_time_of_origin)
+    /// from the system's clock.
+    #[cfg(feature = "qlog")]
+    pub fn qlog(mut self, output: impl crate::qlog::TraceOutput) -> Self {
+        self.trace_output.output = Some(Arc::new(output));
+        self
+    }
+
     /// Starts the endpoint on a new UDP socket bound to `addr`.
     ///
     /// The endpoint and its connections run on the current Tokio runtime.
@@ -579,11 +596,17 @@ impl EndpointBuilder {
     /// # Panics
     ///
     /// Panics if the runtime has time disabled.
-    pub fn start(self, socket: Arc<dyn DatagramSocket>) -> io::Result<Endpoint> {
+    #[cfg_attr(not(feature = "qlog"), allow(unused_mut, reason = "for qlog"))]
+    pub fn start(mut self, socket: Arc<dyn DatagramSocket>) -> io::Result<Endpoint> {
         let runtime = runtime::Handle::try_current().map_err(io::Error::other)?;
         // Now rather than when the first connection starts.
         drop(tokio::time::sleep(Duration::ZERO));
         let clock = Clock::new();
+        #[cfg(feature = "qlog")]
+        if self.trace_output.output.is_some() {
+            let qlog = self.config.qlog.get_or_insert_default();
+            qlog.unix_time_of_origin = Some(clock.unix_time_of_origin());
+        }
         let server = self.server.map(|mut config| {
             config.unix_time_of_origin = clock.unix_time_of_origin();
             #[cfg(feature = "ack-frequency")]
@@ -609,6 +632,7 @@ impl EndpointBuilder {
             clock,
             runtime,
             session_drivers: self.session_drivers,
+            trace_output: self.trace_output,
             outbox,
             handles: AtomicUsize::new(1),
             incoming: Notify::new(),

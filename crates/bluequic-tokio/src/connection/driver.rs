@@ -9,14 +9,15 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bluequic_core::{
-    Connection as Transport, ConnectionEvent, ConnectionHandle, EndpointEvent, Instant, PathInfo,
-    SocketId, TransportErrorCode, VarInt,
+    Connection as Transport, ConnectionEvent, ConnectionHandle, EndpointEvent, PathInfo, SocketId,
+    TransportErrorCode, VarInt,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Sleep, sleep_until};
 
-use super::Shared;
 use super::output::Output;
+use super::trace::{LINGER, Trace};
+use super::{Shared, TraceOutput};
 use crate::clock::Clock;
 use crate::endpoint::{EndpointRef, InUse, Links, SocketLink};
 use crate::error::ConnectionError;
@@ -33,8 +34,6 @@ pub(crate) const TIMER_GRANULARITY: Duration = Duration::from_millis(1);
 /// The longest time between two looks at the timers while a deadline stays in
 /// the past. It hides later ones, which this delays.
 const MAX_TIMER_PAUSE: Duration = Duration::from_millis(32);
-
-const FAR_FUTURE: Instant = Instant::from_origin(Duration::MAX);
 
 /// What a connection's task sends to the endpoint's task.
 pub(crate) type Report = (ConnectionHandle, ReportKind);
@@ -85,8 +84,11 @@ pub(crate) struct ConnectionDriver {
     inbox: Inbox,
     outbox: mpsc::UnboundedSender<Report>,
     session: Option<Box<dyn SessionDriver>>,
+    trace: Trace,
     /// The endpoint knows that the transport is done.
     drained: bool,
+    /// Only the trace is left to do, until the timer fires.
+    finishing: bool,
     /// Still set in `drop` if polling the task panicked.
     polling: bool,
     output: Output,
@@ -106,6 +108,7 @@ impl ConnectionDriver {
         inbox: Inbox,
         outbox: mpsc::UnboundedSender<Report>,
         session: Option<Box<dyn SessionDriver>>,
+        trace: TraceOutput,
     ) -> Self {
         Self {
             in_use: InUse {
@@ -120,7 +123,9 @@ impl ConnectionDriver {
             inbox,
             outbox,
             session,
+            trace: Trace::New(trace),
             drained: false,
+            finishing: false,
             polling: false,
             output: Output::default(),
             timer: Box::pin(sleep_until(tokio::time::Instant::now())),
@@ -273,7 +278,9 @@ impl ConnectionDriver {
             let code = VarInt::from_u32(0);
             state.transport.close(self.clock.now(), code, b"");
             // A closed connection only waits for time to pass.
-            state.transport.handle_timeout(FAR_FUTURE);
+            if let Some(end) = state.transport.poll_timeout() {
+                state.transport.handle_timeout(end);
+            }
             self.shared.process_events(state);
         }
         self.notify_endpoint();
@@ -321,7 +328,23 @@ impl Future for ConnectionDriver {
 }
 
 impl ConnectionDriver {
+    /// Writes the end of the trace. Everything else is over.
+    fn finish(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if !self.finishing {
+            self.finishing = true;
+            let until = tokio::time::Instant::now() + LINGER;
+            self.timer.as_mut().reset(until);
+        }
+        if self.trace.finish(cx, &self.shared).is_ready() {
+            return Poll::Ready(());
+        }
+        self.timer.as_mut().poll(cx)
+    }
+
     fn run(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.finishing {
+            return self.finish(cx);
+        }
         // First, so that a call from a handle during this poll wakes it.
         {
             let state = &mut *self.shared.lock();
@@ -330,11 +353,13 @@ impl ConnectionDriver {
                 None => state.driver = Some(cx.waker().clone()),
             }
         }
+        self.trace.open(&self.shared);
         let mut more = match self.receive(cx) {
             Ok(more) => more,
             Err(error) => {
                 self.shared.end(&mut self.shared.lock(), error);
-                return Poll::Ready(());
+                self.drain();
+                return self.finish(cx);
             }
         };
         // Datagrams came first: one may hold the acknowledgment that a timer
@@ -347,8 +372,10 @@ impl ConnectionDriver {
         self.check_sockets();
         more |= (self.output).send(cx, &self.shared, &self.sockets, self.clock);
         if self.notify_endpoint() {
-            return Poll::Ready(());
+            return self.finish(cx);
         }
+        // Whatever the output does not take now can wait.
+        let _ = self.trace.write(cx, &self.shared);
         // Last, because sending arms timers.
         more |= self.arm_timer(cx);
         if more {
@@ -371,6 +398,7 @@ impl Drop for ConnectionDriver {
         // If the transport itself panicked, it may do so again. That must not
         // end the process.
         let _ = catch_unwind(AssertUnwindSafe(|| self.drain()));
+        self.trace.stop(&self.shared);
         self.shared.end(&mut self.shared.lock(), error);
         let _ = self.outbox.send((self.handle, ReportKind::Gone));
     }
