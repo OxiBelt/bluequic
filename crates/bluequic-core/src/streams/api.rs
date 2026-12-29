@@ -115,6 +115,27 @@ impl Streams {
         Ok(())
     }
 
+    /// Ends a stream, but still delivers its beginning.
+    pub(crate) fn reset_at(
+        &mut self,
+        id: StreamId,
+        error_code: VarInt,
+        reliable_size: u64,
+    ) -> Result<(), ResetAtError> {
+        let _ = (id, error_code, reliable_size);
+        Err(ResetAtError::Unsupported)
+    }
+
+    /// Whether the peer takes RESET_STREAM_AT frames.
+    pub(crate) fn supports_reset_at(&self) -> bool {
+        false
+    }
+
+    /// How much was written to a stream.
+    pub(crate) fn bytes_written(&self, id: StreamId) -> Option<u64> {
+        self.send.get(&id).map(|send| send.data.end())
+    }
+
     /// Sets the priority of a stream; the default is 0, and data of streams
     /// with a higher one is sent first.
     pub(crate) fn set_priority(&mut self, id: StreamId, priority: i32) -> Result<(), WriteError> {

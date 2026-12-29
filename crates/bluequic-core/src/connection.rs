@@ -19,7 +19,7 @@ use crate::error::{TransportError, TransportErrorCode};
 use crate::recovery::PACKET_THRESHOLD;
 use crate::recovery::{Fingerprint, ReceivedPackets, Recovery, Space, TimerContext};
 use crate::streams::{
-    Assembler, ReadError, SendBuffer, StreamConfig, StreamEvent, Streams, WriteError,
+    Assembler, ReadError, ResetAtError, SendBuffer, StreamConfig, StreamEvent, Streams, WriteError,
 };
 use crate::time::Instant;
 use crate::transport_parameters::TransportParameters;
@@ -28,6 +28,7 @@ use crate::types::{Dir, Side, StreamId};
 #[cfg(feature = "ack-frequency")]
 mod ack_frequency;
 mod close;
+mod datagrams;
 mod error;
 #[cfg(feature = "extended-key-update")]
 mod extended;
@@ -78,6 +79,11 @@ pub enum Event {
         /// How many exchanges there were.
         generation: u64,
     },
+    /// A datagram arrived, after [`Connection::read_datagram`] found none.
+    DatagramsReadable,
+    /// There is room for datagrams, after
+    /// [`SendDatagramError::Blocked`](crate::SendDatagramError::Blocked).
+    DatagramsWritable,
     /// The connection is lost. This is the last event. It does not come after
     /// [`Connection::close`].
     Lost(ConnectionError),
@@ -651,6 +657,36 @@ impl Connection {
     /// Ends a stream at once. What was not delivered is dropped.
     pub fn reset(&mut self, id: StreamId, error_code: VarInt) -> Result<(), WriteError> {
         self.streams.reset(id, error_code)
+    }
+
+    /// Ends a stream at once, but still delivers its first `reliable_size`
+    /// bytes (draft-ietf-quic-reliable-stream-reset). The peer can read these,
+    /// then it learns of the reset. The stream may be
+    /// [finished](Self::finish). [`StreamEvent::Finished`] follows once the
+    /// peer received all that.
+    ///
+    /// Another call can only lower the size; to zero, [`Self::reset`] does so
+    /// too. The error code stays the first one, also if the peer asks to stop
+    /// sending.
+    ///
+    /// This needs [the support of the peer](Self::supports_reset_at).
+    pub fn reset_at(
+        &mut self,
+        id: StreamId,
+        error_code: VarInt,
+        reliable_size: u64,
+    ) -> Result<(), ResetAtError> {
+        self.streams.reset_at(id, error_code, reliable_size)
+    }
+
+    /// Whether the peer permits [`Self::reset_at`].
+    pub fn supports_reset_at(&self) -> bool {
+        self.streams.supports_reset_at()
+    }
+
+    /// How many bytes were written to a stream, unless it is gone.
+    pub fn bytes_written(&self, id: StreamId) -> Option<u64> {
+        self.streams.bytes_written(id)
     }
 
     /// Sets the priority of a stream. Data of streams with a higher priority

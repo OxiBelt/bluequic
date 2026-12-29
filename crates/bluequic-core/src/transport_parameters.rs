@@ -1,4 +1,5 @@
-//! Transport parameters (RFC 9000 §18, RFC 9368 §3).
+//! Transport parameters (RFC 9000 §18, RFC 9368 §3, RFC 9221 §3 and
+//! draft-ietf-quic-reliable-stream-reset §3).
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -10,7 +11,8 @@ use crate::codec::{Reader, UnexpectedEnd, VarInt, put_varint, put_varint_bytes, 
 use crate::error::{TransportError, TransportErrorCode};
 use crate::types::{Side, StreamId, Version};
 
-/// Transport parameter IDs (RFC 9000 §18.2, RFC 9368 §10.1).
+/// Transport parameter IDs (RFC 9000 §18.2, RFC 9368 §10.1, RFC 9221 §7.1,
+/// draft-ietf-quic-reliable-stream-reset §8.1).
 mod id {
     pub(super) const ORIGINAL_DESTINATION_CONNECTION_ID: u64 = 0x00;
     pub(super) const MAX_IDLE_TIMEOUT: u64 = 0x01;
@@ -38,6 +40,8 @@ mod id {
     pub(super) const MAX_RECEIVE_TIMESTAMPS_PER_ACK: u64 = 0x1fed_5311;
     #[cfg(feature = "receive-timestamps")]
     pub(super) const RECEIVE_TIMESTAMPS_EXPONENT: u64 = 0x1fed_5312;
+    pub(super) const RESET_STREAM_AT: u64 = 0x1d;
+    pub(super) const MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
 }
 
 /// The smallest `max_udp_payload_size` an endpoint may advertise.
@@ -116,6 +120,12 @@ pub struct TransportParameters {
     /// 20. It means nothing without `max_receive_timestamps_per_ack`.
     #[cfg(feature = "receive-timestamps")]
     pub receive_timestamps_exponent: u8,
+    /// The largest DATAGRAM frame the endpoint receives, with its type and
+    /// length; zero if it receives none (RFC 9221 §3).
+    pub max_datagram_frame_size: u64,
+    /// Whether the endpoint receives RESET_STREAM_AT frames
+    /// (draft-ietf-quic-reliable-stream-reset §3).
+    pub reset_stream_at: bool,
 }
 
 impl Default for TransportParameters {
@@ -145,6 +155,8 @@ impl Default for TransportParameters {
             max_receive_timestamps_per_ack: 0,
             #[cfg(feature = "receive-timestamps")]
             receive_timestamps_exponent: 0,
+            max_datagram_frame_size: 0,
+            reset_stream_at: false,
         }
     }
 }
@@ -328,6 +340,13 @@ impl TransportParameters {
             id::MAX_RECEIVE_TIMESTAMPS_PER_ACK => {
                 self.max_receive_timestamps_per_ack = integer(value)?;
             }
+            id::MAX_DATAGRAM_FRAME_SIZE => self.max_datagram_frame_size = integer(value)?,
+            id::RESET_STREAM_AT => {
+                if !value.is_empty() {
+                    return Err(Invalid("reset_stream_at has a value"));
+                }
+                self.reset_stream_at = true;
+            }
             _ => {}
         }
         Ok(())
@@ -386,9 +405,14 @@ impl TransportParameters {
             put_varint(&mut out, id::STATELESS_RESET_TOKEN);
             put_varint_bytes(&mut out, token.as_bytes());
         }
-        if self.disable_active_migration {
-            put_varint(&mut out, id::DISABLE_ACTIVE_MIGRATION);
-            put_varint(&mut out, 0);
+        for (id, is_set) in [
+            (id::DISABLE_ACTIVE_MIGRATION, self.disable_active_migration),
+            (id::RESET_STREAM_AT, self.reset_stream_at),
+        ] {
+            if is_set {
+                put_varint(&mut out, id);
+                put_varint(&mut out, 0);
+            }
         }
         if let Some(preferred) = &self.preferred_address {
             put_varint(&mut out, id::PREFERRED_ADDRESS);
@@ -405,7 +429,7 @@ impl TransportParameters {
     }
 
     /// The integer parameters with their IDs.
-    fn integers(&self) -> [(u64, u64); 11] {
+    fn integers(&self) -> [(u64, u64); 12] {
         [
             (id::MAX_IDLE_TIMEOUT, self.max_idle_timeout),
             (id::MAX_UDP_PAYLOAD_SIZE, self.max_udp_payload_size),
@@ -430,6 +454,7 @@ impl TransportParameters {
                 id::ACTIVE_CONNECTION_ID_LIMIT,
                 self.active_connection_id_limit,
             ),
+            (id::MAX_DATAGRAM_FRAME_SIZE, self.max_datagram_frame_size),
         ]
     }
 
@@ -468,23 +493,58 @@ impl TransportParameters {
     /// (RFC 9000 §7.4.1).
     ///
     /// It may not if a limit went down that the client could have used
-    /// already. A lower `max_idle_timeout` or `max_udp_payload_size`, or a new
-    /// `disable_active_migration`, would only degrade the connection; that is
-    /// reason enough to refuse as well.
+    /// already, or if an extension is gone. A lower `max_idle_timeout` or
+    /// `max_udp_payload_size`, or a new `disable_active_migration`, would only
+    /// degrade the connection; that is reason enough to refuse as well.
     pub fn permits_zero_rtt_under(&self, remembered: &Self) -> bool {
-        let not_lower = |field: fn(&Self) -> u64| field(self) >= field(remembered);
+        // Every field is named here, so that none is added without a decision
+        // whether 0-RTT relies on it.
+        let Self {
+            max_idle_timeout,
+            max_udp_payload_size,
+            initial_max_data,
+            initial_max_stream_data_bidi_local,
+            initial_max_stream_data_bidi_remote,
+            initial_max_stream_data_uni,
+            initial_max_streams_bidi,
+            initial_max_streams_uni,
+            disable_active_migration,
+            active_connection_id_limit,
+            max_datagram_frame_size,
+            reset_stream_at,
+            // These belong to one connection or concern acknowledgments, and
+            // `remembered_for_zero_rtt` leaves them out.
+            original_destination_connection_id: _,
+            stateless_reset_token: _,
+            ack_delay_exponent: _,
+            max_ack_delay: _,
+            preferred_address: _,
+            initial_source_connection_id: _,
+            retry_source_connection_id: _,
+            version_information: _,
+            #[cfg(feature = "ack-frequency")]
+                min_ack_delay: _,
+            #[cfg(feature = "receive-timestamps")]
+                max_receive_timestamps_per_ack: _,
+            #[cfg(feature = "receive-timestamps")]
+                receive_timestamps_exponent: _,
+        } = *remembered;
         // An idle timeout of zero is the longest one.
-        let idle = |params: &Self| params.max_idle_timeout.wrapping_sub(1);
-        not_lower(|p| p.active_connection_id_limit)
-            && not_lower(|p| p.initial_max_data)
-            && not_lower(|p| p.initial_max_stream_data_bidi_local)
-            && not_lower(|p| p.initial_max_stream_data_bidi_remote)
-            && not_lower(|p| p.initial_max_stream_data_uni)
-            && not_lower(|p| p.initial_max_streams_bidi)
-            && not_lower(|p| p.initial_max_streams_uni)
-            && not_lower(|p| p.max_udp_payload_size)
-            && idle(self) >= idle(remembered)
-            && (remembered.disable_active_migration || !self.disable_active_migration)
+        let idle = |timeout: u64| timeout.wrapping_sub(1);
+        self.active_connection_id_limit >= active_connection_id_limit
+            && self.initial_max_data >= initial_max_data
+            && self.initial_max_stream_data_bidi_local >= initial_max_stream_data_bidi_local
+            && self.initial_max_stream_data_bidi_remote >= initial_max_stream_data_bidi_remote
+            && self.initial_max_stream_data_uni >= initial_max_stream_data_uni
+            && self.initial_max_streams_bidi >= initial_max_streams_bidi
+            && self.initial_max_streams_uni >= initial_max_streams_uni
+            && self.max_udp_payload_size >= max_udp_payload_size
+            && idle(self.max_idle_timeout) >= idle(max_idle_timeout)
+            && (disable_active_migration || !self.disable_active_migration)
+            // RFC 9221 §3.
+            && self.max_datagram_frame_size >= max_datagram_frame_size
+            // draft-ietf-quic-reliable-stream-reset §3.
+            && (self.reset_stream_at || !reset_stream_at)
     }
 
     /// These parameters of a server as a client may use them for 0-RTT on a
@@ -519,12 +579,14 @@ impl TransportParameters {
 const fn known_index(id: u64) -> Option<u32> {
     match id {
         0..=id::VERSION_INFORMATION => Some(id as u32),
+        id::RESET_STREAM_AT => Some(18),
+        id::MAX_DATAGRAM_FRAME_SIZE => Some(19),
         #[cfg(feature = "ack-frequency")]
-        id::MIN_ACK_DELAY => Some(18),
+        id::MIN_ACK_DELAY => Some(20),
         #[cfg(feature = "receive-timestamps")]
-        id::MAX_RECEIVE_TIMESTAMPS_PER_ACK => Some(19),
+        id::MAX_RECEIVE_TIMESTAMPS_PER_ACK => Some(21),
         #[cfg(feature = "receive-timestamps")]
-        id::RECEIVE_TIMESTAMPS_EXPONENT => Some(20),
+        id::RECEIVE_TIMESTAMPS_EXPONENT => Some(22),
         _ => None,
     }
 }

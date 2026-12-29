@@ -39,6 +39,8 @@ fn all() -> TransportParameters {
         max_receive_timestamps_per_ack: 300,
         #[cfg(feature = "receive-timestamps")]
         receive_timestamps_exponent: 20,
+        max_datagram_frame_size: 65535,
+        reset_stream_at: true,
     }
 }
 
@@ -178,6 +180,12 @@ fn malformed_parameters_are_refused() {
         &[
             0x0f, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ],
+        // Extensions: a flag with a value, an integer with trailing bytes, and
+        // duplicates.
+        &[0x1d, 1, 0],
+        &[0x20, 2, 1, 1],
+        &[0x1d, 0, 0x1d, 0],
+        &[0x20, 1, 1, 0x20, 1, 1],
         // A reset token of 15 bytes.
         &[0x02, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     ];
@@ -230,7 +238,7 @@ fn malformed_version_information_is_refused() {
 fn zero_rtt_needs_limits_that_did_not_shrink() {
     let old = all();
     assert!(old.permits_zero_rtt_under(&old));
-    let lowered: [fn(&mut TransportParameters); 11] = [
+    let lowered: [fn(&mut TransportParameters); 14] = [
         |p| p.active_connection_id_limit -= 1,
         |p| p.initial_max_data -= 1,
         |p| p.initial_max_stream_data_bidi_local -= 1,
@@ -242,6 +250,9 @@ fn zero_rtt_needs_limits_that_did_not_shrink() {
         |p| p.max_idle_timeout -= 1,
         |p| p.initial_max_data = 0,
         |p| p.initial_max_streams_uni = 0,
+        |p| p.max_datagram_frame_size -= 1,
+        |p| p.max_datagram_frame_size = 0,
+        |p| p.reset_stream_at = false,
     ];
     for lower in lowered {
         let mut new = all();
@@ -269,6 +280,8 @@ fn remembered_parameters_leave_out_the_old_connection() {
     assert_eq!(remembered.stateless_reset_token, None);
     assert_eq!(remembered.preferred_address, None);
     assert_eq!(remembered.initial_max_data, all().initial_max_data);
+    assert_eq!(remembered.max_datagram_frame_size, 65535);
+    assert!(remembered.reset_stream_at);
     // What is left is what a client may store and send 0-RTT under.
     assert!(decode(Side::Client, &remembered.encode(Side::Client).unwrap()).is_ok());
 }

@@ -14,9 +14,8 @@ const FORMAT: u8 = 1;
 
 /// The server's parameters in the form that goes into a ticket.
 ///
-/// Parameters that [`TransportParameters`] does not know are not in it. An
-/// extension whose limit 0-RTT relies on, such as RFC 9221, has to be added
-/// there first.
+/// Parameters that [`TransportParameters`] does not know are not in it. The
+/// transport of a client uses no such extension.
 pub(crate) fn stored(params: &TransportParameters) -> Option<Vec<u8>> {
     let encoded = params.remembered_for_zero_rtt().encode(Side::Server).ok()?;
     let mut out = Vec::with_capacity(1 + encoded.len());
@@ -27,10 +26,18 @@ pub(crate) fn stored(params: &TransportParameters) -> Option<Vec<u8>> {
 
 /// Whether a server with `params` can accept 0-RTT with a ticket that holds
 /// `stored`. False if that is not from [`stored`].
+///
+/// It may come from a server with another version of this crate that knows more
+/// extensions. A client may rely on those (RFC 9221 §3), so a parameter that
+/// this version would not store permits nothing.
 pub(crate) fn permitted(params: &TransportParameters, stored: &[u8]) -> bool {
     match stored.split_first() {
-        Some((&FORMAT, remembered)) => TransportParameters::decode(Side::Server, remembered)
-            .is_ok_and(|remembered| params.permits_zero_rtt_under(&remembered)),
+        Some((&FORMAT, encoded)) => {
+            TransportParameters::decode(Side::Server, encoded).is_ok_and(|remembered| {
+                self::stored(&remembered).as_deref() == Some(stored)
+                    && params.permits_zero_rtt_under(&remembered)
+            })
+        }
         _ => false,
     }
 }
@@ -52,6 +59,27 @@ mod tests {
         assert!(permitted(&params(1000), &ticket));
         assert!(permitted(&params(1001), &ticket));
         assert!(!permitted(&params(999), &ticket));
+    }
+
+    #[test]
+    fn an_extension_must_not_disappear() {
+        let mut extended = params(1000);
+        extended.max_datagram_frame_size = 100;
+        extended.reset_stream_at = true;
+        let ticket = stored(&extended).unwrap();
+        assert!(permitted(&extended, &ticket));
+        assert!(!permitted(&params(1000), &ticket));
+        assert!(permitted(&extended, &stored(&params(1000)).unwrap()));
+    }
+
+    /// A reserved parameter (RFC 9000 §18.1) stands for one that only a later
+    /// version knows.
+    #[test]
+    fn an_unknown_extension_permits_nothing() {
+        let mut ticket = stored(&params(1000)).unwrap();
+        assert!(permitted(&params(1000), &ticket));
+        ticket.extend_from_slice(&[27, 1, 7]);
+        assert!(!permitted(&params(1000), &ticket));
     }
 
     #[test]

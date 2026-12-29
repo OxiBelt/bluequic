@@ -1,4 +1,5 @@
-//! Frames (RFC 9000 §19).
+//! Frames (RFC 9000 §19, RFC 9221 §4, draft-ietf-quic-reliable-stream-reset
+//! §4).
 
 use alloc::vec::Vec;
 
@@ -61,6 +62,11 @@ pub(crate) mod ty {
     pub(crate) const ACK_RECEIVE_TIMESTAMPS: u64 = 0x0317_8307;
     #[cfg(feature = "receive-timestamps")]
     pub(crate) const ACK_RECEIVE_TIMESTAMPS_ECN: u64 = 0x0317_8308;
+    /// draft-ietf-quic-reliable-stream-reset §4.
+    pub(crate) const RESET_STREAM_AT: u64 = 0x24;
+    /// RFC 9221 §4. The data extends to the end of the packet.
+    pub(crate) const DATAGRAM: u64 = 0x30;
+    pub(crate) const DATAGRAM_LEN: u64 = 0x31;
 }
 
 /// A frame, borrowing its data from the packet.
@@ -74,6 +80,13 @@ pub(crate) enum Frame<'a> {
         id: StreamId,
         error_code: VarInt,
         final_size: u64,
+    },
+    ResetStreamAt {
+        id: StreamId,
+        error_code: VarInt,
+        final_size: u64,
+        /// How much of the stream is still delivered; at most the final size.
+        reliable_size: u64,
     },
     StopSending {
         id: StreamId,
@@ -135,6 +148,12 @@ pub(crate) enum Frame<'a> {
     AckFrequency(AckFrequency),
     #[cfg(feature = "ack-frequency")]
     ImmediateAck,
+    Datagram {
+        data: &'a [u8],
+        /// The size of the frame with its type and length, which
+        /// `max_datagram_frame_size` limits.
+        frame_size: usize,
+    },
 }
 
 /// An ACK_FREQUENCY frame (draft-ietf-quic-ack-frequency-14 §4).
@@ -213,6 +232,16 @@ impl Frame<'_> {
             } => {
                 let fields = [id.into_u64(), error_code.into_u64(), final_size];
                 put_fields(out, ty::RESET_STREAM, &fields);
+            }
+            Self::ResetStreamAt {
+                id,
+                error_code,
+                final_size,
+                reliable_size,
+            } => {
+                let (id, error_code) = (id.into_u64(), error_code.into_u64());
+                let fields = [id, error_code, final_size, reliable_size];
+                put_fields(out, ty::RESET_STREAM_AT, &fields);
             }
             Self::StopSending { id, error_code } => {
                 put_fields(
@@ -297,6 +326,12 @@ impl Frame<'_> {
             }
             #[cfg(feature = "ack-frequency")]
             Self::ImmediateAck => put_varint(out, ty::IMMEDIATE_ACK),
+            // Always with a length: what follows the last frame of a packet may
+            // be padding.
+            Self::Datagram { data, .. } => {
+                put_varint(out, ty::DATAGRAM_LEN);
+                put_varint_bytes(out, data);
+            }
         }
     }
 }
@@ -354,7 +389,7 @@ pub(crate) const fn stream_header_len(id: StreamId, offset: u64, len: usize) -> 
 /// Whether this crate knows a frame type.
 pub(crate) const fn is_known(ty: u64) -> bool {
     match ty {
-        0..=ty::HANDSHAKE_DONE => true,
+        0..=ty::HANDSHAKE_DONE | ty::RESET_STREAM_AT | ty::DATAGRAM | ty::DATAGRAM_LEN => true,
         #[cfg(feature = "ack-frequency")]
         ty::IMMEDIATE_ACK | ty::ACK_FREQUENCY => true,
         #[cfg(feature = "receive-timestamps")]
@@ -364,7 +399,8 @@ pub(crate) const fn is_known(ty: u64) -> bool {
 }
 
 /// Whether a frame type may be in a packet of this level (RFC 9000 §12.4,
-/// Table 3 with erratum 7365, and §12.5).
+/// Table 3 with erratum 7365, and §12.5). Extensions are for application data
+/// only (RFC 9221 §5, draft-ietf-quic-reliable-stream-reset §4).
 pub(crate) const fn is_permitted(ty: u64, level: EncryptionLevel) -> bool {
     match level {
         EncryptionLevel::OneRtt => true,

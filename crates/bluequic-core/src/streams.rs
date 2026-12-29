@@ -21,7 +21,7 @@ pub(crate) use assembler::Assembler;
 pub use recv::ReadError;
 use recv::{Received, Recv};
 use send::Send;
-pub use send::WriteError;
+pub use send::{ResetAtError, WriteError};
 pub(crate) use send_buffer::SendBuffer;
 
 /// The largest value of a flow control limit.
@@ -47,13 +47,14 @@ pub enum StreamEvent {
         /// The stream.
         id: StreamId,
     },
-    /// The peer received everything of a finished stream.
+    /// The peer received everything of a finished stream, or what
+    /// [`Connection::reset_at`](crate::Connection::reset_at) promised of one.
     Finished {
         /// The stream.
         id: StreamId,
     },
     /// The peer asked to stop sending. The stream was reset with the same
-    /// code.
+    /// code, unless it had one from an earlier reset.
     Stopped {
         /// The stream.
         id: StreamId,
@@ -308,6 +309,12 @@ impl Streams {
                 })
                 .map_err(|error| error.with_frame_type(ty::RESET_STREAM))
             }
+            // This endpoint did not announce that it knows the frame.
+            Frame::ResetStreamAt { .. } => Err(TransportError::new(
+                TransportErrorCode::FRAME_ENCODING_ERROR,
+                "unknown frame type",
+            )
+            .with_frame_type(ty::RESET_STREAM_AT)),
             Frame::StreamDataBlocked { id, .. } => self.check_id(id, true, ty::STREAM_DATA_BLOCKED),
             Frame::StopSending { id, error_code } => {
                 self.check_id(id, false, ty::STOP_SENDING)?;

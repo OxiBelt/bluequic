@@ -109,6 +109,21 @@ fn parse_body<'a>(r: &mut Reader<'a>, ty: u64) -> Result<Frame<'a>, Malformed> {
             error_code: error_code(r)?,
             final_size: r.varint()?,
         },
+        ty::RESET_STREAM_AT => {
+            let id = stream_id(r)?;
+            let error_code = error_code(r)?;
+            let final_size = r.varint()?;
+            let reliable_size = r.varint()?;
+            if reliable_size > final_size {
+                return Err(Malformed::encoding("reliable size above the final size"));
+            }
+            Frame::ResetStreamAt {
+                id,
+                error_code,
+                final_size,
+                reliable_size,
+            }
+        }
         ty::STOP_SENDING => Frame::StopSending {
             id: stream_id(r)?,
             error_code: error_code(r)?,
@@ -187,6 +202,17 @@ fn parse_body<'a>(r: &mut Reader<'a>, ty: u64) -> Result<Frame<'a>, Malformed> {
             max_ack_delay: r.varint()?,
             reordering: r.varint()?,
         }),
+        ty::DATAGRAM | ty::DATAGRAM_LEN => {
+            let after_type = r.remaining();
+            let data = match ty {
+                ty::DATAGRAM => r.take_rest(),
+                _ => r.varint_bytes()?,
+            };
+            Frame::Datagram {
+                data,
+                frame_size: varint_len(ty) + after_type - r.remaining(),
+            }
+        }
         _ => return Err(Malformed::encoding("unknown frame type")),
     })
 }
