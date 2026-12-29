@@ -27,31 +27,48 @@ fn endpoints() -> (Endpoint, Endpoint) {
     )
 }
 
-async fn exchange(client: &Endpoint, server: SocketAddr, len: usize) {
+/// Sends `len` bytes there and back. Returns the size that the client's
+/// datagrams may have in the end.
+async fn exchange(client: &Endpoint, server: SocketAddr, len: usize) -> u16 {
     let connecting = client.connect(client_config(), server, "localhost");
     let connection = connecting.unwrap().await.unwrap();
     let (mut send, mut recv) = connection.open_bi().await.unwrap();
     let data = pattern(len);
     let ((), received) = tokio::join!(send_all(&mut send, &data), read_all(&mut recv));
     assert!(received == data);
-    // Loopback has room for more than the smallest datagram.
-    #[cfg(target_os = "linux")]
-    assert!(len < 1_000_000 || connection.max_datagram_size() > 1_200);
+    let size = connection.max_datagram_size();
     connection.close(VarInt::from_u32(0), b"done");
+    size
+}
+
+fn serve(server: &Endpoint) -> tokio::task::JoinHandle<()> {
+    let server = server.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = server.accept().await {
+            tokio::spawn(async move { echo(incoming.accept().unwrap().await.unwrap()).await });
+        }
+    })
+}
+
+/// Only a connection on its own can tell this. Where many share a socket, its
+/// buffer overflows, and a sender that loses nothing but large datagrams goes
+/// back to the smallest ones (RFC 8899 §4.3).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loopback_has_room_for_more_than_the_smallest_datagram() {
+    let (client, server) = endpoints();
+    let accepting = serve(&server);
+    let size = exchange(&client, server.local_addr().unwrap(), 100_000).await;
+    assert!(size > 1_200, "{size}");
+    server.close(VarInt::from_u32(0), b"");
+    accepting.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn many_connections_share_two_sockets() {
     let (client, server) = endpoints();
     let addr = server.local_addr().unwrap();
-    let accepting = tokio::spawn({
-        let server = server.clone();
-        async move {
-            while let Some(incoming) = server.accept().await {
-                tokio::spawn(async move { echo(incoming.accept().unwrap().await.unwrap()).await });
-            }
-        }
-    });
+    let accepting = serve(&server);
     let exchanges = (0..20).map(|i| {
         let client = client.clone();
         tokio::spawn(async move { exchange(&client, addr, 100_000 * i).await })
