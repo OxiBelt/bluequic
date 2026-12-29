@@ -17,7 +17,11 @@ pub trait Transport {
     /// How many streams of a kind the peer may have opened in total.
     fn remote_stream_limit(&self, dir: Dir) -> u64;
 
-    /// Reads from a stream. `Ok(0)` for a buffer with room is the end.
+    /// Reads from a stream. `Ok(0)` for a buffer with room is the end. An
+    /// empty buffer asks for a
+    /// [`Readable`](bluequic_core::StreamEvent::Readable) event if the peer
+    /// resets the stream, whatever else there is to read. A reset that promises
+    /// data counts once that was read.
     fn read(&mut self, id: StreamId, out: &mut [u8]) -> Result<usize, ReadError>;
 
     /// Discards what a stream receives and asks the peer to stop sending.
@@ -26,7 +30,9 @@ pub trait Transport {
     /// How many bytes [`Self::write`] would take now.
     fn writable(&self, id: StreamId) -> Result<u64, WriteError>;
 
-    /// Writes to a stream, and returns how many bytes it took.
+    /// Writes to a stream, and returns how many bytes it took: at least one
+    /// unless `data` is empty. If it can take none, it returns
+    /// [`WriteError::Blocked`].
     fn write(&mut self, id: StreamId, data: &[u8]) -> Result<usize, WriteError>;
 
     /// Ends a stream after what was written.

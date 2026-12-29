@@ -106,10 +106,11 @@ impl Request {
         {
             return error("invalid authority");
         }
+        self.check_host()?;
         if self.is_connect() {
             return match (&self.scheme, &self.path, &self.authority) {
-                (None, None, Some(_)) => Ok(()),
-                _ => error("CONNECT needs an authority and nothing else"),
+                (None, None, Some(authority)) if has_port(authority) => Ok(()),
+                _ => error("CONNECT needs a host with a port and nothing else"),
             };
         }
         let (Some(scheme), Some(path)) = (&self.scheme, &self.path) else {
@@ -121,14 +122,15 @@ impl Request {
         if !path.bytes().all(is_path_byte) {
             return error("invalid path");
         }
-        self.check_host()?;
         if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            if self.authority.is_none() && self.fields.get("host").is_none() {
-                return error("request without authority");
-            }
-            let userinfo = self.authority.as_ref().is_some_and(|it| it.contains('@'));
-            if userinfo {
-                return error("user information in the authority");
+            // If both are there, they are the same.
+            let authority = self.authority.as_ref().map(String::as_bytes);
+            match authority.or(self.fields.get("host")) {
+                None => return error("request without authority"),
+                Some(authority) if authority.contains(&b'@') => {
+                    return error("user information in the authority");
+                }
+                Some(_) => {}
             }
             let is_asterisk = path == "*" && self.method == "OPTIONS";
             if !path.starts_with('/') && !is_asterisk {
@@ -233,6 +235,19 @@ fn is_authority(value: &[u8]) -> bool {
     let is_valid =
         |byte: &u8| byte.is_ascii_graphic() && !matches!(byte, b'/' | b'?' | b'#' | b'\\');
     !value.is_empty() && value.iter().all(is_valid)
+}
+
+/// Whether an authority is a host and a port and nothing else, as CONNECT
+/// needs it (RFC 9110 §9.3.6).
+fn has_port(authority: &str) -> bool {
+    let port = |port: &str| {
+        let is_number = port.bytes().all(|byte| byte.is_ascii_digit());
+        is_number && port.parse::<u16>().is_ok_and(|port| port > 0)
+    };
+    !authority.contains('@')
+        && authority
+            .rsplit_once(':')
+            .is_some_and(|(host, number)| !host.is_empty() && port(number))
 }
 
 /// RFC 3986 §3.1.
