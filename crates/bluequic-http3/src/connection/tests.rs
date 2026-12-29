@@ -9,6 +9,7 @@ use super::*;
 
 mod control;
 mod messages;
+mod priorities;
 mod quic;
 mod random;
 mod shutdown;

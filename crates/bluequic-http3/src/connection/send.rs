@@ -84,6 +84,10 @@ impl Send {
         self.no_content = request.method == "HEAD";
     }
 
+    pub(super) const fn is_connect(&self) -> bool {
+        self.is_connect
+    }
+
     pub(super) const fn is_done(&self) -> bool {
         self.is_done
     }

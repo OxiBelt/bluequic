@@ -507,6 +507,14 @@ transport on.
 - **Shutdown.** `announce_shutdown` tells the client to stop, `shutdown` refuses
   what arrives from then on. A client learns which of its requests the server
   did not process, and can send them on another connection.
+- **Priorities.** A response has the priority of the `priority` field of its
+  request, which a PRIORITY_UPDATE frame, the server's application and the
+  `priority` field of the response can change. The latest one counts, but the
+  header field of the request never replaces an update that overtook it. The
+  urgency becomes the priority of the stream in the transport. There, responses
+  of one urgency take turns, and those that are not incremental hand their turn
+  to the first of them. An invalid value is ignored. Tunnels always share the
+  bandwidth.
 - **Messages.** `Request`, `Response` and `Fields` hold only what may be sent.
   The rules of RFC 9114 §4 apply to both directions, so a malformed message
   neither leaves nor arrives. The content is not checked beyond its length.
@@ -583,4 +591,4 @@ contradiction.
 | Certificate status lookups (`ocsp`) | Implemented; tested in [Docker](../tests/e2e/README.md) against the OCSP responders of OpenSSL and cfssl |
 | TLS failures and session data in `bluequic-tokio` | Implemented |
 | Choosing a server's TLS configuration by ClientHello | Implemented; with Encrypted Client Hello the choice sees the outer ClientHello |
-| HTTP/3: requests, responses, QPACK, graceful shutdown | State machine implemented; tested over a transport in memory and over `bluequic-core` on a simulated network. No server push, no priorities and no I/O yet |
+| HTTP/3: requests, responses, QPACK, graceful shutdown, priorities | State machine implemented; tested over a transport in memory and over `bluequic-core` on a simulated network. No server push and no I/O yet |

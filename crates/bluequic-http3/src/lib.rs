@@ -40,6 +40,7 @@ mod message;
 mod priority;
 mod qpack;
 mod settings;
+mod structured;
 mod transport;
 
 pub use bluequic_core;

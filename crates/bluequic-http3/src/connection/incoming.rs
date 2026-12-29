@@ -189,7 +189,9 @@ impl Connection {
         let is_misplaced = match ty {
             ty::DATA | ty::HEADERS | ty::PUSH_PROMISE => true,
             // Only a client sends it.
-            ty::MAX_PUSH_ID => self.side.is_client(),
+            ty::MAX_PUSH_ID | ty::PRIORITY_UPDATE | ty::PRIORITY_UPDATE_PUSH => {
+                self.side.is_client()
+            }
             _ => ty::is_from_http2(ty),
         };
         if is_misplaced {
@@ -213,6 +215,9 @@ impl Connection {
     ) -> Result<(), Error> {
         if ty == ty::SETTINGS {
             return self.on_settings(quic, payload);
+        }
+        if matches!(ty, ty::PRIORITY_UPDATE | ty::PRIORITY_UPDATE_PUSH) {
+            return self.on_priority_update(quic, ty, payload);
         }
         // The others have one integer.
         let value = match read_varint(payload) {
@@ -287,6 +292,11 @@ impl Connection {
 const fn is_control_frame(ty: u64) -> bool {
     matches!(
         ty,
-        ty::SETTINGS | ty::GOAWAY | ty::MAX_PUSH_ID | ty::CANCEL_PUSH
+        ty::SETTINGS
+            | ty::GOAWAY
+            | ty::MAX_PUSH_ID
+            | ty::CANCEL_PUSH
+            | ty::PRIORITY_UPDATE
+            | ty::PRIORITY_UPDATE_PUSH
     )
 }

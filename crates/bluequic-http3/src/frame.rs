@@ -16,6 +16,10 @@ pub(crate) mod ty {
     pub(crate) const PUSH_PROMISE: u64 = 0x05;
     pub(crate) const GOAWAY: u64 = 0x07;
     pub(crate) const MAX_PUSH_ID: u64 = 0x0d;
+    /// For a request stream (RFC 9218 §7.2).
+    pub(crate) const PRIORITY_UPDATE: u64 = 0xf0700;
+    /// For a push.
+    pub(crate) const PRIORITY_UPDATE_PUSH: u64 = 0xf0701;
 
     /// Whether HTTP/2 used the type for a frame that HTTP/3 does not have.
     pub(crate) const fn is_from_http2(ty: u64) -> bool {
