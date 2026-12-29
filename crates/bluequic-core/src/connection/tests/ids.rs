@@ -222,3 +222,46 @@ fn a_connection_with_one_path_shows_it() {
         Err(PathError::Last)
     );
 }
+
+/// Servers get their first configuration while connections exist.
+#[cfg(feature = "quic-lb")]
+#[test]
+fn a_load_balancer_finds_the_server_of_every_packet() {
+    use crate::quic_lb::{Config, ConfigId, Decoder, Generator, ServerId};
+
+    let server_id = ServerId::new(b"srv").unwrap();
+    let config = Config::new(ConfigId::new(2).unwrap(), 3, 4, None).unwrap();
+    let mut decoder = Decoder::new();
+    decoder.insert(config.clone());
+    let mut network = Network::new(server_config());
+    let endpoint = &mut network.server.endpoint;
+    let generator = Generator::unroutable(8).unwrap();
+    endpoint
+        .set_connection_ids(Some(Box::new(generator)))
+        .unwrap();
+    network.connect(client_config());
+    network.run(ms(200));
+
+    let endpoint = &mut network.server.endpoint;
+    let generator = Generator::new(config, server_id, 8, &*crypto(9)).unwrap();
+    endpoint
+        .set_connection_ids(Some(Box::new(generator)))
+        .unwrap();
+    let handle = *network.server.connections.keys().next().unwrap();
+    let event = endpoint.renew_ids(handle).unwrap();
+    let now = network.now;
+    network.server.conn().handle_event(now, event);
+    network.run(ms(200));
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, pattern(20_000));
+    let mut count = 0;
+    network.run_with(ms(300), &mut |packet| {
+        if packet.to == address(SERVER) {
+            assert_eq!(decoder.server_id(&packet.data[1..]), Ok(server_id));
+            count += 1;
+        }
+        true
+    });
+    assert!(count > 10);
+    assert_eq!(network.server.received[&id], (pattern(20_000), true));
+}

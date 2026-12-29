@@ -12,6 +12,8 @@
 //!   to answer a certificate status query or to read what TLS negotiated.
 //! * [`Random`], [`ResetKey`] and [`TokenKey`] are the other cryptography the
 //!   transport needs, from the same browntls provider.
+//! * With the feature `quic-lb`, `LoadBalancerKey` is the key of connection IDs
+//!   that a load balancer can route by.
 //!
 //! TLS 1.3 is RFC 9846, which obsoletes the RFC 8446 that RFC 9001 cites.
 //! Certificates are verified as the browntls configuration says.
@@ -33,6 +35,8 @@ mod early_data;
 mod endpoint;
 mod error;
 mod keys;
+#[cfg(feature = "quic-lb")]
+mod quic_lb;
 mod session;
 #[cfg(all(test, feature = "native"))]
 #[allow(clippy::unwrap_used)]
@@ -45,4 +49,6 @@ pub use crate::chooser::ServerConfigChooser;
 pub use crate::config::{ClientConfig, ServerConfig};
 pub use crate::endpoint::{Random, ResetKey, TokenKey};
 pub use crate::error::ConfigError;
+#[cfg(feature = "quic-lb")]
+pub use crate::quic_lb::LoadBalancerKey;
 pub use crate::session::TlsSession;

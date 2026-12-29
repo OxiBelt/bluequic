@@ -30,7 +30,8 @@
 //! Extensions that are still Internet-Drafts are behind a feature each, off by
 //! default: `ack-frequency` lets an endpoint ask its peer for fewer
 //! acknowledgments, and `receive-timestamps` lets it learn when its packets
-//! arrived.
+//! arrived. `quic-lb` adds the module `quic_lb`: connection IDs that a load
+//! balancer can route by.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -54,6 +55,8 @@ mod endpoint;
 mod error;
 mod frame;
 mod packet;
+#[cfg(feature = "quic-lb")]
+pub mod quic_lb;
 mod range_set;
 #[cfg(feature = "receive-timestamps")]
 mod receive_timestamps;

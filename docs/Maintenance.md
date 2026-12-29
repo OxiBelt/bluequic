@@ -30,6 +30,7 @@ cargo-vet audits exist.
 | Crate | Used by | Why |
 |---|---|---|
 | `browntls` | `bluequic-tls`; `bluequic-tokio` with `ocsp` | [TLS](#browntls). |
+| `browntls-crypto` | `bluequic-tls` with `quic-lb` | AES-128 as a block cipher for QUIC-LB. browntls uses it too, and its other interfaces offer no block cipher; keep both at one version. |
 | `titanium-press` | `bluequic-tls` with `zlib`, `brotli` or `zstd` | [Certificate compression](#titanium-press). |
 | `tokio` | `bluequic-tokio` | The runtime this crate is for. Its floor is the LTS line that browntls uses. |
 | `nix` | `bluequic-tokio`, Linux only | Safe `sendmsg` and `recvmsg` with control messages: the ECN field, the local address and segmentation offload. The alternative is `unsafe` code of our own. |

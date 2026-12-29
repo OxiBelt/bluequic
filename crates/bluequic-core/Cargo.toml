@@ -24,6 +24,9 @@ extended-key-update = []
 ack-frequency = []
 # The Receive Timestamps extension (draft-ietf-quic-receive-ts-04).
 receive-timestamps = []
+# Connection IDs that a load balancer can route by
+# (draft-ietf-quic-load-balancers).
+quic-lb = []
 # A cleartext handshake and checksum "protection" for tests of the transport
 # and of the I/O layers without a TLS library. It provides no security, so
 # the facade does not offer it.
