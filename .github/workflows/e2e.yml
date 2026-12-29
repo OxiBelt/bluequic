@@ -7,6 +7,9 @@ name: Docker E2E
 
 on:
   push:
+  # Only for forks: a branch of this repository is checked by its push, so the
+  # jobs skip its pull requests instead of running twice for one commit. The other
+  # jobs need `matrix`, so they are skipped with it.
   pull_request:
   schedule:
     - cron: '0 1 * * 1'
@@ -22,6 +25,7 @@ env:
 jobs:
   matrix:
     name: Generate E2E matrices
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
