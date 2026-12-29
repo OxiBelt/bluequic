@@ -6,6 +6,7 @@ use core::time::Duration;
 use super::close::State;
 use super::{Connection, ConnectionError, LaneView};
 use crate::crypto::EncryptionLevel;
+use crate::frame::SentFrame;
 use crate::recovery::Space;
 use crate::time::Instant;
 
@@ -121,7 +122,9 @@ impl Connection {
             // The path may be broken: another one takes over at once (RFC 10069
             // §5.7).
             if timeouts == 0 && self.recovery.pto_count() > 0 && self.has_better_path() {
-                let frames = self.recovery.frames_in_flight();
+                let mut frames = self.recovery.frames_in_flight();
+                // A second token would be a new one, not a copy.
+                frames.retain(|frame| !matches!(frame, SentFrame::NewToken));
                 self.on_lost_frames(Space::Data, &frames);
             }
         }

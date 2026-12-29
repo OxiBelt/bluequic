@@ -264,6 +264,9 @@ impl Connection {
         error_code: TransportErrorCode,
     ) -> Result<(), PathError> {
         self.check_open(id)?;
+        if !self.is_multipath() {
+            return Err(PathError::NotNegotiated);
+        }
         if !self.can_do_without(id.0) {
             return Err(PathError::Last);
         }

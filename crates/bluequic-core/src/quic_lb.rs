@@ -22,6 +22,9 @@
 //! [`Endpoint::renew_ids`] for each of their connections. A server that lost
 //! its configuration uses [`Generator::unroutable`].
 //!
+//! A server ID that appears in connection IDs without a key must not be used
+//! under a configuration with one (§8.7).
+//!
 //! [`Endpoint::set_connection_ids`]: crate::Endpoint::set_connection_ids
 //! [`Endpoint::renew_ids`]: crate::Endpoint::renew_ids
 
@@ -204,15 +207,22 @@ impl fmt::Debug for Config {
 
 /// Makes the connection IDs of one server.
 ///
-/// With a key, no nonce may be used twice under one configuration (§8.6), so
-/// the nonces count up from a random one. A new generator with the same
-/// configuration, as after a restart, starts at another random one. With short
-/// nonces the ranges of the two may overlap: take a new configuration then, or
-/// nonces of 8 bytes and more. When all nonces are used, the connection IDs
-/// are no longer routable; [`remaining`] tells how many are left.
+/// With a key, no nonce may be used twice under one configuration and server ID
+/// (§8.6), so the nonces count up from a random one. Two generators, as of two
+/// endpoints or before and after a restart, start at different random ones, and
+/// their ranges may overlap. Two connections could then get the same
+/// connection ID, and with a common reset key the same stateless reset token.
+/// So with nonces of less than 8 bytes, give each generator a server ID of its
+/// own, and take a new configuration after a restart.
+///
+/// Every connection ID takes a nonce, and clients decide how many they need:
+/// each attempt to connect takes some, and so does each connection ID that a
+/// client retires. Nonces of 4 bytes last only for small deployments. When
+/// all are used, the connection IDs are no longer routable, which with less
+/// than 8 bytes makes them shorter than §3.2 recommends. [`remaining`] tells
+/// how many are left; change the configuration in time.
 ///
 /// [`remaining`]: ConnectionIdGenerator::remaining
-#[derive(Debug)]
 pub struct Generator {
     /// `None` if the connection IDs are not routable.
     routing: Option<(Config, ServerId)>,
@@ -229,7 +239,7 @@ impl Generator {
     /// Connection IDs have `connection_id_len` bytes, which must be the
     /// [length](crate::EndpointConfig::connection_id_len) of those of the
     /// endpoint. What server ID and nonce leave is filled with random bytes.
-    /// All servers of a configuration should use the same length.
+    /// All servers of a configuration must use the same length.
     pub fn new(
         config: Config,
         server_id: ServerId,
@@ -291,6 +301,19 @@ impl Generator {
     /// Whether every nonce was used.
     fn is_exhausted(&self) -> bool {
         self.remaining == 0
+    }
+}
+
+impl fmt::Debug for Generator {
+    /// Leaves out the nonce, because the encryption is weaker against those who
+    /// know it (§8.7).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Generator")
+            .field("routing", &self.routing)
+            .field("connection_id_len", &self.connection_id_len)
+            .field("encodes_len", &self.encodes_len)
+            .field("remaining", &self.remaining)
+            .finish_non_exhaustive()
     }
 }
 
@@ -448,4 +471,4 @@ impl Decoder {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

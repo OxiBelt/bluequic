@@ -108,6 +108,7 @@ fn a_generator_must_keep_the_length() {
 #[test]
 fn renewed_ids_replace_all_others_on_every_path() {
     let mut network = tagged_network(Tagged::new(0xa1));
+    let (_, old, _) = network.client.conn().remote_ids.known().next().unwrap();
     renew(&mut network, Tagged::new(0xb2));
     // The first frames come last, and some twice.
     let mut held = 0;
@@ -123,6 +124,13 @@ fn renewed_ids_replace_all_others_on_every_path() {
     assert_eq!(server.local_ids.wanted(), 0);
 
     // Old ones lead nowhere, and the connection works as before.
+    let mut packet = alloc::vec![0x40; 100];
+    packet[1..9].copy_from_slice(old.as_slice());
+    let (now, client) = (network.now, address(CLIENT));
+    let endpoint = &mut network.server.endpoint;
+    let local = LocalAddress::default();
+    let event = endpoint.handle_datagram(now, client, local, None, &packet, &mut Vec::new());
+    assert!(!matches!(event, Some(DatagramEvent::Connection(..))));
     let id = network.client.conn().open(Dir::Bidi).unwrap();
     network.client.send(id, pattern(20_000));
     network.run(ms(300));
@@ -219,7 +227,7 @@ fn a_connection_with_one_path_shows_it() {
     let code = TransportErrorCode::NO_ERROR;
     assert_eq!(
         client.abandon_path(now, PathId::INITIAL, code),
-        Err(PathError::Last)
+        Err(PathError::NotNegotiated)
     );
 }
 
@@ -227,10 +235,18 @@ fn a_connection_with_one_path_shows_it() {
 #[cfg(feature = "quic-lb")]
 #[test]
 fn a_load_balancer_finds_the_server_of_every_packet() {
+    use crate::quic_lb::tests::Toy;
+
+    check_load_balancing(None);
+    check_load_balancing(Some(Arc::new(Toy)));
+}
+
+#[cfg(feature = "quic-lb")]
+fn check_load_balancing(key: Option<Arc<dyn crate::quic_lb::BlockCipher>>) {
     use crate::quic_lb::{Config, ConfigId, Decoder, Generator, ServerId};
 
     let server_id = ServerId::new(b"srv").unwrap();
-    let config = Config::new(ConfigId::new(2).unwrap(), 3, 4, None).unwrap();
+    let config = Config::new(ConfigId::new(2).unwrap(), 3, 4, key).unwrap();
     let mut decoder = Decoder::new();
     decoder.insert(config.clone());
     let mut network = Network::new(server_config());

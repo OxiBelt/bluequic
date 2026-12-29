@@ -65,12 +65,18 @@ impl Endpoint {
     }
 
     /// Has a connection replace the connection IDs that it issued. The caller
-    /// passes the event to [`Connection::handle_event`]; it must not get lost.
+    /// passes the event to [`Connection::handle_event`]; it must not get lost,
+    /// nor overtake events that the endpoint returned before.
     /// Returns `None` if there is no such connection, or if this endpoint uses
     /// no connection IDs.
     ///
     /// The peer uses the new ones as soon as it knows them. The old ones still
     /// lead to the connection until the peer retired them.
+    ///
+    /// Only one replacement runs at a time: another one starts when the peer
+    /// retired all that the last one replaced. A peer that does not, against RFC
+    /// 9000 §5.1.2, keeps the connection from ever using a newer generator. The
+    /// application can close connections that should not outlive a configuration.
     ///
     /// [`Connection::handle_event`]: crate::Connection::handle_event
     pub fn renew_ids(&self, handle: ConnectionHandle) -> Option<ConnectionEvent> {

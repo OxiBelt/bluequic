@@ -253,7 +253,7 @@ Decisions that the RFCs leave open:
 | Subject | Decision |
 |---|---|
 | Paths without RFC 10069 | One path in use and one more, which is validated or kept to go back to. |
-| Paths with RFC 10069 | Each has its own connection IDs, packet numbers, RTT, congestion control and MTU. At most 64 at a time, whatever `max_paths` says. |
+| Paths with RFC 10069 | Each has its own connection IDs, packet numbers, RTT, congestion control and MTU. At most 64 at a time, whatever `max_paths` says. A server keeps this state from the first genuine packet of a path, before the address is validated: that a client needs the keys, and the limit, bound the memory (§7.1). |
 | Choice between paths | The path with the lowest RTT whose window has room carries stream data, then the next. One that is a backup for either side, or whose probe timeout expired, carries none while there is a better one. |
 | Failing paths | The first probe timeout sends all that a path has in flight over another one, if a better one exists. The application decides when to abandon a path that once worked; one that never works is abandoned. |
 | Abandoned paths | Their unacknowledged data moves to other paths after one probe timeout, or at once if they seem broken. A connection does not abandon its last path that works. |
