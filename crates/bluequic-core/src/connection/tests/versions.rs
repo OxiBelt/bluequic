@@ -439,6 +439,20 @@ fn starting_again_drops_early_data() {
     exchange(&mut network);
 }
 
+/// Whoever waits for a stream does not notice that the client started again.
+#[test]
+fn starting_again_keeps_the_promise_of_a_stream() {
+    let mut network = Network::new(server(&[V2]));
+    network.connect(client(&[V1, V2]));
+    assert_eq!(network.client.conn().open(Dir::Bidi), None);
+    network.run(ms(200));
+    assert_eq!(network.client.conn().version(), V2);
+    let available = |dir| Event::Stream(StreamEvent::Available { dir });
+    assert_eq!(count(&network.client, &available(Dir::Bidi)), 1);
+    assert_eq!(count(&network.client, &available(Dir::Uni)), 0);
+    exchange(&mut network);
+}
+
 /// RFC 9368 §2.1, §4: these packets change nothing.
 #[test]
 fn some_version_negotiation_packets_are_ignored() {

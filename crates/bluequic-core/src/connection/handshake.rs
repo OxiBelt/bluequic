@@ -4,13 +4,12 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::datagrams::max_frame_size;
-use super::{ACTIVE_ID_LIMIT, Connection, Event, Role, SpaceState, ZeroRtt, stream_config};
+use super::{ACTIVE_ID_LIMIT, Connection, Event, Role, SpaceState, ZeroRtt};
 use crate::cid::ConnectionId;
 use crate::config::{EndpointConfig, TransportConfig};
 use crate::crypto::{EncryptionLevel, KeyChange, TAG_LEN};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::recovery::Space;
-use crate::streams::Streams;
 use crate::time::Instant;
 use crate::transport_parameters::TransportParameters;
 use crate::types::Version;
@@ -295,7 +294,7 @@ impl Connection {
         }
         self.protection.discard_zero_rtt_keys();
         self.recovery.discard_zero_rtt(&mut self.path.state);
-        self.streams = Streams::new(self.side, stream_config(&self.config));
+        self.streams.start_again();
         self.events.push_back(Event::ZeroRttRejected);
         self.drop_unsent_datagrams();
         Ok(())

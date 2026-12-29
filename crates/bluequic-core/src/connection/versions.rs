@@ -407,6 +407,8 @@ impl Connection {
         next.events = core::mem::take(&mut self.events);
         next.endpoint_events = core::mem::take(&mut self.endpoint_events);
         next.ping_pending = self.ping_pending;
+        core::mem::swap(&mut next.streams, &mut self.streams);
+        next.streams.start_again();
         if matches!(self.zero_rtt, ZeroRtt::Offered(_)) {
             next.events.push_back(Event::ZeroRttRejected);
         }

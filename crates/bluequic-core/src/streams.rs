@@ -194,6 +194,17 @@ impl Streams {
         }
     }
 
+    /// Forgets all streams and limits, because the peer knows nothing of them.
+    /// Whoever could not open a stream still hears when that is possible.
+    pub(crate) fn start_again(&mut self) {
+        let waiting = self.local.each_ref().map(|local| local.waiting);
+        *self = Self::new(self.side, self.config);
+        for (local, waiting) in self.local.iter_mut().zip(waiting) {
+            local.waiting = waiting;
+            local.blocked_pending = waiting;
+        }
+    }
+
     /// Applies the limits of the peer's transport parameters: remembered ones
     /// for 0-RTT, then those of the handshake. Limits never go down.
     pub(crate) fn set_peer_limits(&mut self, params: &TransportParameters) {
