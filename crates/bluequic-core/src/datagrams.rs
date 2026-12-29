@@ -56,6 +56,8 @@ pub(crate) struct Datagrams {
     send_buffer: usize,
     /// Whether the application waits for room.
     sender_waits: bool,
+    /// Whether an acknowledgment took the room that the next one needs.
+    pub(crate) is_postponed: bool,
 
     incoming: VecDeque<Vec<u8>>,
     incoming_size: usize,
@@ -72,6 +74,7 @@ impl Datagrams {
             outgoing_size: 0,
             send_buffer,
             sender_waits: false,
+            is_postponed: false,
             incoming: VecDeque::new(),
             incoming_size: 0,
             receive_buffer,

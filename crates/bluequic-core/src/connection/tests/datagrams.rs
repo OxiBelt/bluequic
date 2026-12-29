@@ -65,16 +65,24 @@ fn datagrams_go_both_ways() {
 
 /// Sends one packet of the client and delivers it. Returns its size.
 fn send_one(network: &mut Network) -> usize {
+    send_one_from(network, true)
+}
+
+fn send_one_from(network: &mut Network, is_client: bool) -> usize {
     let (now, mut data) = (network.now, Vec::new());
-    let connection = network.client.conn();
-    if connection.poll_transmit(now, &mut data, 1).is_none() {
+    let (host, from, to) = if is_client {
+        (&mut network.client, CLIENT, SERVER)
+    } else {
+        (&mut network.server, SERVER, CLIENT)
+    };
+    if host.conn().poll_transmit(now, &mut data, 1).is_none() {
         return 0;
     }
     let size = data.len();
     network.deliver_packet(network::Packet {
         arrives: now,
-        from: address(CLIENT),
-        to: address(SERVER),
+        from: address(from),
+        to: address(to),
         ecn: None,
         data,
     });
@@ -104,6 +112,92 @@ fn an_acknowledgment_does_not_hold_up_the_largest_datagram() {
         let server = network.server.conn();
         assert_eq!(server.read_datagram().map(|data| data.len()), Some(max));
         assert_eq!(server.read(id, &mut [0; 10]), Err(ReadError::Closed));
+    }
+}
+
+/// With gaps in what arrived, an ACK frame is large, and it may be due in every
+/// packet. A datagram that fits only without it still leaves, and so do the
+/// streams behind it.
+#[test]
+fn large_acknowledgments_do_not_starve_a_datagram() {
+    for (pings, less) in [(1, 70), (1, 0), (2, 70), (2, 0)] {
+        let mut network = connected();
+        network.run(ms(500));
+        for _ in 0..40 {
+            let now = network.now;
+            // It is lost.
+            let server = network.server.conn();
+            let _ = server.write_any(now, EncryptionLevel::OneRtt, &[1]);
+            hostile::inject(&mut network, false, EncryptionLevel::OneRtt, &[1]);
+        }
+        let connection = network.client.conn();
+        let id = connection.open(Dir::Uni).unwrap();
+        connection.write(id, &[0; 3000]).unwrap();
+        let max = connection.max_datagram_payload().unwrap();
+        for _ in 0..3 {
+            let data = vec![1; max - less];
+            connection.send_datagram(&data, 0).unwrap();
+        }
+        for round in 0..10 {
+            for _ in 0..pings {
+                hostile::inject(&mut network, false, EncryptionLevel::OneRtt, &[1]);
+            }
+            let size = send_one(&mut network);
+            if pings == 2 && round < 6 {
+                // An acknowledgment that is due and a datagram take turns.
+                assert_eq!(size > max - less, round % 2 == 1, "{round}: {size}");
+            }
+        }
+        assert_eq!(read_all(&mut network.server).len(), 3);
+        assert!(!network.client.conn().streams.has_pending());
+    }
+}
+
+/// Timestamps (draft-ietf-quic-receive-ts-04) use the rest of a packet with an
+/// acknowledgment, but datagrams still get their turn. An acknowledgment that
+/// waits for one loses none of its timestamps.
+#[cfg(feature = "receive-timestamps")]
+#[test]
+fn datagrams_and_timestamps_take_turns() {
+    for len in [None, Some(1000)] {
+        let server = server(transport(|config| {
+            config.datagram_receive_buffer = 1 << 20;
+            config.receive_timestamps = Some(crate::ReceiveTimestampsConfig {
+                max_per_ack: 1000,
+                exponent: 0,
+            });
+        }));
+        let mut network = Network::connected(server, client_config());
+        network.run(ms(500));
+        let server = network.server.conn();
+        while server.poll_receive_timestamp().is_some() {}
+        let connection = network.client.conn();
+        let len = len.unwrap_or(connection.max_datagram_payload().unwrap());
+        let id = connection.open(Dir::Uni).unwrap();
+        connection.write(id, &[0; 5000]).unwrap();
+        for _ in 0..4 {
+            connection.send_datagram(&vec![1; len], 0).unwrap();
+        }
+        let mut arrived = Vec::new();
+        for _ in 0..8 {
+            for _ in 0..120 {
+                network.server.conn().ping();
+                assert!(send_one_from(&mut network, false) > 0);
+                network.now += Duration::from_micros(700);
+            }
+            send_one(&mut network);
+            arrived.push(read_all(&mut network.server).len());
+        }
+        assert_eq!(arrived.iter().sum::<usize>(), 4, "{arrived:?}");
+        let last = arrived.iter().rposition(|count| *count > 0).unwrap();
+        let waited_twice = arrived[..last].windows(2).any(|two| two == [0, 0]);
+        assert!(!waited_twice, "{arrived:?}");
+        network.run(ms(100));
+        let server = network.server.conn();
+        let times = core::iter::from_fn(|| server.poll_receive_timestamp()).count();
+        assert_eq!(times, 8 * 120);
+        assert_eq!(network.client.is_lost(), None);
+        assert_eq!(network.server.is_lost(), None);
     }
 }
 
@@ -324,10 +418,18 @@ fn zero_rtt_carries_datagrams() {
 #[test]
 fn refused_zero_rtt_takes_the_datagrams_along() {
     let ticket = ticket(zero_rtt_server(1 << 20, true));
-    let mut network = resume(zero_rtt_server(500, false), &ticket);
+    let mut network = Network::new(zero_rtt_server(500, false));
+    let crypto = TestCrypto::new(30).with_ticket(&ticket);
+    network.connect(ClientConfig {
+        transport: transport(|config| config.datagram_send_buffer = 1000),
+        ..ClientConfig::new(Arc::new(crypto))
+    });
     let connection = network.client.conn();
-    connection.config = transport(|config| config.datagram_send_buffer = 1000);
-    while connection.send_datagram(&[1; 100], 0).is_ok() {}
+    let mut taken = 0;
+    while connection.send_datagram(&[1; 100], 0).is_ok() {
+        taken += 1;
+    }
+    assert_eq!(taken, 1000 / 132);
     network.run(ms(200));
     assert!(network.client.events.contains(&Event::ZeroRttRejected));
     assert_eq!(count(&network.client, &Event::DatagramsWritable), 1);
@@ -350,5 +452,38 @@ fn a_lower_limit_refuses_zero_rtt() {
         let events = &network.client.events;
         assert_eq!(events.contains(&Event::ZeroRttRejected), is_refused);
         assert_eq!(network.client.is_lost(), None);
+    }
+}
+
+/// RFC 9221 §3 and draft-ietf-quic-reliable-stream-reset-11 §3: a client does
+/// not go on with a server that accepts 0-RTT but takes an extension back.
+#[test]
+fn accepted_zero_rtt_must_keep_the_extensions() {
+    let raise: [fn(&mut TransportParameters); 3] = [
+        |_| {},
+        |remembered| remembered.max_datagram_frame_size += 1,
+        |remembered| remembered.reset_stream_at = true,
+    ];
+    for (i, raise) in raise.into_iter().enumerate() {
+        let server = || {
+            let mut config = zero_rtt_server(1000, true);
+            config.transport = transport(|config| {
+                config.datagram_receive_buffer = 1000;
+                config.reset_stream_at = false;
+            });
+            config
+        };
+        let mut network = resume(server(), &ticket(server()));
+        let ZeroRtt::Offered(remembered) = &mut network.client.conn().zero_rtt else {
+            panic!("no 0-RTT");
+        };
+        raise(remembered);
+        network.run(ms(300));
+        let code = network.client.is_lost().map(|lost| match lost {
+            ConnectionError::Transport(e) => e.code,
+            e => panic!("{e:?}"),
+        });
+        let expected = (i > 0).then_some(TransportErrorCode::PROTOCOL_VIOLATION);
+        assert_eq!(code, expected);
     }
 }

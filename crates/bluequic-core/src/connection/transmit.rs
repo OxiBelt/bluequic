@@ -318,9 +318,11 @@ impl Connection {
         let mut packet = self.start_packet(level, out, end, path)?;
         let limit = end - TAG_LEN;
         let payload = out.len();
-        let may_wait = sends_data && self.next_datagram_fills(limit.saturating_sub(payload));
+        let waits = level == EncryptionLevel::OneRtt
+            && sends_data
+            && self.acknowledgment_waits(limit.saturating_sub(payload), is_ack_due);
         let received = &mut self.spaces[space as usize].received;
-        if carries_acks && (is_ack_due || (received.has_unacknowledged() && !may_wait)) {
+        if carries_acks && !waits && (is_ack_due || received.has_unacknowledged()) {
             let exponent = ACK_DELAY_EXPONENT;
             received.write_ack(out, limit, now, exponent, &mut packet.frames);
         }

@@ -83,11 +83,15 @@ impl Connection {
         size.saturating_sub(header + TAG_LEN)
     }
 
-    /// Whether the next datagram needs `room` for itself, so that an
-    /// acknowledgment that is not due should wait.
-    pub(super) fn next_datagram_fills(&self, room: usize) -> bool {
-        let next = self.datagrams.next();
-        next.is_some_and(|(_, frame)| (room.saturating_sub(ACK_ROOM)..=room).contains(&frame))
+    /// Whether an acknowledgment should wait for the packet after the next one,
+    /// because the next datagram needs the `room`. One that `is_due` waits only
+    /// if the last one already took the place of the datagram, so the two take
+    /// turns.
+    pub(super) fn acknowledgment_waits(&mut self, room: usize, is_due: bool) -> bool {
+        let is_postponed = core::mem::take(&mut self.datagrams.is_postponed);
+        let room = room.min(self.max_sent_frame());
+        let next = self.datagrams.next().filter(|(_, frame)| *frame <= room);
+        next.is_some_and(|(_, frame)| is_postponed || (!is_due && frame + ACK_ROOM >= room))
     }
 
     /// Fills a packet with datagrams and what streams have to send, up to a
@@ -116,6 +120,7 @@ impl Connection {
                 if out.len() == start && whole.is_some_and(|whole| size <= whole) {
                     // It gets the next packet for itself. Otherwise data of
                     // streams could take its place again and again.
+                    self.datagrams.is_postponed = true;
                     self.wake_datagram_sender();
                     return;
                 }
