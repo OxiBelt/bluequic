@@ -22,6 +22,13 @@
 //! * [`TransportError`]: what ends a connection (RFC 9000 §20.1).
 //! * [`TransportParameters`]: what each endpoint declares in the handshake
 //!   (RFC 9000 §18).
+//!
+//! # Extensions
+//!
+//! Extensions that are still Internet-Drafts are behind a feature each, off by
+//! default: `ack-frequency` lets an endpoint ask its peer for fewer
+//! acknowledgments, and `receive-timestamps` lets it learn when its packets
+//! arrived.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -30,6 +37,8 @@ extern crate alloc;
 #[cfg(any(feature = "std", test))]
 extern crate std;
 
+#[cfg(feature = "ack-frequency")]
+mod ack_frequency;
 mod cid;
 mod cid_state;
 mod codec;
@@ -42,6 +51,8 @@ mod error;
 mod frame;
 mod packet;
 mod range_set;
+#[cfg(feature = "receive-timestamps")]
+mod receive_timestamps;
 mod recovery;
 mod streams;
 #[cfg(feature = "testing")]
@@ -51,6 +62,8 @@ mod token;
 mod transport_parameters;
 mod types;
 
+#[cfg(feature = "ack-frequency")]
+pub use crate::ack_frequency::AckFrequencyConfig;
 pub use crate::cid::{ConnectionId, ConnectionIdTooLong, MAX_CID_LEN, ResetToken};
 pub use crate::codec::VarInt;
 pub use crate::config::{
@@ -62,6 +75,8 @@ pub use crate::connection::{
 pub use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
 pub use crate::endpoint::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 pub use crate::error::{TransportError, TransportErrorCode};
+#[cfg(feature = "receive-timestamps")]
+pub use crate::receive_timestamps::{ReceiveTimestamp, ReceiveTimestampsConfig};
 pub use crate::streams::{ReadError, StreamEvent, WriteError};
 pub use crate::time::Instant;
 pub use crate::transport_parameters::{

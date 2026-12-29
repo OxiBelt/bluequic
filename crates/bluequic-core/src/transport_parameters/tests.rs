@@ -33,6 +33,12 @@ fn all() -> TransportParameters {
             chosen: Version::V1,
             available: vec![Version::V1, Version(0x0a1a_2a3a)],
         }),
+        #[cfg(feature = "ack-frequency")]
+        min_ack_delay: Some(1000),
+        #[cfg(feature = "receive-timestamps")]
+        max_receive_timestamps_per_ack: 300,
+        #[cfg(feature = "receive-timestamps")]
+        receive_timestamps_exponent: 20,
     }
 }
 
@@ -284,4 +290,76 @@ fn corrupted_parameters_decode_or_fail_cleanly() {
             }
         }
     });
+}
+
+#[cfg(feature = "ack-frequency")]
+#[test]
+fn min_ack_delay_is_at_most_max_ack_delay() {
+    // The value 0xff04de1b takes 8 bytes as an ID.
+    let id = [0xc0, 0, 0, 0, 0xff, 0x04, 0xde, 0x1b];
+    let min = |value: &[u8]| [&id, &[value.len() as u8][..], value].concat();
+    // The default max_ack_delay is 25 ms.
+    let params = decode(Side::Client, &min(&[0x80, 0, 0x61, 0xa8])).unwrap();
+    assert_eq!(params.min_ack_delay, Some(25_000));
+    let above = min(&[0x80, 0, 0x61, 0xa9]);
+    assert_eq!(decode(Side::Client, &above), INVALID);
+    // A larger max_ack_delay permits it, also if it comes later.
+    let max = [0x0b, 1, 26];
+    for encoded in [[&above[..], &max].concat(), [&max[..], &above].concat()] {
+        assert!(decode(Side::Server, &encoded).is_ok());
+    }
+    // Zero is a value, not the absence of one.
+    let zero = decode(Side::Client, &min(&[0])).unwrap();
+    assert_eq!(zero.min_ack_delay, Some(0));
+    assert_eq!(
+        decode(Side::Client, &zero.encode(Side::Client).unwrap()),
+        Ok(zero)
+    );
+    // Duplicates, and an empty value.
+    assert_eq!(
+        decode(Side::Client, &[min(&[1]), min(&[1])].concat()),
+        INVALID
+    );
+    assert_eq!(decode(Side::Client, &min(&[])), INVALID);
+
+    assert_eq!(all().remembered_for_zero_rtt().min_ack_delay, None);
+    let mut params = all();
+    params.min_ack_delay = Some(1000 * params.max_ack_delay + 1);
+    assert!(params.encode(Side::Server).is_err());
+}
+
+#[cfg(feature = "receive-timestamps")]
+#[test]
+fn the_timestamp_exponent_matters_only_with_timestamps() {
+    let max = |value: u8| vec![0x9f, 0xed, 0x53, 0x11, 1, value];
+    let exponent = |value: u8| vec![0x9f, 0xed, 0x53, 0x12, 1, value];
+    let decoded = |parts: &[Vec<u8>]| {
+        decode(Side::Client, &parts.concat()).map(|params| {
+            (
+                params.max_receive_timestamps_per_ack,
+                params.receive_timestamps_exponent,
+            )
+        })
+    };
+    let invalid = Err(TransportErrorCode::TRANSPORT_PARAMETER_ERROR);
+    assert_eq!(decoded(&[max(9)]), Ok((9, 0)));
+    assert_eq!(decoded(&[max(9), exponent(20)]), Ok((9, 20)));
+    assert_eq!(decoded(&[exponent(3), max(9)]), Ok((9, 3)));
+    assert_eq!(decoded(&[exponent(21), max(9)]), invalid);
+    assert_eq!(decoded(&[max(9), exponent(21)]), invalid);
+    // Without timestamps it is ignored, whatever it is.
+    assert_eq!(decoded(&[exponent(21)]), Ok((0, 0)));
+    assert_eq!(decoded(&[max(0), exponent(21)]), Ok((0, 0)));
+    let garbage = vec![0x9f, 0xed, 0x53, 0x12, 2, 1, 1];
+    assert_eq!(decoded(core::slice::from_ref(&garbage)), Ok((0, 0)));
+    assert_eq!(decoded(&[max(9), garbage]), invalid);
+    // Duplicates.
+    assert_eq!(decoded(&[max(9), max(9)]), invalid);
+    assert_eq!(decoded(&[exponent(1), exponent(1)]), invalid);
+
+    let remembered = all().remembered_for_zero_rtt();
+    assert_eq!(remembered.max_receive_timestamps_per_ack, 0);
+    let mut params = all();
+    params.receive_timestamps_exponent = 21;
+    assert!(params.encode(Side::Server).is_err());
 }

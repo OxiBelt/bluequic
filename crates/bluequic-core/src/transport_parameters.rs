@@ -30,6 +30,14 @@ mod id {
     pub(super) const INITIAL_SOURCE_CONNECTION_ID: u64 = 0x0f;
     pub(super) const RETRY_SOURCE_CONNECTION_ID: u64 = 0x10;
     pub(super) const VERSION_INFORMATION: u64 = 0x11;
+    /// draft-ietf-quic-ack-frequency-14 §3.
+    #[cfg(feature = "ack-frequency")]
+    pub(super) const MIN_ACK_DELAY: u64 = 0xff04_de1b;
+    /// Temporary values of draft-ietf-quic-receive-ts-04 §6.
+    #[cfg(feature = "receive-timestamps")]
+    pub(super) const MAX_RECEIVE_TIMESTAMPS_PER_ACK: u64 = 0x1fed_5311;
+    #[cfg(feature = "receive-timestamps")]
+    pub(super) const RECEIVE_TIMESTAMPS_EXPONENT: u64 = 0x1fed_5312;
 }
 
 /// The smallest `max_udp_payload_size` an endpoint may advertise.
@@ -40,6 +48,9 @@ const MAX_ACK_DELAY_EXPONENT: u64 = 20;
 const MAX_ACK_DELAY_LIMIT: u64 = 1 << 14;
 /// The smallest valid `active_connection_id_limit`.
 const MIN_ACTIVE_CONNECTION_ID_LIMIT: u64 = 2;
+/// The largest valid `receive_timestamps_exponent`.
+#[cfg(feature = "receive-timestamps")]
+pub(crate) const MAX_RECEIVE_TIMESTAMPS_EXPONENT: u8 = 20;
 
 /// The transport parameters of one endpoint (RFC 9000 §18.2).
 ///
@@ -92,6 +103,19 @@ pub struct TransportParameters {
     pub retry_source_connection_id: Option<ConnectionId>,
     /// The versions the endpoint chose and supports (RFC 9368 §3).
     pub version_information: Option<VersionInformation>,
+    /// The shortest time by which the endpoint is willing to delay
+    /// acknowledgments, in microseconds. It is present if the endpoint
+    /// supports the ACK Frequency extension.
+    #[cfg(feature = "ack-frequency")]
+    pub min_ack_delay: Option<u64>,
+    /// How many receive timestamps the endpoint takes in an acknowledgment.
+    /// With zero, it does not support the Receive Timestamps extension.
+    #[cfg(feature = "receive-timestamps")]
+    pub max_receive_timestamps_per_ack: u64,
+    /// The exponent of the receive timestamps that the endpoint gets, at most
+    /// 20. It means nothing without `max_receive_timestamps_per_ack`.
+    #[cfg(feature = "receive-timestamps")]
+    pub receive_timestamps_exponent: u8,
 }
 
 impl Default for TransportParameters {
@@ -115,6 +139,12 @@ impl Default for TransportParameters {
             initial_source_connection_id: None,
             retry_source_connection_id: None,
             version_information: None,
+            #[cfg(feature = "ack-frequency")]
+            min_ack_delay: None,
+            #[cfg(feature = "receive-timestamps")]
+            max_receive_timestamps_per_ack: 0,
+            #[cfg(feature = "receive-timestamps")]
+            receive_timestamps_exponent: 0,
         }
     }
 }
@@ -180,15 +210,16 @@ impl TransportParameters {
     fn decode_inner(sender: Side, encoded: &[u8]) -> Result<Self, Invalid> {
         let mut params = Self::default();
         let mut seen = 0u32;
+        #[cfg(feature = "receive-timestamps")]
+        let mut timestamps_exponent = None;
         let mut reader = Reader::new(encoded);
         while !reader.is_empty() {
             let id = reader.varint()?;
             let value = reader.varint_bytes()?;
-            if id > id::VERSION_INFORMATION {
+            let Some(index) = known_index(id) else {
                 continue;
-            }
-            // At most 17 here.
-            let bit = 1 << id;
+            };
+            let bit = 1 << index;
             if seen & bit != 0 {
                 return Err(Invalid("duplicate transport parameter"));
             }
@@ -196,7 +227,28 @@ impl TransportParameters {
             if sender.is_client() && is_server_only(id) {
                 return Err(Invalid("client sent a parameter of servers"));
             }
+            #[cfg(feature = "receive-timestamps")]
+            if id == id::RECEIVE_TIMESTAMPS_EXPONENT {
+                timestamps_exponent = Some(value);
+                continue;
+            }
             params.set(sender, id, value)?;
+        }
+        // What depends on another parameter, in whatever order they came.
+        #[cfg(feature = "ack-frequency")]
+        if (params.min_ack_delay).is_some_and(|min| min > 1000 * params.max_ack_delay) {
+            return Err(Invalid("min_ack_delay above max_ack_delay"));
+        }
+        #[cfg(feature = "receive-timestamps")]
+        if let Some(value) = timestamps_exponent
+            && params.max_receive_timestamps_per_ack > 0
+        {
+            // Without timestamps, the exponent does not matter whatever it is.
+            let exponent = integer(value)?;
+            if exponent > MAX_RECEIVE_TIMESTAMPS_EXPONENT.into() {
+                return Err(Invalid("receive_timestamps_exponent above 20"));
+            }
+            params.receive_timestamps_exponent = exponent as u8;
         }
         Ok(params)
     }
@@ -270,6 +322,12 @@ impl TransportParameters {
             id::VERSION_INFORMATION => {
                 self.version_information = Some(version_information(sender, value)?);
             }
+            #[cfg(feature = "ack-frequency")]
+            id::MIN_ACK_DELAY => self.min_ack_delay = Some(integer(value)?),
+            #[cfg(feature = "receive-timestamps")]
+            id::MAX_RECEIVE_TIMESTAMPS_PER_ACK => {
+                self.max_receive_timestamps_per_ack = integer(value)?;
+            }
             _ => {}
         }
         Ok(())
@@ -282,8 +340,9 @@ impl TransportParameters {
     pub fn encode(&self, sender: Side) -> Result<Vec<u8>, InvalidTransportParameters> {
         if self
             .integers()
-            .iter()
-            .any(|(_, value)| VarInt::from_u64(*value).is_none())
+            .into_iter()
+            .chain(self.extension_integers())
+            .any(|(_, value)| VarInt::from_u64(value).is_none())
         {
             return Err(Invalid("integer parameter of 2^62 or more"));
         }
@@ -314,12 +373,14 @@ impl TransportParameters {
                 put_varint_bytes(&mut out, value.as_slice());
             }
         }
-        for ((id, value), (_, default)) in self.integers().into_iter().zip(defaults.integers()) {
-            if value != default {
-                put_varint(&mut out, id);
-                put_varint(&mut out, varint_len(value) as u64);
-                put_varint(&mut out, value);
-            }
+        let integers = self.integers().into_iter().zip(defaults.integers());
+        let integers = integers
+            .filter(|((_, value), (_, default))| value != default)
+            .map(|(integer, _)| integer);
+        for (id, value) in integers.chain(self.extension_integers()) {
+            put_varint(&mut out, id);
+            put_varint(&mut out, varint_len(value) as u64);
+            put_varint(&mut out, value);
         }
         if let Some(token) = &self.stateless_reset_token {
             put_varint(&mut out, id::STATELESS_RESET_TOKEN);
@@ -372,6 +433,30 @@ impl TransportParameters {
         ]
     }
 
+    /// The integer parameters of extensions that are present, with their IDs.
+    #[allow(clippy::unused_self, reason = "without the extensions there are none")]
+    fn extension_integers(&self) -> impl Iterator<Item = (u64, u64)> {
+        let integers = core::iter::empty();
+        #[cfg(feature = "ack-frequency")]
+        let integers = integers.chain(self.min_ack_delay.map(|min| (id::MIN_ACK_DELAY, min)));
+        #[cfg(feature = "receive-timestamps")]
+        let integers = integers.chain(
+            [
+                (
+                    id::MAX_RECEIVE_TIMESTAMPS_PER_ACK,
+                    self.max_receive_timestamps_per_ack,
+                ),
+                (
+                    id::RECEIVE_TIMESTAMPS_EXPONENT,
+                    self.receive_timestamps_exponent.into(),
+                ),
+            ]
+            .into_iter()
+            .filter(|(_, value)| self.max_receive_timestamps_per_ack > 0 && *value > 0),
+        );
+        integers
+    }
+
     /// The idle timeout of the sender of these parameters; `None` if it has
     /// none.
     pub fn idle_timeout(&self) -> Option<Duration> {
@@ -417,8 +502,30 @@ impl TransportParameters {
             retry_source_connection_id: None,
             stateless_reset_token: None,
             version_information: None,
+            // Both concern acknowledgments, which 0-RTT packets never have, and
+            // `min_ack_delay` must not be remembered.
+            #[cfg(feature = "ack-frequency")]
+            min_ack_delay: None,
+            #[cfg(feature = "receive-timestamps")]
+            max_receive_timestamps_per_ack: 0,
+            #[cfg(feature = "receive-timestamps")]
+            receive_timestamps_exponent: 0,
             ..self.clone()
         }
+    }
+}
+
+/// A small number for each parameter this crate knows, to find duplicates.
+const fn known_index(id: u64) -> Option<u32> {
+    match id {
+        0..=id::VERSION_INFORMATION => Some(id as u32),
+        #[cfg(feature = "ack-frequency")]
+        id::MIN_ACK_DELAY => Some(18),
+        #[cfg(feature = "receive-timestamps")]
+        id::MAX_RECEIVE_TIMESTAMPS_PER_ACK => Some(19),
+        #[cfg(feature = "receive-timestamps")]
+        id::RECEIVE_TIMESTAMPS_EXPONENT => Some(20),
+        _ => None,
     }
 }
 

@@ -6,8 +6,12 @@ use core::fmt;
 use core::net::{SocketAddrV4, SocketAddrV6};
 use core::time::Duration;
 
+#[cfg(feature = "ack-frequency")]
+use crate::ack_frequency::AckFrequencyConfig;
 use crate::codec::VarInt;
 use crate::crypto::{AddressTokenKey, ClientCrypto, RandomSource, ResetTokenKey, ServerCrypto};
+#[cfg(feature = "receive-timestamps")]
+use crate::receive_timestamps::ReceiveTimestampsConfig;
 
 /// The configuration of an endpoint, whether it is a client, a server or both.
 #[derive(Clone)]
@@ -132,6 +136,30 @@ pub struct TransportConfig {
     /// keep the connection from timing out. The default is one second.
     #[cfg(feature = "extended-key-update")]
     pub extended_key_update_spacing: Duration,
+    /// The shortest delay of acknowledgments that the peer may ask for. This
+    /// offers the ACK Frequency extension to the peer; `None` does not.
+    ///
+    /// It should be no shorter than what the timers of the I/O layer can do.
+    /// Values above 25 ms, the longest delay without the extension, count as
+    /// 25 ms. The default is 1 ms.
+    #[cfg(feature = "ack-frequency")]
+    pub min_ack_delay: Option<Duration>,
+    /// What to ask of the acknowledgments of a peer that offers the ACK
+    /// Frequency extension. `None`, the default, asks for nothing.
+    /// [`Connection::set_ack_frequency`](crate::Connection::set_ack_frequency)
+    /// changes it later.
+    #[cfg(feature = "ack-frequency")]
+    pub ack_frequency: Option<AckFrequencyConfig>,
+    /// Whether and how to ask the peer when it received packets, with the
+    /// Receive Timestamps extension. The answers come from
+    /// [`Connection::poll_receive_timestamp`](crate::Connection::poll_receive_timestamp).
+    /// The default is `None`.
+    #[cfg(feature = "receive-timestamps")]
+    pub receive_timestamps: Option<ReceiveTimestampsConfig>,
+    /// Whether to tell a peer that asks when this endpoint received its
+    /// packets. The default is `true`.
+    #[cfg(feature = "receive-timestamps")]
+    pub report_receive_timestamps: bool,
 }
 
 impl Default for TransportConfig {
@@ -152,6 +180,14 @@ impl Default for TransportConfig {
             extended_key_update_interval: None,
             #[cfg(feature = "extended-key-update")]
             extended_key_update_spacing: Duration::from_secs(1),
+            #[cfg(feature = "ack-frequency")]
+            min_ack_delay: Some(Duration::from_millis(1)),
+            #[cfg(feature = "ack-frequency")]
+            ack_frequency: None,
+            #[cfg(feature = "receive-timestamps")]
+            receive_timestamps: None,
+            #[cfg(feature = "receive-timestamps")]
+            report_receive_timestamps: true,
         }
     }
 }
