@@ -298,6 +298,8 @@ pub struct Connection {
     paced_until: Option<Instant>,
     events: VecDeque<Event>,
     endpoint_events: VecDeque<ToEndpoint>,
+    #[cfg(feature = "ack-frequency")]
+    ack_frequency: crate::ack_frequency::AckFrequencyState,
     /// What the peer told and the application did not ask for yet.
     #[cfg(feature = "receive-timestamps")]
     receive_timestamps: VecDeque<crate::receive_timestamps::ReceiveTimestamp>,
@@ -400,6 +402,8 @@ impl Connection {
             paced_until: None,
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
+            #[cfg(feature = "ack-frequency")]
+            ack_frequency: Default::default(),
             #[cfg(feature = "receive-timestamps")]
             receive_timestamps: VecDeque::new(),
         };
@@ -673,7 +677,10 @@ impl Connection {
 
     /// The longest time by which the peer delays acknowledgments.
     fn peer_max_ack_delay(&self) -> Duration {
-        Duration::from_millis(self.peer.max_ack_delay)
+        let declared = Duration::from_millis(self.peer.max_ack_delay);
+        #[cfg(feature = "ack-frequency")]
+        let declared = self.ack_frequency.max_ack_delay(declared);
+        declared
     }
 
     /// The probe timeout of the path in use, without backoff.

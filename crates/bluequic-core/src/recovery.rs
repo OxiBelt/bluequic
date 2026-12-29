@@ -23,12 +23,12 @@ mod rtt;
 use congestion::Packet;
 pub(crate) use congestion::{Congestion, Snapshot};
 pub(crate) use ecn::Ecn;
-pub(crate) use received::ReceivedPackets;
+pub(crate) use received::{AckPolicy, Arrival, ReceivedPackets};
 pub(crate) use rtt::Rtt;
 
 /// How many later packets must be acknowledged before one counts as lost
-/// (RFC 9002 §6.1.1).
-const PACKET_THRESHOLD: u64 = 3;
+/// (RFC 9002 §6.1.1), unless the path turns out to reorder more.
+pub(crate) const PACKET_THRESHOLD: u64 = 3;
 /// How many probe timeouts of only losses are persistent congestion
 /// (RFC 9002 §7.6.1).
 const PERSISTENT_CONGESTION_THRESHOLD: u32 = 3;
@@ -74,6 +74,8 @@ pub(crate) struct PathState {
     /// How many packets the network lost, and their size.
     pub(crate) lost_packets: u64,
     pub(crate) lost_bytes: u64,
+    /// How many later packets must be acknowledged before one counts as lost.
+    pub(crate) packet_threshold: u64,
 }
 
 impl PathState {
@@ -85,6 +87,7 @@ impl PathState {
             ecn: Ecn::new(config.ecn),
             lost_packets: 0,
             lost_bytes: 0,
+            packet_threshold: PACKET_THRESHOLD,
         }
     }
 
@@ -184,6 +187,9 @@ pub(crate) struct Outcome {
     pub(crate) lost: Vec<SentFrame>,
     /// Whether the frame acknowledged a packet for the first time.
     pub(crate) is_new: bool,
+    /// By how many packet numbers one came late that had been declared lost.
+    #[cfg(feature = "ack-frequency")]
+    pub(crate) late_by: Option<u64>,
     /// The sizes of MTU probes that arrived and that were lost.
     pub(crate) acked_probe: Option<u16>,
     pub(crate) lost_probe: Option<u16>,
@@ -340,6 +346,12 @@ impl Recovery {
             }
             // Packets that were declared lost, but only came late.
             let late: Vec<_> = sent.lost.range(range.clone()).map(|(n, _)| *n).collect();
+            #[cfg(feature = "ack-frequency")]
+            if let Some(number) = late.first() {
+                outcome.late_by = outcome
+                    .late_by
+                    .max(Some(ack.largest.saturating_sub(*number)));
+            }
             for number in late {
                 let Some(packet) = sent.lost.remove(&number) else {
                     continue;
@@ -396,12 +408,18 @@ impl Recovery {
         let Some(largest) = sent.largest_acked else {
             return;
         };
-        let delay = path.rtt.loss_delay();
+        let mut delay = path.rtt.loss_delay();
+        if path.packet_threshold > PACKET_THRESHOLD {
+            // The peer was asked to put up with this much reordering, so it
+            // reports a packet that came late with its next delayed
+            // acknowledgment.
+            delay = delay.saturating_add(max_ack_delay);
+        }
         let mut numbers = Vec::new();
         for (number, packet) in sent.packets.range(..=largest) {
             // A number that was left out says nothing about reordering.
             let skipped = sent.skipped.is_some_and(|s| *number < s && s < largest);
-            let threshold = PACKET_THRESHOLD + u64::from(skipped);
+            let threshold = path.packet_threshold + u64::from(skipped);
             if largest >= number + threshold || packet.time + delay <= now {
                 numbers.push(*number);
             } else {

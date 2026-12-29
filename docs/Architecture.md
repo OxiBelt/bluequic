@@ -257,6 +257,23 @@ Decisions that the RFCs leave open:
 | BBR | As the draft says, except for these: ECN-CE marks count as lost packets, which the draft leaves open. State is saved for late packets once for each recovery period, as the text of §5.5.11 says and not the pseudocode. Data that waits for flow control counts as too little data, like that of a slow application. Up to 2 ms of sending may leave at once, or ten datagrams if that is more, instead of 1 ms or two datagrams. A cycle without a sample of the rate keeps the old one. Networks that hold less than four datagrams are probed as if they held four. |
 | ECN | Packets are marked ECT(0) until validation fails (RFC 9000 §13.4). A CE mark counts as a sign of congestion like a loss, but nothing is sent again. |
 
+### Fewer acknowledgments
+
+With the `ack-frequency` feature, an endpoint offers the ACK Frequency extension
+(draft-ietf-quic-ack-frequency-14) and does what its peer asks for. It asks its
+peer for something only if `TransportConfig::ack_frequency` is set. What the
+draft leaves open:
+
+| Subject | Decision |
+|---|---|
+| What is asked for | The limits of the configuration, but at least two acknowledgments for each congestion window and one for each round trip. |
+| When | With the first data after the handshake; again if the values change much, at most once in a round trip; after a loss or a change of the path. |
+| Reordering | The peer is told the packet threshold of loss detection, which grows up to 32 when a packet declared lost was only late. Once it has grown, the time threshold (RFC 9002 §6.1.2) includes the peer's `max_ack_delay`, because the peer reports a late packet no sooner. |
+| IMMEDIATE_ACK | In probes after a timeout, in MTU probes, in a client's first packet after it moved, and when the application asks. |
+| After a quiet time | If no acknowledgment was sent for a smoothed round-trip time, the next packet is acknowledged at once. |
+| Many gaps | 32 new ranges are acknowledged at once, before any can be forgotten. |
+| `max_ack_delay` in the PTO | The longest that the peer may use at the moment. It is never left out. |
+
 ## The Tokio I/O layer
 
 An `Endpoint` binds a socket and has a task that receives for all of its
@@ -399,7 +416,7 @@ contradiction.
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
-| ACK Frequency (draft-ietf-quic-ack-frequency-14) | Public interface and transport parameter; no connection offers or uses it yet |
+| ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |
 | Receive Timestamps (draft-ietf-quic-receive-ts-04) | Public interface and transport parameters; no connection offers or uses it yet |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |

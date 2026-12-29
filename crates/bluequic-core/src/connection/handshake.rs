@@ -49,6 +49,8 @@ pub(crate) fn local_parameters(
             chosen: Version::V1,
             available: alloc::vec![Version::V1],
         }),
+        #[cfg(feature = "ack-frequency")]
+        min_ack_delay: crate::ack_frequency::min_ack_delay(config),
         ..TransportParameters::default()
     }
 }

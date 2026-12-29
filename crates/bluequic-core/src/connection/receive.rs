@@ -11,7 +11,7 @@ use crate::datagram::EcnCodepoint;
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{Ack, Frame, Frames, SentFrame, ty};
 use crate::packet::{InvariantHeader, LongType, Packet, PacketKind, PacketNumber};
-use crate::recovery::{Outcome, Space};
+use crate::recovery::{AckPolicy, Arrival, Outcome, Space};
 use crate::time::Instant;
 use crate::types::Version;
 
@@ -20,9 +20,6 @@ use crate::types::Version;
 const MAX_UNDECRYPTABLE: usize = 16;
 /// How many PATH_CHALLENGE frames wait for their answer.
 const MAX_RESPONSES: usize = 4;
-/// How long this endpoint delays acknowledgments: the default that its
-/// transport parameters leave.
-pub(super) const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
 
 /// What a packet's datagram tells about it.
 #[derive(Clone, Copy, Debug)]
@@ -235,6 +232,10 @@ impl Connection {
     ) -> Result<(), TransportError> {
         let space = Space::from(packet.level);
         let (mut is_ack_eliciting, mut is_probing) = (false, true);
+        #[cfg(feature = "ack-frequency")]
+        let mut is_immediate = false;
+        #[cfg(not(feature = "ack-frequency"))]
+        let is_immediate = false;
         for frame in Frames::new(payload, packet.level)? {
             let frame = frame?;
             if self.on_close_frame(now, &frame) {
@@ -245,6 +246,10 @@ impl Connection {
                 continue;
             }
             is_ack_eliciting |= frame.is_ack_eliciting();
+            #[cfg(feature = "ack-frequency")]
+            {
+                is_immediate |= matches!(frame, Frame::ImmediateAck);
+            }
             is_probing &= frame.is_probing();
             self.on_frame(now, meta, packet, &frame)?;
         }
@@ -255,15 +260,17 @@ impl Connection {
         let is_newest = self.is_newest(packet.number);
         // The keys may be gone by now, and the space with them.
         if self.protection.can_seal(packet.level) || space == Space::Data {
-            // The delay to report includes the wait for the keys (§13.2.5).
-            self.spaces[space as usize].received.on_received(
-                space,
-                packet.number,
-                now - meta.waited,
-                is_ack_eliciting,
-                meta.ecn,
-                MAX_ACK_DELAY,
-            );
+            let policy = self.ack_policy();
+            let arrival = Arrival {
+                number: packet.number,
+                // The delay to report includes the wait for the keys (§13.2.5).
+                received: now - meta.waited,
+                ack_eliciting: is_ack_eliciting,
+                ecn: meta.ecn,
+                immediate: is_immediate,
+            };
+            let received = &mut self.spaces[space as usize].received;
+            received.on_received(space, arrival, &policy);
         }
         self.active_at = self.active_at.max(now);
         self.sent_since_active = false;
@@ -271,6 +278,18 @@ impl Connection {
             self.on_path_activity(now, meta, packet, is_newest && !is_probing)?;
         }
         self.read_crypto(now, packet.level)
+    }
+
+    /// When to acknowledge the peer's packets.
+    fn ack_policy(&self) -> AckPolicy {
+        #[cfg(feature = "ack-frequency")]
+        if let Some(policy) = self.ack_frequency.policy {
+            return AckPolicy {
+                quiet: Some(self.path.state.rtt.smoothed()),
+                ..policy
+            };
+        }
+        AckPolicy::default()
     }
 
     /// Learns from where the peer sent a 1-RTT packet.
@@ -370,6 +389,10 @@ impl Connection {
                 Ok(())
             }
             Frame::PathResponse(data) => self.on_path_response(now, *data),
+            #[cfg(feature = "ack-frequency")]
+            Frame::AckFrequency(frame) => self.on_ack_frequency(frame),
+            #[cfg(feature = "ack-frequency")]
+            Frame::ImmediateAck => self.check_ack_frequency_offered(ty::IMMEDIATE_ACK),
             frame => self.streams.on_frame(frame),
         }
     }
@@ -409,6 +432,8 @@ impl Connection {
             let (largest, generation) = (ack.largest, packet.key_generation);
             self.protection.on_ack_received(largest, generation, now)?;
         }
+        #[cfg(feature = "ack-frequency")]
+        self.adapt_packet_threshold(&outcome);
         self.on_outcome(now, space, &outcome);
         Ok(())
     }
@@ -426,6 +451,8 @@ impl Connection {
                 }
                 SentFrame::RetireConnectionId { sequence } => self.remote_ids.on_ack(*sequence),
                 SentFrame::HandshakeDone => self.handshake_done_pending = false,
+                #[cfg(feature = "ack-frequency")]
+                SentFrame::AckFrequency { sequence } => self.ack_frequency.on_ack(*sequence),
                 frame => self.streams.on_ack(frame),
             }
         }
@@ -448,6 +475,8 @@ impl Connection {
                 SentFrame::RetireConnectionId { sequence } => self.remote_ids.on_loss(*sequence),
                 SentFrame::HandshakeDone => self.handshake_done_pending = true,
                 SentFrame::NewToken => self.tokens_pending += 1,
+                #[cfg(feature = "ack-frequency")]
+                SentFrame::AckFrequency { sequence } => self.ack_frequency.on_loss(*sequence),
                 frame => self.streams.on_loss(frame),
             }
         }

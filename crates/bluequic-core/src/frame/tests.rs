@@ -28,7 +28,8 @@ fn id(value: u64) -> StreamId {
 /// One frame of every type but ACK, with fields of all sizes.
 fn samples() -> Vec<Frame<'static>> {
     let code = VarInt::from_u32(0x4321);
-    vec![
+    #[allow(unused_mut, reason = "extensions add to it")]
+    let mut frames = vec![
         Frame::Padding,
         Frame::Ping,
         Frame::ResetStream {
@@ -99,7 +100,18 @@ fn samples() -> Vec<Frame<'static>> {
             reason: b"bye",
         },
         Frame::HandshakeDone,
-    ]
+    ];
+    #[cfg(feature = "ack-frequency")]
+    frames.extend([
+        Frame::ImmediateAck,
+        Frame::AckFrequency(AckFrequency {
+            sequence: 70,
+            threshold: 0,
+            max_ack_delay: 25_000,
+            reordering: (1 << 62) - 1,
+        }),
+    ]);
+    frames
 }
 
 #[test]
@@ -253,7 +265,7 @@ fn invalid_fields_are_refused() {
     assert_eq!(error(new_id(2, 8)), expected);
     assert_eq!(error(new_id(0, 0)), expected);
     // Unknown types, with one and two bytes.
-    assert_eq!(parse_error(&[0x1f]), expected);
+    assert_eq!(parse_error(&[0x21]), expected);
     assert_eq!(parse_error(&[0x40, 0x52]), expected);
 }
 
@@ -271,7 +283,7 @@ fn frame_types_must_use_the_shortest_encoding() {
 
 #[test]
 fn nothing_follows_an_error() {
-    let mut frames = Frames::new(&[0x1f, 0x01, 0x01], EncryptionLevel::OneRtt).unwrap();
+    let mut frames = Frames::new(&[0x21, 0x01, 0x01], EncryptionLevel::OneRtt).unwrap();
     assert!(frames.next().unwrap().is_err());
     assert!(frames.next().is_none());
 }
@@ -302,10 +314,20 @@ fn frames_are_limited_to_their_packet_types() {
             );
         }
     }
-    assert_eq!(
-        LEVELS.map(|level| is_permitted(ty::HANDSHAKE_DONE, level)),
-        [false, false, false, true]
-    );
+    let one_rtt_only = [
+        ty::HANDSHAKE_DONE,
+        #[cfg(feature = "ack-frequency")]
+        ty::IMMEDIATE_ACK,
+        #[cfg(feature = "ack-frequency")]
+        ty::ACK_FREQUENCY,
+    ];
+    for ty in one_rtt_only {
+        assert_eq!(
+            LEVELS.map(|level| is_permitted(ty, level)),
+            [false, false, false, true],
+            "{ty:#x}"
+        );
+    }
 
     let mut frames = Frames::new(&[0x1e], EncryptionLevel::Handshake).unwrap();
     let error = frames.next().unwrap().unwrap_err();
@@ -342,4 +364,32 @@ fn corrupted_frames_parse_or_fail_cleanly() {
             }
         }
     });
+}
+
+/// The encoding in draft-ietf-quic-ack-frequency-14 §4 and §5, and that 0-RTT
+/// packets have neither frame (§3).
+#[cfg(feature = "ack-frequency")]
+#[test]
+fn ack_frequency_frames_look_as_in_the_draft() {
+    let bytes = [0x40, 0xaf, 1, 10, 0x80, 0, 0x61, 0xa8, 3, 0x1f];
+    let frame = AckFrequency {
+        sequence: 1,
+        threshold: 10,
+        max_ack_delay: 25_000,
+        reordering: 3,
+    };
+    let expected = [Frame::AckFrequency(frame), Frame::ImmediateAck];
+    assert_eq!(parse(&bytes).unwrap(), expected);
+    let mut written = Vec::new();
+    for frame in &expected {
+        assert!(frame.is_ack_eliciting() && !frame.is_probing());
+        frame.write(&mut written);
+    }
+    assert_eq!(written, bytes);
+
+    for start in [0, 9] {
+        let mut frames = Frames::new(&bytes[start..], EncryptionLevel::ZeroRtt).unwrap();
+        let error = frames.next().unwrap().unwrap_err();
+        assert_eq!(error.code, TransportErrorCode::PROTOCOL_VIOLATION);
+    }
 }

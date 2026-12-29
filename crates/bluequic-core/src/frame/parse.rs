@@ -2,7 +2,8 @@
 
 use super::{
     Ack, Dir, EcnCounts, EncryptionLevel, Frame, NewConnectionId, Reader, ResetToken, StreamId,
-    TransportError, TransportErrorCode, UnexpectedEnd, VarInt, is_permitted, ty, varint_len,
+    TransportError, TransportErrorCode, UnexpectedEnd, VarInt, is_known, is_permitted, ty,
+    varint_len,
 };
 use crate::cid::ConnectionId;
 
@@ -61,7 +62,7 @@ impl<'a> Frames<'a> {
             Err(Malformed::violation(
                 "frame type is not in its shortest encoding",
             ))
-        } else if !is_permitted(ty, self.level) && ty <= ty::HANDSHAKE_DONE {
+        } else if is_known(ty) && !is_permitted(ty, self.level) {
             Err(Malformed::violation(
                 "frame is not permitted in this packet",
             ))
@@ -171,6 +172,15 @@ fn parse_body<'a>(r: &mut Reader<'a>, ty: u64) -> Result<Frame<'a>, Malformed> {
             reason: r.varint_bytes()?,
         },
         ty::HANDSHAKE_DONE => Frame::HandshakeDone,
+        #[cfg(feature = "ack-frequency")]
+        ty::IMMEDIATE_ACK => Frame::ImmediateAck,
+        #[cfg(feature = "ack-frequency")]
+        ty::ACK_FREQUENCY => Frame::AckFrequency(super::AckFrequency {
+            sequence: r.varint()?,
+            threshold: r.varint()?,
+            max_ack_delay: r.varint()?,
+            reordering: r.varint()?,
+        }),
         _ => return Err(Malformed::encoding("unknown frame type")),
     })
 }

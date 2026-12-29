@@ -47,6 +47,11 @@ pub(crate) mod ty {
     pub(crate) const CONNECTION_CLOSE: u64 = 0x1c;
     pub(crate) const APPLICATION_CLOSE: u64 = 0x1d;
     pub(crate) const HANDSHAKE_DONE: u64 = 0x1e;
+    /// draft-ietf-quic-ack-frequency-14 §11.2.
+    #[cfg(feature = "ack-frequency")]
+    pub(crate) const IMMEDIATE_ACK: u64 = 0x1f;
+    #[cfg(feature = "ack-frequency")]
+    pub(crate) const ACK_FREQUENCY: u64 = 0xaf;
 }
 
 /// A frame, borrowing its data from the packet.
@@ -117,6 +122,23 @@ pub(crate) enum Frame<'a> {
         reason: &'a [u8],
     },
     HandshakeDone,
+    #[cfg(feature = "ack-frequency")]
+    AckFrequency(AckFrequency),
+    #[cfg(feature = "ack-frequency")]
+    ImmediateAck,
+}
+
+/// An ACK_FREQUENCY frame (draft-ietf-quic-ack-frequency-14 §4).
+#[cfg(feature = "ack-frequency")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AckFrequency {
+    pub(crate) sequence: u64,
+    /// How many ack-eliciting packets may arrive without an acknowledgment.
+    pub(crate) threshold: u64,
+    /// In microseconds.
+    pub(crate) max_ack_delay: u64,
+    /// How much reordering calls for an acknowledgment at once; zero for none.
+    pub(crate) reordering: u64,
 }
 
 /// A NEW_CONNECTION_ID frame (RFC 9000 §19.15).
@@ -254,6 +276,18 @@ impl Frame<'_> {
                 put_varint_bytes(out, reason);
             }
             Self::HandshakeDone => put_varint(out, ty::HANDSHAKE_DONE),
+            #[cfg(feature = "ack-frequency")]
+            Self::AckFrequency(frame) => {
+                let fields = [
+                    frame.sequence,
+                    frame.threshold,
+                    frame.max_ack_delay,
+                    frame.reordering,
+                ];
+                put_fields(out, ty::ACK_FREQUENCY, &fields);
+            }
+            #[cfg(feature = "ack-frequency")]
+            Self::ImmediateAck => put_varint(out, ty::IMMEDIATE_ACK),
         }
     }
 }
@@ -308,6 +342,16 @@ pub(crate) const fn stream_header_len(id: StreamId, offset: u64, len: usize) -> 
     1 + varint_len(id.into_u64()) + offset_len + varint_len(len as u64)
 }
 
+/// Whether this crate knows a frame type.
+pub(crate) const fn is_known(ty: u64) -> bool {
+    match ty {
+        0..=ty::HANDSHAKE_DONE => true,
+        #[cfg(feature = "ack-frequency")]
+        ty::IMMEDIATE_ACK | ty::ACK_FREQUENCY => true,
+        _ => false,
+    }
+}
+
 /// Whether a frame type may be in a packet of this level (RFC 9000 §12.4,
 /// Table 3 with erratum 7365, and §12.5).
 pub(crate) const fn is_permitted(ty: u64, level: EncryptionLevel) -> bool {
@@ -317,16 +361,19 @@ pub(crate) const fn is_permitted(ty: u64, level: EncryptionLevel) -> bool {
             ty,
             ty::PADDING | ty::PING | ty::ACK | ty::ACK_ECN | ty::CRYPTO | ty::CONNECTION_CLOSE
         ),
-        EncryptionLevel::ZeroRtt => !matches!(
-            ty,
+        EncryptionLevel::ZeroRtt => match ty {
             ty::ACK
-                | ty::ACK_ECN
-                | ty::CRYPTO
-                | ty::NEW_TOKEN
-                | ty::RETIRE_CONNECTION_ID
-                | ty::PATH_RESPONSE
-                | ty::HANDSHAKE_DONE
-        ),
+            | ty::ACK_ECN
+            | ty::CRYPTO
+            | ty::NEW_TOKEN
+            | ty::RETIRE_CONNECTION_ID
+            | ty::PATH_RESPONSE
+            | ty::HANDSHAKE_DONE => false,
+            // The client cannot know yet that the server supports them.
+            #[cfg(feature = "ack-frequency")]
+            ty::IMMEDIATE_ACK | ty::ACK_FREQUENCY => false,
+            _ => true,
+        },
     }
 }
 
