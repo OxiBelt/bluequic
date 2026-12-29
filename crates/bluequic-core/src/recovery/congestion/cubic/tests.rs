@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 
+use super::super::{Packet, Snapshot};
 use super::*;
 
 const SIZE: u64 = 1200;
@@ -12,7 +13,15 @@ fn at(ms: u64) -> Instant {
     Instant::from_origin(Duration::from_millis(ms))
 }
 
-fn signal(cubic: &mut Cubic, cause: Cause, ms: u64) -> bool {
+fn packet(sent: Instant, size: u64) -> Packet {
+    Packet {
+        sent,
+        size,
+        snapshot: Snapshot::default(),
+    }
+}
+
+fn signal(cubic: &mut Cubic, cause: Cause<'_>, ms: u64) -> bool {
     cubic.on_congestion(&Signal {
         now: at(ms),
         sent: at(ms) - RTT / 2,
@@ -23,13 +32,15 @@ fn signal(cubic: &mut Cubic, cause: Cause, ms: u64) -> bool {
 
 /// Acknowledges `size` bytes sent a round trip before.
 fn ack(cubic: &mut Cubic, ms: u64, size: u64, app_limited: bool) {
-    cubic.set_app_limited(at(ms), app_limited);
+    cubic.set_app_limited(at(ms), app_limited, 0);
     cubic.on_ack(&Acked {
         now: at(ms),
-        packets: &[(at(ms) - RTT, size)],
+        packets: &[packet(at(ms) - RTT, size)],
         app_limited,
         smoothed_rtt: RTT,
         rtt: None,
+        min_rtt: None,
+        in_flight: 0,
     });
 }
 
@@ -61,8 +72,8 @@ fn the_cube_root_is_precise() {
 #[test]
 fn a_loss_takes_three_tenths_once_per_round_trip() {
     let mut cubic = with_window(100);
-    assert!(signal(&mut cubic, Cause::Loss, 1000));
-    assert!(!signal(&mut cubic, Cause::Loss, 1050));
+    assert!(signal(&mut cubic, Cause::Loss(&[]), 1000));
+    assert!(!signal(&mut cubic, Cause::Loss(&[]), 1050));
     assert_eq!(cubic.window(), 84_000);
     assert_eq!(cubic.slow_start_threshold(), Some(84_000));
     assert!(cubic.state.hystart.is_none());
@@ -76,7 +87,7 @@ fn a_loss_takes_three_tenths_once_per_round_trip() {
 #[test]
 fn the_window_follows_the_cubic_function() {
     let mut cubic = with_window(1000);
-    signal(&mut cubic, Cause::Loss, 1000);
+    signal(&mut cubic, Cause::Loss(&[]), 1000);
     run(&mut cubic, 1200, 1201);
     let k = cubic.state.epoch.unwrap().k;
     // The cube root of 300 / 0.4.
@@ -104,7 +115,7 @@ fn the_window_follows_the_cubic_function() {
 #[test]
 fn small_windows_grow_like_reno() {
     let mut cubic = with_window(20);
-    signal(&mut cubic, Cause::Loss, 1000);
+    signal(&mut cubic, Cause::Loss(&[]), 1000);
     run(&mut cubic, 1200, 2200);
     // 14 datagrams and 10 round trips with 0.53 datagrams each.
     let window = cubic.state.window / SIZE as f64;
@@ -123,7 +134,7 @@ fn small_windows_grow_like_reno() {
 fn rare_acknowledgments_do_not_slow_the_growth() {
     let window = |packets: u64| {
         let mut cubic = with_window(1000);
-        signal(&mut cubic, Cause::Loss, 1000);
+        signal(&mut cubic, Cause::Loss(&[]), 1000);
         let mut now = 1200.0;
         while now < 5200.0 {
             ack(&mut cubic, now as u64, packets * SIZE, false);
@@ -138,7 +149,7 @@ fn rare_acknowledgments_do_not_slow_the_growth() {
     // later, which is 96 datagrams here.
     let grown = |parts: u64| {
         let mut cubic = with_window(1000);
-        signal(&mut cubic, Cause::Loss, 1000);
+        signal(&mut cubic, Cause::Loss(&[]), 1000);
         ack(&mut cubic, 1200, SIZE, false);
         let before = cubic.state.window;
         ack(&mut cubic, 2200, before as u64 / parts, false);
@@ -153,11 +164,11 @@ fn rare_acknowledgments_do_not_slow_the_growth() {
 #[test]
 fn an_unused_window_does_not_grow() {
     let mut before = with_window(1000);
-    signal(&mut before, Cause::Loss, 1000);
+    signal(&mut before, Cause::Loss(&[]), 1000);
     run(&mut before, 1200, 3000);
     let growth = |mut cubic: Cubic, from| {
         assert_eq!(cubic.window(), before.window());
-        cubic.set_app_limited(at(from), false);
+        cubic.set_app_limited(at(from), false, 0);
         run(&mut cubic, from + 100, from + 200);
         cubic.window() - before.window()
     };
@@ -170,7 +181,7 @@ fn an_unused_window_does_not_grow() {
         ack(&mut busy, ms, SIZE, true);
     }
     let mut idle = before.clone();
-    idle.set_app_limited(at(3000), true);
+    idle.set_app_limited(at(3000), true, 0);
     for cubic in [busy, idle] {
         assert_eq!(growth(cubic, 60_000), expected);
     }
@@ -186,9 +197,9 @@ fn an_unused_window_does_not_grow() {
 #[test]
 fn a_second_loss_below_the_old_window_leaves_room_for_others() {
     let mut cubic = with_window(100);
-    signal(&mut cubic, Cause::Loss, 1000);
+    signal(&mut cubic, Cause::Loss(&[]), 1000);
     assert_eq!(cubic.state.w_max, 120_000.0);
-    signal(&mut cubic, Cause::Loss, 2000);
+    signal(&mut cubic, Cause::Loss(&[]), 2000);
     assert_eq!(cubic.state.w_max, 84_000.0 * 0.85);
 }
 
@@ -196,18 +207,18 @@ fn a_second_loss_below_the_old_window_leaves_room_for_others() {
 #[test]
 fn marks_reduce_the_window_further_than_losses() {
     let mut cubic = with_window(3);
-    signal(&mut cubic, Cause::Loss, 1000);
-    signal(&mut cubic, Cause::Loss, 2000);
+    signal(&mut cubic, Cause::Loss(&[]), 1000);
+    signal(&mut cubic, Cause::Loss(&[]), 2000);
     assert_eq!(cubic.window(), 2 * SIZE);
     assert_eq!(cubic.slow_start_threshold(), Some(2 * SIZE));
-    signal(&mut cubic, Cause::Ecn, 3000);
-    signal(&mut cubic, Cause::Ecn, 4000);
+    signal(&mut cubic, Cause::Ecn(1), 3000);
+    signal(&mut cubic, Cause::Ecn(1), 4000);
     assert_eq!((cubic.window(), cubic.held_until()), (SIZE, None));
-    signal(&mut cubic, Cause::Ecn, 5000);
+    signal(&mut cubic, Cause::Ecn(1), 5000);
     assert_eq!((cubic.window(), cubic.held_until()), (SIZE, Some(at(5100))));
-    signal(&mut cubic, Cause::Ecn, 6000);
+    signal(&mut cubic, Cause::Ecn(1), 6000);
     assert_eq!(cubic.held_until(), Some(at(6200)));
-    signal(&mut cubic, Cause::Loss, 7000);
+    signal(&mut cubic, Cause::Loss(&[]), 7000);
     assert_eq!(cubic.window(), SIZE, "a loss does not raise it");
     // Once something arrives without a mark, the wait is over. The window
     // grows if it was in use.
@@ -222,28 +233,28 @@ fn marks_reduce_the_window_further_than_losses() {
 #[test]
 fn late_packets_restore_the_window() {
     let mut cubic = with_window(1000);
-    signal(&mut cubic, Cause::Loss, 1000);
+    signal(&mut cubic, Cause::Loss(&[]), 1000);
     run(&mut cubic, 1200, 3000);
     let before = cubic.clone();
-    signal(&mut cubic, Cause::Loss, 3000);
+    signal(&mut cubic, Cause::Loss(&[]), 3000);
     cubic.on_spurious_loss();
     assert_eq!(cubic.window(), before.window());
     assert_eq!(cubic.slow_start_threshold(), before.slow_start_threshold());
     // Not if the window is larger than before by now, or counted in datagrams
     // of another size.
     let mut grown = before.clone();
-    signal(&mut grown, Cause::Loss, 3000);
+    signal(&mut grown, Cause::Loss(&[]), 3000);
     grown.state.window = 2.0 * before.state.window;
     grown.on_spurious_loss();
     assert_eq!(grown.window(), 2 * before.window());
     let mut resized = before;
-    signal(&mut resized, Cause::Loss, 3000);
+    signal(&mut resized, Cause::Loss(&[]), 3000);
     let reduced = resized.window();
     resized.set_max_datagram_size(1452);
     resized.on_spurious_loss();
     assert_eq!(resized.window(), reduced);
     // Not after a mark, which was no mistake.
-    signal(&mut cubic, Cause::Ecn, 5000);
+    signal(&mut cubic, Cause::Ecn(1), 5000);
     let reduced = cubic.window();
     cubic.on_spurious_loss();
     assert_eq!(cubic.window(), reduced);
@@ -253,8 +264,8 @@ fn late_packets_restore_the_window() {
 #[test]
 fn persistent_congestion_starts_again_with_two_datagrams() {
     let mut cubic = with_window(100);
-    signal(&mut cubic, Cause::Loss, 1000);
-    cubic.on_persistent_congestion();
+    signal(&mut cubic, Cause::Loss(&[]), 1000);
+    cubic.on_persistent_congestion(at(1000), 0);
     assert_eq!(cubic.window(), 2 * SIZE);
     // Slow start up to the threshold, and then no way back to `w_max`.
     for _ in 0..67 {
@@ -293,10 +304,12 @@ fn a_growing_queue_ends_slow_start_without_a_loss() {
             now += 10;
             cubic.on_ack(&Acked {
                 now: at(now),
-                packets: &[(at(now) - RTT, SIZE)],
+                packets: &[packet(at(now) - RTT, SIZE)],
                 app_limited: false,
                 smoothed_rtt: RTT,
                 rtt: Some(Duration::from_millis(rtt)),
+                min_rtt: None,
+                in_flight: 0,
             });
         }
     }

@@ -12,11 +12,17 @@ use super::rtt::Rtt;
 use crate::config::CongestionControl;
 use crate::time::Instant;
 
+#[cfg(feature = "bbr")]
+mod bbr;
 mod cubic;
 mod hystart;
 mod new_reno;
 mod pacer;
 
+#[cfg(feature = "bbr")]
+use bbr::Bbr;
+#[cfg(feature = "bbr")]
+pub(crate) use bbr::Snapshot;
 use cubic::Cubic;
 use new_reno::NewReno;
 use pacer::Pacer;
@@ -27,34 +33,55 @@ const INITIAL_WINDOW: u64 = 14_720;
 /// overflow.
 const MAX_WINDOW: u64 = 1 << 40;
 
+/// What the algorithm needs to know of a packet later on. Only BBR uses it.
+#[cfg(not(feature = "bbr"))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Snapshot {}
+
+/// A packet whose fate is known.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "bbr"), expect(dead_code, reason = "for BBR"))]
+pub(super) struct Packet {
+    pub(super) sent: Instant,
+    pub(super) size: u64,
+    /// What [`Congestion::on_sent`] returned.
+    pub(super) snapshot: Snapshot,
+}
+
 /// The packets that an ACK frame acknowledged for the first time.
 #[derive(Debug)]
+#[cfg_attr(not(feature = "bbr"), expect(dead_code, reason = "for BBR"))]
 struct Acked<'a> {
     now: Instant,
-    /// When each was sent, and its size.
-    packets: &'a [(Instant, u64)],
+    packets: &'a [Packet],
     /// Whether the sender did not have enough data to use the window.
     app_limited: bool,
     smoothed_rtt: Duration,
     /// The round-trip time that the frame showed, if it did.
     rtt: Option<Duration>,
+    /// The shortest one so far.
+    min_rtt: Option<Duration>,
+    /// The bytes still in flight.
+    in_flight: u64,
 }
 
 /// What a sign of congestion is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Cause {
-    Loss,
-    /// A router marked packets instead of dropping them (RFC 3168).
-    Ecn,
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "bbr"), expect(dead_code, reason = "for BBR"))]
+enum Cause<'a> {
+    /// These packets got lost.
+    Loss(&'a [Packet]),
+    /// A router marked this many packets instead of dropping them (RFC 3168).
+    Ecn(u64),
 }
 
 /// A sign of congestion: lost packets, or an ECN-CE mark.
 #[derive(Debug)]
-struct Signal {
+struct Signal<'a> {
     now: Instant,
     /// When the packet that shows it was sent.
     sent: Instant,
-    cause: Cause,
+    cause: Cause<'a>,
     /// The probe timeout without backoff.
     pto: Duration,
 }
@@ -78,30 +105,47 @@ trait Controller: fmt::Debug {
 
     fn set_max_datagram_size(&mut self, size: u64);
 
-    /// Learns whether there is not enough data to use the window.
-    fn set_app_limited(&mut self, _now: Instant, _app_limited: bool) {}
+    /// Takes a random number.
+    fn set_seed(&mut self, _seed: u64) {}
+
+    /// Learns whether there is not enough data to use the window, with this
+    /// much in flight.
+    fn set_app_limited(&mut self, _now: Instant, _app_limited: bool, _in_flight: u64) {}
 
     /// Learns that the path is in use again, after another one was.
     fn restart(&mut self) {}
+
+    /// Notes a packet that leaves. `in_flight` includes it.
+    fn on_sent(&mut self, _now: Instant, _size: u64, _in_flight: u64) -> Snapshot {
+        Snapshot::default()
+    }
+
+    /// Notes a packet of an ACK frame, before the signs of congestion in it.
+    fn on_acked(&mut self, _now: Instant, _packet: &Packet) {}
+
+    /// Notes that a packet arrived that counted as lost.
+    fn on_late(&mut self, _now: Instant, _size: u64) {}
 
     /// Processes an ACK frame, after the signs of congestion in it.
     fn on_ack(&mut self, ack: &Acked<'_>);
 
     /// Reacts to a sign of congestion. Returns whether it is a new one, not
     /// one more of a round trip whose congestion is known.
-    fn on_congestion(&mut self, signal: &Signal) -> bool;
+    fn on_congestion(&mut self, signal: &Signal<'_>) -> bool;
 
     /// Learns that all packets were only late whose loss was the last sign of
     /// congestion.
     fn on_spurious_loss(&mut self) {}
 
-    fn on_persistent_congestion(&mut self);
+    fn on_persistent_congestion(&mut self, now: Instant, in_flight: u64);
 }
 
 #[derive(Clone, Debug)]
 enum Algorithm {
     NewReno(NewReno),
     Cubic(Box<Cubic>),
+    #[cfg(feature = "bbr")]
+    Bbr(Box<Bbr>),
 }
 
 impl Algorithm {
@@ -109,6 +153,8 @@ impl Algorithm {
         match choice {
             CongestionControl::NewReno => Self::NewReno(NewReno::new(max_datagram_size)),
             CongestionControl::Cubic => Self::Cubic(Box::new(Cubic::new(max_datagram_size))),
+            #[cfg(feature = "bbr")]
+            CongestionControl::Bbr => Self::Bbr(Box::new(Bbr::new(max_datagram_size))),
         }
     }
 
@@ -116,6 +162,8 @@ impl Algorithm {
         match self {
             Self::NewReno(new_reno) => new_reno,
             Self::Cubic(cubic) => cubic.as_ref(),
+            #[cfg(feature = "bbr")]
+            Self::Bbr(bbr) => bbr.as_ref(),
         }
     }
 
@@ -123,6 +171,8 @@ impl Algorithm {
         match self {
             Self::NewReno(new_reno) => new_reno,
             Self::Cubic(cubic) => cubic.as_mut(),
+            #[cfg(feature = "bbr")]
+            Self::Bbr(bbr) => bbr.as_mut(),
         }
     }
 }
@@ -138,7 +188,7 @@ pub(crate) struct Congestion {
     app_limited: bool,
     pacer: Pacer,
     /// The packets that the ACK frame in process acknowledges.
-    acked: Vec<(Instant, u64)>,
+    acked: Vec<Packet>,
     /// How often the network was congested.
     events: u64,
     /// How many packets were lost since the last of these events, if nothing
@@ -199,7 +249,12 @@ impl Congestion {
     pub(crate) fn set_app_limited(&mut self, now: Instant, app_limited: bool) {
         self.app_limited = app_limited;
         let algorithm = self.algorithm.get_mut();
-        algorithm.set_app_limited(now, app_limited);
+        algorithm.set_app_limited(now, app_limited, self.in_flight);
+    }
+
+    /// Takes a random number, so that connections do not act in step.
+    pub(crate) fn set_seed(&mut self, seed: u64) {
+        self.algorithm.get_mut().set_seed(seed);
     }
 
     /// When a datagram may leave: `None` for now (RFC 9002 §7.7).
@@ -213,9 +268,12 @@ impl Congestion {
         self.pacer.delay(now, rate, initial_window(size), size)
     }
 
-    pub(super) fn on_sent(&mut self, size: u64) {
+    /// Notes a packet that leaves. Its [`Packet`] needs what this returns.
+    pub(super) fn on_sent(&mut self, now: Instant, size: u64) -> Snapshot {
         self.in_flight += size;
         self.pacer.on_sent(size);
+        let algorithm = self.algorithm.get_mut();
+        algorithm.on_sent(now, size, self.in_flight)
     }
 
     /// Takes a packet out of flight.
@@ -225,9 +283,10 @@ impl Congestion {
 
     /// Notes a packet that an ACK frame acknowledges, and takes it out of
     /// flight. [`Self::finish_ack`] follows.
-    pub(super) fn on_acked(&mut self, sent: Instant, size: u64) {
-        self.remove(size);
-        self.acked.push((sent, size));
+    pub(super) fn on_acked(&mut self, now: Instant, packet: Packet) {
+        self.remove(packet.size);
+        self.algorithm.get_mut().on_acked(now, &packet);
+        self.acked.push(packet);
     }
 
     /// Lets the window follow from an ACK frame, once the signs of congestion
@@ -239,29 +298,33 @@ impl Congestion {
             app_limited: self.app_limited,
             smoothed_rtt: rtt.smoothed(),
             rtt: has_sample.then(|| rtt.latest()),
+            min_rtt: rtt.first_sample().map(|_| rtt.min()),
+            in_flight: self.in_flight,
         });
         self.acked.clear();
     }
 
-    /// Reacts to an ECN-CE mark. The newest packet that may have it was sent
-    /// at `sent`.
-    pub(super) fn on_mark(&mut self, now: Instant, sent: Instant, rtt: &Rtt) {
-        self.on_congestion(now, sent, Cause::Ecn, rtt);
+    /// Reacts to `count` ECN-CE marks. The newest packet that may have one was
+    /// sent at `sent`.
+    pub(super) fn on_marks(&mut self, now: Instant, sent: Instant, count: u64, rtt: &Rtt) {
+        self.on_congestion(now, sent, Cause::Ecn(count), rtt);
         // The network was congested, whatever became of lost packets.
         self.lost = None;
     }
 
-    /// Reacts to the loss of `count` packets, the last of which was sent at
-    /// `sent`. Returns what to call [`Self::on_late`] with if they arrive.
-    pub(super) fn on_lost(&mut self, now: Instant, sent: Instant, count: u64, rtt: &Rtt) -> u64 {
-        if self.on_congestion(now, sent, Cause::Loss, rtt) {
+    /// Reacts to lost packets, in the order in which they left. Returns what
+    /// to call [`Self::on_late`] with if they arrive.
+    pub(super) fn on_lost(&mut self, now: Instant, packets: &[Packet], rtt: &Rtt) -> u64 {
+        if let Some(last) = packets.last()
+            && self.on_congestion(now, last.sent, Cause::Loss(packets), rtt)
+        {
             self.lost = Some(0);
         }
-        self.lost = self.lost.map(|lost| lost + count);
+        self.lost = self.lost.map(|lost| lost + packets.len() as u64);
         self.events
     }
 
-    fn on_congestion(&mut self, now: Instant, sent: Instant, cause: Cause, rtt: &Rtt) -> bool {
+    fn on_congestion(&mut self, now: Instant, sent: Instant, cause: Cause<'_>, rtt: &Rtt) -> bool {
         let is_new = self.algorithm.get_mut().on_congestion(&Signal {
             now,
             sent,
@@ -273,7 +336,8 @@ impl Congestion {
     }
 
     /// Notes that a packet arrived that counted as lost since `event`.
-    pub(super) fn on_late(&mut self, event: u64) {
+    pub(super) fn on_late(&mut self, now: Instant, size: u64, event: u64) {
+        self.algorithm.get_mut().on_late(now, size);
         if let Some(lost) = &mut self.lost
             && event == self.events
         {
@@ -292,9 +356,10 @@ impl Congestion {
         self.algorithm.get_mut().restart();
     }
 
-    pub(super) fn on_persistent_congestion(&mut self) {
+    pub(super) fn on_persistent_congestion(&mut self, now: Instant) {
         self.lost = None;
-        self.algorithm.get_mut().on_persistent_congestion();
+        let algorithm = self.algorithm.get_mut();
+        algorithm.on_persistent_congestion(now, self.in_flight);
     }
 }
 
@@ -322,7 +387,7 @@ mod tests {
     fn sending(size: u64) -> Congestion {
         let mut congestion = new(1200);
         congestion.set_app_limited(at(0), false);
-        congestion.on_sent(size);
+        congestion.on_sent(at(0), size);
         congestion
     }
 
@@ -337,7 +402,12 @@ mod tests {
     }
 
     fn ack(congestion: &mut Congestion, sent: Instant, size: u64) {
-        congestion.on_acked(sent, size);
+        let packet = Packet {
+            sent,
+            size,
+            snapshot: Snapshot::default(),
+        };
+        congestion.on_acked(sent, packet);
         congestion.finish_ack(sent, &Rtt::new(None), false);
     }
 
@@ -347,10 +417,10 @@ mod tests {
         assert!(!congestion.permits(1));
         ack(&mut congestion, at(0), 12_000);
         assert_eq!(congestion.window(), 24_000);
-        congestion.on_sent(24_000);
+        congestion.on_sent(at(0), 24_000);
 
-        congestion.on_mark(at(20), at(10), &Rtt::new(None));
-        congestion.on_mark(at(21), at(15), &Rtt::new(None));
+        congestion.on_marks(at(20), at(10), 1, &Rtt::new(None));
+        congestion.on_marks(at(21), at(15), 1, &Rtt::new(None));
         assert_eq!(congestion.window(), 12_000);
         // Acknowledgments of packets from before the recovery do not count.
         ack(&mut congestion, at(20), 1200);
@@ -361,7 +431,7 @@ mod tests {
         assert_eq!(congestion.window(), 12_000);
         ack(&mut congestion, at(21), 1200);
         assert_eq!(congestion.window(), 13_200);
-        congestion.on_mark(at(40), at(30), &Rtt::new(None));
+        congestion.on_marks(at(40), at(30), 1, &Rtt::new(None));
         assert_eq!(congestion.window(), 6_600);
     }
 
@@ -381,7 +451,7 @@ mod tests {
         let growth = |pause: fn(&mut Congestion)| {
             let mut congestion = Congestion::new(CongestionControl::Cubic, 1200);
             congestion.set_app_limited(at(0), false);
-            congestion.on_mark(at(20), at(10), &Rtt::new(None));
+            congestion.on_marks(at(20), at(10), 1, &Rtt::new(None));
             ack(&mut congestion, at(21), 1200);
             let before = congestion.window();
             pause(&mut congestion);
@@ -397,8 +467,8 @@ mod tests {
     #[test]
     fn persistent_congestion_leaves_two_datagrams_and_slow_start() {
         let mut congestion = sending(12_000);
-        congestion.on_mark(at(20), at(10), &Rtt::new(None));
-        congestion.on_persistent_congestion();
+        congestion.on_marks(at(20), at(10), 1, &Rtt::new(None));
+        congestion.on_persistent_congestion(at(1000));
         assert_eq!(congestion.window(), 2_400);
         ack(&mut congestion, at(5), 1200);
         assert_eq!(congestion.window(), 3_600);
@@ -410,7 +480,7 @@ mod tests {
         let mut congestion = sending(0);
         for _ in 0..10 {
             assert_eq!(congestion.pacing_delay(at(0), &rtt), None);
-            congestion.on_sent(1200);
+            congestion.on_sent(at(0), 1200);
         }
         // 1200 bytes at 5/4 * 12000 bytes per 100 ms.
         assert_eq!(congestion.pacing_delay(at(0), &rtt), Some(at(8)));

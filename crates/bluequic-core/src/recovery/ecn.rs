@@ -93,8 +93,8 @@ impl Ecn {
     }
 
     /// Validates the counts of an ACK frame that raised the largest
-    /// acknowledged packet number. Returns whether the congestion mark count
-    /// can be trusted and went up.
+    /// acknowledged packet number. Returns by how much the congestion mark
+    /// count went up, if it can be trusted.
     ///
     /// `newly_acked` is how many marked packets the frame newly acknowledges,
     /// `sent` how many were sent in the packet number space.
@@ -104,15 +104,15 @@ impl Ecn {
         last: &mut EcnCounts,
         newly_acked: u64,
         sent: u64,
-    ) -> bool {
+    ) -> u64 {
         if self.state == State::Failed {
-            return false;
+            return 0;
         }
         let Some(counts) = counts else {
             if newly_acked > 0 {
                 self.state = State::Failed;
             }
-            return false;
+            return 0;
         };
         let went_down = counts.ect0 < last.ect0 || counts.ect1 < last.ect1 || counts.ce < last.ce;
         let marks = counts.ect0.saturating_sub(last.ect0);
@@ -124,13 +124,13 @@ impl Ecn {
             || marks.saturating_add(congestion) < newly_acked
         {
             self.state = State::Failed;
-            return false;
+            return 0;
         }
         *last = counts;
         if newly_acked > 0 {
             self.state = State::Capable;
         }
-        congestion > 0
+        congestion
     }
 }
 
@@ -156,12 +156,12 @@ mod tests {
     fn matching_counts_validate_the_path() {
         let mut ecn = tested();
         let mut last = EcnCounts::default();
-        assert!(!ecn.on_ack(counts(2, 0, 0), &mut last, 2, 10));
+        assert_eq!(ecn.on_ack(counts(2, 0, 0), &mut last, 2, 10), 0);
         assert_eq!(ecn.codepoint(), Some(EcnCodepoint::Ect0));
-        assert!(ecn.on_ack(counts(3, 0, 1), &mut last, 2, 10));
-        assert!(!ecn.on_ack(counts(4, 0, 1), &mut last, 1, 10));
+        assert_eq!(ecn.on_ack(counts(3, 0, 1), &mut last, 2, 10), 1);
+        assert_eq!(ecn.on_ack(counts(4, 0, 1), &mut last, 1, 10), 0);
         // Counts may run ahead of the acknowledgments that arrive.
-        assert!(!ecn.on_ack(counts(9, 0, 1), &mut last, 1, 10));
+        assert_eq!(ecn.on_ack(counts(9, 0, 1), &mut last, 1, 10), 0);
         assert_eq!(ecn.codepoint(), Some(EcnCodepoint::Ect0));
     }
 
@@ -174,7 +174,10 @@ mod tests {
             (counts(11, 0, 0), 1),
         ] {
             let mut ecn = tested();
-            assert!(!ecn.on_ack(counts, &mut EcnCounts::default(), newly_acked, 10));
+            assert_eq!(
+                ecn.on_ack(counts, &mut EcnCounts::default(), newly_acked, 10),
+                0
+            );
             assert_eq!(ecn.state, State::Failed, "{counts:?}");
         }
         let mut ecn = tested();
@@ -183,7 +186,7 @@ mod tests {
             ce: 2,
             ..Default::default()
         };
-        assert!(!ecn.on_ack(counts(2, 0, 1), &mut last, 0, 10));
+        assert_eq!(ecn.on_ack(counts(2, 0, 1), &mut last, 0, 10), 0);
         assert_eq!(ecn.codepoint(), None);
     }
 
@@ -209,7 +212,7 @@ mod tests {
     #[test]
     fn missing_counts_do_not_matter_without_marked_packets() {
         let mut ecn = Ecn::new(true);
-        assert!(!ecn.on_ack(None, &mut EcnCounts::default(), 0, 0));
+        assert_eq!(ecn.on_ack(None, &mut EcnCounts::default(), 0, 0), 0);
         assert_eq!(ecn.codepoint(), Some(EcnCodepoint::Ect0));
     }
 }

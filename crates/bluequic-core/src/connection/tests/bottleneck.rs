@@ -11,6 +11,8 @@ struct Link {
     queue: u64,
     /// From how many waiting bytes on it marks datagrams (RFC 3168).
     mark: u64,
+    /// One of this many datagrams gets lost by chance; zero for none.
+    loss: usize,
     free_at: Instant,
     dropped: usize,
     marked: usize,
@@ -24,6 +26,7 @@ impl Link {
             rate,
             queue,
             mark: u64::MAX,
+            loss: 0,
             free_at: Instant::from_origin(Duration::ZERO),
             dropped: 0,
             marked: 0,
@@ -44,7 +47,9 @@ impl Link {
         let start = self.free_at.max(sent);
         let waiting = (start - sent).as_nanos() as u64 * self.rate / 1_000_000_000;
         let size = packet.data.len() as u64;
-        if waiting + size > self.queue {
+        let is_unlucky =
+            self.loss != 0 && (self.passed + self.dropped + 1).is_multiple_of(self.loss);
+        if waiting + size > self.queue || is_unlucky {
             self.dropped += 1;
             return false;
         }
@@ -160,5 +165,53 @@ fn marks_keep_the_queue_short_without_losses() {
             done.utilization
         );
         assert!(link.longest < 300_000, "{algorithm:?}: {}", link.longest);
+    }
+}
+
+#[cfg(feature = "bbr")]
+mod bbr {
+    use super::*;
+
+    #[test]
+    fn it_fills_a_link_without_filling_the_queue() {
+        // The queue could hold ten round trips.
+        let link = Link::new(2_500_000, 1_000_000);
+        let done = transfer(CongestionControl::Bbr, 20, link, 20_000_000);
+        assert!(done.utilization > 0.93, "{}", done.utilization);
+        assert_eq!(done.link.dropped, 0);
+        assert!(done.link.longest < 200_000, "{}", done.link.longest);
+        assert!(done.stats.smoothed_rtt < ms(80), "{:?}", done.stats);
+    }
+
+    #[test]
+    fn it_fills_a_link_with_a_short_queue() {
+        let link = Link::new(2_500_000, 50_000);
+        let done = transfer(CongestionControl::Bbr, 20, link, 20_000_000);
+        let link = &done.link;
+        assert!(done.utilization > 0.9, "{}", done.utilization);
+        assert!(link.dropped * 50 < link.passed, "{}", link.dropped);
+    }
+
+    #[test]
+    fn marks_keep_it_from_losses() {
+        let mut link = Link::new(2_500_000, 1_000_000);
+        link.mark = 20_000;
+        let done = transfer(CongestionControl::Bbr, 20, link, 20_000_000);
+        assert!(done.utilization > 0.9, "{}", done.utilization);
+        assert!(done.link.marked > 0 && done.stats.congestion_events > 0);
+        assert_eq!(done.link.dropped, 0);
+        assert!(done.link.longest < 150_000, "{}", done.link.longest);
+    }
+
+    /// The loss rate of 1 % says nothing about how full the network is.
+    #[test]
+    fn random_losses_slow_it_down_less_than_cubic() {
+        let run = |algorithm| {
+            let mut link = Link::new(1_250_000, 500_000);
+            link.loss = 100;
+            transfer(algorithm, 40, link, 10_000_000).utilization
+        };
+        let (cubic, bbr) = (run(CongestionControl::Cubic), run(CongestionControl::Bbr));
+        assert!(bbr > 2.0 * cubic, "{bbr} {cubic}");
     }
 }

@@ -3,7 +3,7 @@
 use core::time::Duration;
 
 use super::pacer::rate_of;
-use super::{Acked, Controller, MAX_WINDOW, Signal, initial_window, min_window};
+use super::{Acked, Controller, MAX_WINDOW, Packet, Signal, initial_window, min_window};
 use crate::time::Instant;
 
 /// The state of NewReno. Sizes are in bytes.
@@ -62,7 +62,7 @@ impl Controller for NewReno {
         if ack.app_limited {
             return;
         }
-        for (sent, size) in ack.packets {
+        for Packet { sent, size, .. } in ack.packets {
             if self.in_recovery(*sent) {
                 continue;
             }
@@ -80,7 +80,7 @@ impl Controller for NewReno {
         }
     }
 
-    fn on_congestion(&mut self, signal: &Signal) -> bool {
+    fn on_congestion(&mut self, signal: &Signal<'_>) -> bool {
         if self.in_recovery(signal.sent) {
             return false;
         }
@@ -91,7 +91,7 @@ impl Controller for NewReno {
         true
     }
 
-    fn on_persistent_congestion(&mut self) {
+    fn on_persistent_congestion(&mut self, _now: Instant, _in_flight: u64) {
         self.window = min_window(self.max_datagram_size);
         self.recovery_start = None;
         self.acked = 0;

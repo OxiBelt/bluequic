@@ -171,7 +171,7 @@ impl Controller for Cubic {
     }
 
     /// The time without enough data does not count (RFC 9438 §4.2, §5.8).
-    fn set_app_limited(&mut self, now: Instant, app_limited: bool) {
+    fn set_app_limited(&mut self, now: Instant, app_limited: bool, _in_flight: u64) {
         let Some(epoch) = &mut self.state.epoch else {
             return;
         };
@@ -190,11 +190,11 @@ impl Controller for Cubic {
     fn on_ack(&mut self, ack: &Acked<'_>) {
         let start = self.state.recovery_start;
         let counts = |sent: &Instant| start.is_none_or(|start| *sent > start);
-        let packets = ack.packets.iter().filter(|(sent, _)| counts(sent));
-        let acked: u64 = packets.map(|(_, size)| size).sum();
+        let packets = ack.packets.iter().filter(|packet| counts(&packet.sent));
+        let acked: u64 = packets.map(|packet| packet.size).sum();
 
         let mut growth = Growth::Full;
-        let newest = ack.packets.iter().map(|(sent, _)| *sent).max();
+        let newest = ack.packets.iter().map(|packet| packet.sent).max();
         if let Some(hystart) = &mut self.state.hystart
             && let Some(newest) = newest
         {
@@ -224,16 +224,16 @@ impl Controller for Cubic {
         }
     }
 
-    fn on_congestion(&mut self, signal: &Signal) -> bool {
+    fn on_congestion(&mut self, signal: &Signal<'_>) -> bool {
         let start = self.state.recovery_start;
         if start.is_some_and(|start| signal.sent <= start) {
             return false;
         }
         let size = self.max_datagram_size;
-        self.undo = (signal.cause == Cause::Loss).then(|| self.state.clone());
+        self.undo = matches!(signal.cause, Cause::Loss(_)).then(|| self.state.clone());
         let state = &mut self.state;
         let window = state.window;
-        if signal.cause == Cause::Ecn && window <= size {
+        if matches!(signal.cause, Cause::Ecn(_)) && window <= size {
             // The window cannot tell to send less than this any more (RFC
             // 9438 §4.6, RFC 3168 §6.1.2).
             let wait = signal.pto.saturating_mul(1 << self.holds.min(MAX_BACKOFF));
@@ -248,8 +248,8 @@ impl Controller for Cubic {
         };
         state.prior = window;
         let min = match signal.cause {
-            Cause::Loss => 2.0 * size,
-            Cause::Ecn => size,
+            Cause::Loss(_) => 2.0 * size,
+            Cause::Ecn(_) => size,
         };
         // A loss at the smallest window does not raise it.
         state.window = (window * BETA).max(min).min(window.max(size));
@@ -270,7 +270,7 @@ impl Controller for Cubic {
     }
 
     /// RFC 9438 §4.8.
-    fn on_persistent_congestion(&mut self) {
+    fn on_persistent_congestion(&mut self, _now: Instant, _in_flight: u64) {
         self.undo = None;
         let state = &mut self.state;
         state.window = 2.0 * self.max_datagram_size;

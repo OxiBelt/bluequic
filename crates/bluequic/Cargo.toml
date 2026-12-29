@@ -27,6 +27,7 @@ tokio = ["std", "dep:bluequic-tokio"]
 ocsp = ["tokio", "tls", "bluequic-tokio/ocsp"]
 
 # Features of the crates behind the facade.
+bbr = ["bluequic-core/bbr"]
 std = ["alloc", "bluequic-core/std", "bluequic-tls?/std"]
 alloc = ["bluequic-core/alloc", "bluequic-tls?/alloc"]
 extended-key-update = [

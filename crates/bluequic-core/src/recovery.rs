@@ -20,7 +20,8 @@ mod ecn;
 mod received;
 mod rtt;
 
-pub(crate) use congestion::Congestion;
+use congestion::Packet;
+pub(crate) use congestion::{Congestion, Snapshot};
 pub(crate) use ecn::Ecn;
 pub(crate) use received::ReceivedPackets;
 pub(crate) use rtt::Rtt;
@@ -111,7 +112,19 @@ pub(crate) struct SentPacket {
     pub(crate) path: u64,
     /// Protected bytes of the packet, which only who saw it knows.
     pub(crate) fingerprint: Fingerprint,
+    /// Set by [`Recovery::on_sent`].
+    pub(crate) snapshot: Snapshot,
     pub(crate) frames: Vec<SentFrame>,
+}
+
+impl SentPacket {
+    fn as_acked_or_lost(&self) -> Packet {
+        Packet {
+            sent: self.time,
+            size: self.size.into(),
+            snapshot: self.snapshot,
+        }
+    }
 }
 
 /// The bytes of a protected packet from its packet number on.
@@ -122,6 +135,7 @@ pub(crate) type Fingerprint = [u8; 8];
 struct LostPacket {
     /// Since when it counts as lost.
     since: Instant,
+    size: u16,
     /// The path on which its loss was a sign of congestion, and the answer of
     /// the congestion controller.
     event: Option<(u64, u64)>,
@@ -259,11 +273,11 @@ impl Recovery {
             sent.marked += 1;
             path.ecn.on_marked_sent();
         }
-        let Some(packet) = packet else {
+        let Some(mut packet) = packet else {
             return;
         };
         debug_assert_eq!((packet.path, packet.marked), (path.generation, marked));
-        path.congestion.on_sent(packet.size.into());
+        packet.snapshot = (path.congestion).on_sent(packet.time, packet.size.into());
         if packet.ack_eliciting {
             sent.last_ack_eliciting = Some(packet.time);
             sent.ack_eliciting += 1;
@@ -316,7 +330,7 @@ impl Recovery {
                 }
                 if packet.path == path.generation {
                     newly_marked += u64::from(packet.marked);
-                    path.congestion.on_acked(packet.time, packet.size.into());
+                    path.congestion.on_acked(now, packet.as_acked_or_lost());
                     outcome.largest_acked = outcome.largest_acked.max(Some(packet.size));
                 }
                 if packet.mtu_probe && packet.path == path.generation {
@@ -334,7 +348,8 @@ impl Recovery {
                 if let Some((generation, event)) = packet.event
                     && generation == path.generation
                 {
-                    path.congestion.on_late(event);
+                    let size = packet.size.into();
+                    path.congestion.on_late(now, size, event);
                 }
             }
             sent.acked
@@ -352,9 +367,9 @@ impl Recovery {
         }
         if raises_largest {
             let (last, marked) = (&mut sent.ecn_counts, sent.marked);
-            if path.ecn.on_ack(ack.ecn, last, newly_marked, marked) && generation == path.generation
-            {
-                path.congestion.on_mark(now, time, &path.rtt);
+            let marks = path.ecn.on_ack(ack.ecn, last, newly_marked, marked);
+            if marks > 0 && generation == path.generation {
+                path.congestion.on_marks(now, time, marks, &path.rtt);
             }
         }
         self.detect_lost(space, now, path, context.max_ack_delay, &mut outcome);
@@ -404,8 +419,7 @@ impl Recovery {
             .pto_base()
             .saturating_add(max_ack_delay)
             .saturating_mul(PERSISTENT_CONGESTION_THRESHOLD);
-        let mut last_time = None;
-        let mut signs = Vec::new();
+        let (mut signs, mut packets) = (Vec::new(), Vec::new());
         for number in numbers {
             let Some(packet) = sent.remove(number) else {
                 continue;
@@ -417,8 +431,8 @@ impl Recovery {
                 } else {
                     path.lost_packets += 1;
                     path.lost_bytes += u64::from(packet.size);
-                    last_time = Some(packet.time);
                     signs.push(number);
+                    packets.push(packet.as_acked_or_lost());
                     outcome.largest_lost = outcome.largest_lost.max(Some(packet.size));
                     if packet.marked {
                         path.ecn.on_marked_lost();
@@ -441,14 +455,14 @@ impl Recovery {
             outcome.lost.extend(packet.frames.iter().cloned());
             let packet = LostPacket {
                 since: now,
+                size: packet.size,
                 event: None,
                 frames: packet.frames,
             };
             sent.lost.insert(number, packet);
         }
-        if let Some(time) = last_time {
-            let count = signs.len() as u64;
-            let event = path.congestion.on_lost(now, time, count, &path.rtt);
+        if !signs.is_empty() {
+            let event = path.congestion.on_lost(now, &packets, &path.rtt);
             for number in signs {
                 if let Some(packet) = sent.lost.get_mut(&number) {
                     packet.event = Some((path.generation, event));
@@ -456,7 +470,7 @@ impl Recovery {
             }
         }
         if outcome.persistent_congestion {
-            path.congestion.on_persistent_congestion();
+            path.congestion.on_persistent_congestion(now);
             path.rtt.reset_min();
         }
 
