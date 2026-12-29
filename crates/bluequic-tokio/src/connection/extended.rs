@@ -63,10 +63,9 @@ impl Connection {
     /// Once neither side uses keys of the earlier one, drop its secret with
     /// [`discard_exporter`](Self::discard_exporter).
     pub async fn keys_updated(&self, after: u64) -> Result<u64, ConnectionError> {
-        self.wait(&self.0.0.keys_updated, |state| {
-            state.key_generation().filter(|current| *current > after)
-        })
-        .await
+        let shared = &self.0.0;
+        let later = |state: &mut State| state.key_generation().filter(|now| *now > after);
+        shared.wait(&shared.keys_updated, later).await
     }
 
     /// Drops the secret that keying material of `generation` is exported from.

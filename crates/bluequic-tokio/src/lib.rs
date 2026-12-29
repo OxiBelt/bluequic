@@ -10,6 +10,7 @@
 //!   accepts as a server.
 //! * [`Connection`] with [`SendStream`] and [`RecvStream`]: handles to one
 //!   connection, its streams and its datagrams.
+//! * [`Path`] and [`LocalSocket`]: connections over several networks at once.
 //! * [`SessionDriver`]: what a handshake waits for outside the transport.
 //! * [`socket`]: the datagram layer under an endpoint, as a trait and its
 //!   implementation for Tokio's UDP socket.
@@ -64,10 +65,11 @@ pub mod tls;
 pub use bluequic_core as bluequic;
 pub use bluequic_core::ResetAtError;
 
-pub use crate::connection::{Connecting, Connection, HandshakeCompleted};
+pub use crate::connection::{Connecting, Connection, HandshakeCompleted, Path, PathEvents};
 pub use crate::endpoint::{Endpoint, EndpointBuilder, Incoming, LocalSocket};
 pub use crate::error::{
-    ClosedStream, ConnectError, ConnectionError, ReadError, SendDatagramError, WriteError,
+    ClosedStream, ConnectError, ConnectionError, OpenPathError, ReadError, SendDatagramError,
+    WriteError,
 };
 pub use crate::session::SessionDriver;
 pub use crate::stream::{RecvStream, SendStream};

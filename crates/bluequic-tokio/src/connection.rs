@@ -12,12 +12,13 @@ use std::time::Duration;
 
 use bluequic_core::crypto::Session;
 use bluequic_core::{
-    Connection as Transport, ConnectionError as Lost, Dir, Event, PathStats, Side, StreamEvent,
-    StreamId, VarInt, Version,
+    Connection as Transport, ConnectionError as Lost, Dir, Event, PathEvent, PathId, PathStats,
+    Side, StreamEvent, StreamId, VarInt, Version,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 
 use crate::clock::Clock;
+use crate::endpoint::EndpointRef;
 use crate::error::ConnectionError;
 use crate::stream::{RecvStream, SendStream};
 
@@ -27,12 +28,15 @@ mod datagrams;
 mod driver;
 #[cfg(feature = "extended-key-update")]
 mod extended;
+mod output;
+mod paths;
 #[cfg(feature = "receive-timestamps")]
 mod receive_timestamps;
 
 #[cfg(feature = "ack-frequency")]
 pub(crate) use driver::TIMER_GRANULARITY;
 pub(crate) use driver::{Answer, ConnectionDriver, Inbox, Report, ReportKind};
+pub use paths::{Path, PathEvents};
 
 /// How many tokens for later connections wait for the application. A server
 /// can send any number; the newest are worth the most.
@@ -43,6 +47,7 @@ const MAX_TOKENS: usize = 8;
 pub(crate) struct Shared {
     state: Mutex<State>,
     clock: Clock,
+    endpoint: EndpointRef,
     /// Handles and streams alive. The connection closes when the last goes.
     handles: AtomicUsize,
     /// The handshake completed or the connection ended.
@@ -51,6 +56,8 @@ pub(crate) struct Shared {
     available: [Notify; 2],
     /// Indexed by [`dir_index`]: the peer opened a stream.
     opened: [Notify; 2],
+    /// Something happened to a path, or another one is possible.
+    paths: Notify,
     /// A token for a later connection arrived.
     token: Notify,
     /// An Extended Key Update is complete.
@@ -84,6 +91,10 @@ pub(crate) struct State {
     datagram_senders: datagrams::Senders,
     /// How many bidirectional streams of the peer were accepted.
     accepted_bidi: u64,
+    /// Paths with a [`Path`].
+    watched_paths: HashMap<PathId, paths::Watched>,
+    /// For those who listen, until the connection ends.
+    path_events: Option<broadcast::Sender<PathEvent>>,
     /// Tokens for later connections, the newest last.
     tokens: VecDeque<Vec<u8>>,
 }
@@ -141,7 +152,7 @@ impl State {
 }
 
 impl Shared {
-    fn new(transport: Transport, clock: Clock) -> Arc<Self> {
+    fn new(transport: Transport, clock: Clock, endpoint: EndpointRef) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
                 transport,
@@ -153,13 +164,17 @@ impl Shared {
                 senders: HashMap::new(),
                 datagram_senders: datagrams::Senders::default(),
                 accepted_bidi: 0,
+                watched_paths: HashMap::new(),
+                path_events: None,
                 tokens: VecDeque::new(),
             }),
             clock,
+            endpoint,
             handles: AtomicUsize::new(0),
             connected: Notify::new(),
             available: [const { Notify::const_new() }; 2],
             opened: [const { Notify::const_new() }; 2],
+            paths: Notify::new(),
             token: Notify::new(),
             #[cfg(feature = "extended-key-update")]
             keys_updated: Notify::new(),
@@ -184,8 +199,10 @@ impl Shared {
         state.error = Some(error);
         state.wake_streams();
         state.datagram_senders.wake();
+        state.path_events = None;
         let single = [
             &self.connected,
+            &self.paths,
             &self.token,
             &self.datagram_readable,
             &self.ended,
@@ -206,6 +223,31 @@ impl Shared {
             state.transport.close(self.clock.now(), code, reason);
             self.end(state, Lost::ClosedLocally.into());
             state.wake_driver();
+        }
+    }
+
+    /// Tries `attempt` until it succeeds, once after each notification. When
+    /// the connection ended, it has a last chance.
+    async fn wait<T>(
+        &self,
+        notify: &Notify,
+        mut attempt: impl FnMut(&mut State) -> Option<T>,
+    ) -> Result<T, ConnectionError> {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            // Before the attempt, so that no notification is missed.
+            notified.as_mut().enable();
+            {
+                let state = &mut *self.lock();
+                if let Some(value) = attempt(state) {
+                    return Ok(value);
+                }
+                if let Some(error) = &state.error {
+                    return Err(error.clone());
+                }
+            }
+            notified.await;
         }
     }
 
@@ -245,6 +287,10 @@ impl Shared {
                 }
             }
             Event::Stream(event) => self.on_stream_event(state, event),
+            Event::Path(event) => {
+                state.on_path_event(event);
+                self.paths.notify_waiters();
+            }
             Event::NewToken(token) => {
                 if state.tokens.len() == MAX_TOKENS {
                     state.tokens.pop_front();
@@ -390,60 +436,39 @@ impl Connection {
 
     /// The stream, and whether a refusal of 0-RTT would discard it.
     async fn open(&self, dir: Dir) -> Result<(StreamId, bool), ConnectionError> {
-        self.wait(&self.0.0.available[dir_index(dir)], |state| {
-            let id = state.transport.open(dir);
-            // The peer may have to be told that its limit holds up a stream.
-            state.wake_driver();
-            let id = id?;
-            state.senders.insert(id, Sender::default());
-            let early =
-                !state.connected && !state.zero_rtt_rejected && state.transport.side().is_client();
-            Some((id, early))
-        })
-        .await
+        self.0
+            .0
+            .wait(&self.0.0.available[dir_index(dir)], |state| {
+                let id = state.transport.open(dir);
+                // The peer may have to be told that its limit holds up a stream.
+                state.wake_driver();
+                let id = id?;
+                state.senders.insert(id, Sender::default());
+                let early = !state.connected
+                    && !state.zero_rtt_rejected
+                    && state.transport.side().is_client();
+                Some((id, early))
+            })
+            .await
     }
 
     async fn accept(&self, dir: Dir) -> Result<StreamId, ConnectionError> {
-        self.wait(&self.0.0.opened[dir_index(dir)], |state| {
-            // As for reading, what arrived before the peer ended the
-            // connection still counts.
-            if state.error == Some(Lost::ClosedLocally.into()) {
-                return None;
-            }
-            let id = state.transport.accept(dir)?;
-            if dir == Dir::Bidi {
-                state.accepted_bidi += 1;
-                state.senders.entry(id).or_default();
-            }
-            Some(id)
-        })
-        .await
-    }
-
-    /// Tries `attempt` until it succeeds, once after each notification. When
-    /// the connection ended, it has a last chance.
-    async fn wait<T>(
-        &self,
-        notify: &Notify,
-        mut attempt: impl FnMut(&mut State) -> Option<T>,
-    ) -> Result<T, ConnectionError> {
-        let shared = &*self.0.0;
-        loop {
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            // Before the attempt, so that no notification is missed.
-            notified.as_mut().enable();
-            {
-                let state = &mut *shared.lock();
-                if let Some(value) = attempt(state) {
-                    return Ok(value);
+        self.0
+            .0
+            .wait(&self.0.0.opened[dir_index(dir)], |state| {
+                // As for reading, what arrived before the peer ended the
+                // connection still counts.
+                if state.error == Some(Lost::ClosedLocally.into()) {
+                    return None;
                 }
-                if let Some(error) = &state.error {
-                    return Err(error.clone());
+                let id = state.transport.accept(dir)?;
+                if dir == Dir::Bidi {
+                    state.accepted_bidi += 1;
+                    state.senders.entry(id).or_default();
                 }
-            }
-            notified.await;
-        }
+                Some(id)
+            })
+            .await
     }
 
     /// Closes the connection at once.
@@ -460,7 +485,10 @@ impl Connection {
 
     /// Waits until the connection ended, and says why.
     pub async fn closed(&self) -> ConnectionError {
-        let ended = self.wait(&self.0.0.ended, |_| None::<std::convert::Infallible>);
+        let ended = self
+            .0
+            .0
+            .wait(&self.0.0.ended, |_| None::<std::convert::Infallible>);
         match ended.await {
             Err(error) => error,
             Ok(never) => match never {},
@@ -522,7 +550,9 @@ impl Connection {
     /// connections (RFC 9000 §8.1.3).
     /// The newest eight are kept. On a server, there are none.
     pub async fn new_token(&self) -> Result<Vec<u8>, ConnectionError> {
-        self.wait(&self.0.0.token, |state| state.tokens.pop_back())
+        self.0
+            .0
+            .wait(&self.0.0.token, |state| state.tokens.pop_back())
             .await
     }
 
@@ -547,6 +577,7 @@ impl Connection {
 
     /// What the connection knows of its network path: round-trip times, the
     /// state of the congestion controller, losses and the use of ECN.
+    /// If there are several paths, this is about the open one with the lowest ID.
     pub fn path_stats(&self) -> PathStats {
         self.0.0.lock().transport.path_stats()
     }

@@ -271,6 +271,8 @@ pub(crate) struct InUse {
 pub(crate) struct Links {
     list: Vec<SocketLink>,
     last_main: SocketId,
+    /// The last one of any kind that the task heard of.
+    last: SocketId,
 }
 
 /// What the endpoint tells the tasks of its connections about a socket.
@@ -292,6 +294,7 @@ impl Links {
         Self {
             list: links.collect(),
             last_main: sockets.main,
+            last: SocketId(sockets.next - 1),
         }
     }
 
@@ -301,7 +304,20 @@ impl Links {
         if link.is_main {
             self.last_main = link.id;
         }
+        self.last = link.id;
         self.list.push(link);
+    }
+
+    /// Forgets a socket that does not work.
+    pub(crate) fn close(&mut self, id: SocketId) {
+        self.list.retain(|link| link.id != id);
+    }
+
+    /// Whether the endpoint closed the socket. `false` for one that the task has
+    /// yet to hear of.
+    pub(crate) fn is_closed(&self, id: SocketId) -> bool {
+        let mut open = self.list.iter();
+        id <= self.last && !open.any(|link| link.id == id && link.socket.strong_count() > 0)
     }
 
     /// Whether what uses this socket moves when the endpoint does. A socket
@@ -440,6 +456,26 @@ mod tests {
         assert_eq!(open(&mut sockets), [0, 2, 3, 4]);
         held.on_datagram(&mut sockets, SocketId(2));
         assert_eq!(open(&mut sockets), [2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn a_task_tells_closed_sockets_from_new_ones() {
+        let mut sockets = Sockets::new(socket(), Vec::new());
+        let added = sockets.add(socket());
+        let mut links = Links::new(&sockets);
+        let new = sockets.add(socket());
+        assert!(!links.is_closed(SocketId(0)) && !links.is_closed(new));
+        // Someone still has it, but it does not work.
+        links.close(added);
+        assert!(links.is_closed(added) && links.get(added).is_none());
+        links.add(SocketLink {
+            id: new,
+            socket: Arc::downgrade(sockets.get(new).unwrap()),
+            is_main: false,
+        });
+        assert!(!links.is_closed(new));
+        sockets.close(new);
+        assert!(links.is_closed(new) && !links.is_closed(SocketId(0)));
     }
 
     #[tokio::test]

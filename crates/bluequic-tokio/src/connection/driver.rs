@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::future::Future;
-use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,35 +9,30 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bluequic_core::{
-    Connection as Transport, ConnectionEvent, ConnectionHandle, EndpointEvent, Instant, Transmit,
-    VarInt,
+    Connection as Transport, ConnectionEvent, ConnectionHandle, EndpointEvent, Instant, PathInfo,
+    SocketId, TransportErrorCode, VarInt,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Sleep, sleep_until};
 
 use super::Shared;
+use super::output::Output;
 use crate::clock::Clock;
-use crate::endpoint::{InUse, Links, SocketLink};
+use crate::endpoint::{EndpointRef, InUse, Links, SocketLink};
 use crate::error::ConnectionError;
 use crate::session::SessionDriver;
-use crate::socket::{DatagramTooLarge, Writable};
 
-/// The most datagrams handled, and the most send operations made, before the
-/// task lets others run.
+/// The most datagrams handled before the task lets others run.
 const BUDGET: usize = 64;
-
-/// The most datagrams per send operation. More would gain little and hold up
-/// the other connections of the socket.
-const MAX_BATCH: usize = 16;
-
-/// The most bytes per send operation: together, the datagrams must fit into
-/// one UDP payload, of IPv4 at that.
-const MAX_BATCH_LEN: usize = 65_507;
 
 /// The shortest time between two looks at the timers. The transport may have
 /// a deadline in the past while the socket takes nothing, and the task must
 /// not spin on it. Tokio's timers are no finer.
 pub(crate) const TIMER_GRANULARITY: Duration = Duration::from_millis(1);
+
+/// The longest time between two looks at the timers while a deadline stays in
+/// the past. It hides later ones, which this delays.
+const MAX_TIMER_PAUSE: Duration = Duration::from_millis(32);
 
 const FAR_FUTURE: Instant = Instant::from_origin(Duration::MAX);
 
@@ -60,6 +54,8 @@ pub(crate) enum Answer {
     Transport(ConnectionEvent),
     /// The endpoint moved to this socket or got it in addition.
     Socket(SocketLink),
+    /// The endpoint closed this socket because it does not work.
+    SocketFailed(SocketId),
 }
 
 /// What the endpoint's task sends to a connection's task.
@@ -93,10 +89,10 @@ pub(crate) struct ConnectionDriver {
     drained: bool,
     /// Still set in `drop` if polling the task panicked.
     polling: bool,
-    /// Datagrams the socket did not take yet are in `buf`.
-    blocked: Option<(Transmit, Writable)>,
-    buf: Vec<u8>,
+    output: Output,
     timer: Pin<Box<Sleep>>,
+    /// How long after this look at the timers the next one is due.
+    timer_pause: Duration,
 }
 
 impl ConnectionDriver {
@@ -105,6 +101,7 @@ impl ConnectionDriver {
         transport: Transport,
         handle: ConnectionHandle,
         clock: Clock,
+        endpoint: EndpointRef,
         sockets: Links,
         inbox: Inbox,
         outbox: mpsc::UnboundedSender<Report>,
@@ -115,7 +112,7 @@ impl ConnectionDriver {
                 current: vec![transport.local_socket()],
                 last_heard: sockets.last_main(),
             },
-            shared: Shared::new(transport, clock),
+            shared: Shared::new(transport, clock, endpoint),
             handle,
             clock,
             sockets,
@@ -125,9 +122,9 @@ impl ConnectionDriver {
             session,
             drained: false,
             polling: false,
-            blocked: None,
-            buf: Vec::new(),
+            output: Output::default(),
             timer: Box::pin(sleep_until(tokio::time::Instant::now())),
+            timer_pause: TIMER_GRANULARITY,
         }
     }
 
@@ -151,6 +148,10 @@ impl ConnectionDriver {
                     if self.sockets.may_fragment() {
                         state.transport.disable_mtu_discovery();
                     }
+                }
+                Poll::Ready(Some(Answer::SocketFailed(id))) => {
+                    self.sockets.close(id);
+                    self.output.forget_unused(|used| used != id);
                 }
                 Poll::Ready(None) => return Err(ConnectionError::EndpointStopped),
                 Poll::Pending => break,
@@ -196,84 +197,60 @@ impl ConnectionDriver {
         }
     }
 
-    /// Has a client go on from the last main socket, if it can by now.
+    /// Has the paths of a client that were on earlier main sockets go on from
+    /// the last one, as far as they can by now.
     fn follow_endpoint(&mut self) {
         if !self.wants_move {
             return;
         }
         let state = &mut *self.shared.lock();
-        if !self.sockets.follows_main(state.transport.local_socket()) {
-            self.wants_move = false;
-            return;
+        let (now, main) = (self.clock.now(), self.sockets.last_main());
+        self.wants_move = false;
+        for path in state.transport.paths().collect::<Vec<_>>() {
+            let from = path.local.socket;
+            if !path.is_closing && from != main && self.sockets.follows_main(from) {
+                self.wants_move |= !state.transport.move_path(now, path.id, main);
+            }
         }
-        let (now, socket) = (self.clock.now(), self.sockets.last_main());
-        if state.transport.change_local_address(now, socket) {
-            self.wants_move = false;
-            // The old socket may never take it, and must not hold up the rest.
-            self.blocked = None;
-            self.shared.process_events(state);
-        }
+        self.shared.process_events(state);
     }
 
-    /// Tells the endpoint which sockets are in use, if that changed.
-    fn report_sockets(&mut self) {
-        let current = self.shared.lock().transport.local_socket();
+    /// Gives up the paths whose socket is closed, once there is another that
+    /// works. Tells the endpoint which sockets are in use, if that changed, and
+    /// drops what waits for the others.
+    fn check_sockets(&mut self) {
+        let state = &mut *self.shared.lock();
+        let paths: Vec<_> = state.transport.paths().collect();
+        let is_lost = |path: &PathInfo| self.sockets.is_closed(path.local.socket);
+        let open = || paths.iter().filter(|path| !path.is_closing);
+        if open().any(is_lost) && open().any(|path| path.is_validated && !is_lost(path)) {
+            for path in open().filter(|path| is_lost(path)) {
+                let code = TransportErrorCode::PATH_UNSTABLE_OR_POOR;
+                // Fails only for the last path, which this is not. The path
+                // keeps its socket in use until it is forgotten.
+                let _ = (state.transport).abandon_path(self.clock.now(), path.id, code);
+            }
+            self.shared.process_events(state);
+        }
+
         let last_heard = self.sockets.last_main();
-        if self.in_use.current != [current] || self.in_use.last_heard != last_heard {
+        let used = || paths.iter().map(|path| path.local.socket);
+        let current = &self.in_use.current;
+        let is_same = self.in_use.last_heard == last_heard
+            && used().all(|id| current.contains(&id))
+            && current.iter().all(|id| used().any(|used| used == *id));
+        if !is_same {
+            let mut current: Vec<_> = used().collect();
+            current.sort_unstable();
+            current.dedup();
+            self.output.forget_unused(|id| current.contains(&id));
             self.in_use = InUse {
-                current: vec![current],
+                current,
                 last_heard,
             };
             let report = ReportKind::Sockets(self.in_use.clone());
             let _ = self.outbox.send((self.handle, report));
         }
-    }
-
-    /// Sends what the transport has to send. Returns whether more may be
-    /// left.
-    fn transmit(&mut self, cx: &mut Context<'_>) -> bool {
-        for _ in 0..BUDGET {
-            let transmit = match &mut self.blocked {
-                Some((transmit, writable)) => match writable.as_mut().poll(cx) {
-                    // An error shows again in the send below.
-                    Poll::Ready(_) => *transmit,
-                    Poll::Pending => return false,
-                },
-                None => {
-                    let state = &mut *self.shared.lock();
-                    let socket = self.sockets.get(state.transport.local_socket());
-                    let batch = socket.map_or(1, |socket| socket.max_segments());
-                    let size = usize::from(state.transport.max_datagram_size());
-                    let batch = batch.min(MAX_BATCH_LEN / size.max(1)).clamp(1, MAX_BATCH);
-                    let now = self.clock.now();
-                    let transmit = state.transport.poll_transmit(now, &mut self.buf, batch);
-                    self.shared.process_events(state);
-                    match transmit {
-                        Some(transmit) => transmit,
-                        None => return false,
-                    }
-                }
-            };
-            let Some(socket) = self.sockets.get(transmit.socket) else {
-                // It was closed, and the datagram is lost.
-                self.blocked = None;
-                continue;
-            };
-            self.blocked = match socket.try_send(&transmit, &self.buf) {
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    Some((transmit, socket.writable()))
-                }
-                Err(err) if DatagramTooLarge::is(&err) => {
-                    let state = &mut *self.shared.lock();
-                    state.transport.handle_datagram_too_large(&transmit);
-                    None
-                }
-                // Loss recovery deals with datagrams that did not go out,
-                // and the idle timeout with a path that is gone.
-                Ok(()) | Err(_) => None,
-            };
-        }
-        true
     }
 
     /// Passes on what the transport tells the endpoint. Returns whether the
@@ -317,8 +294,14 @@ impl ConnectionDriver {
         let Some(deadline) = self.shared.lock().transport.poll_timeout() else {
             return false;
         };
-        let soon = self.clock.now() + TIMER_GRANULARITY;
-        let deadline = self.clock.to_tokio(deadline.max(soon));
+        let now = self.clock.now();
+        self.timer_pause = if deadline <= now && self.timer.is_elapsed() {
+            // The last look changed nothing.
+            (self.timer_pause * 2).min(MAX_TIMER_PAUSE)
+        } else {
+            TIMER_GRANULARITY
+        };
+        let deadline = self.clock.to_tokio(deadline.max(now + self.timer_pause));
         if self.timer.deadline() != deadline {
             self.timer.as_mut().reset(deadline);
         }
@@ -361,8 +344,8 @@ impl ConnectionDriver {
         self.drive_session(cx);
         self.follow_endpoint();
         // Before the peer can answer to another socket.
-        self.report_sockets();
-        more |= self.transmit(cx);
+        self.check_sockets();
+        more |= (self.output).send(cx, &self.shared, &self.sockets, self.clock);
         if self.notify_endpoint() {
             return Poll::Ready(());
         }
@@ -398,7 +381,7 @@ impl fmt::Debug for ConnectionDriver {
         f.debug_struct("ConnectionDriver")
             .field("handle", &self.handle)
             .field("connection", &self.shared)
-            .field("blocked", &self.blocked.is_some())
+            .field("blocked", &self.output.is_blocked())
             .finish_non_exhaustive()
     }
 }

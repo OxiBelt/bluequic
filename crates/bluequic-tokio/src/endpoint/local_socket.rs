@@ -7,28 +7,49 @@ use std::sync::{Arc, Weak};
 
 use bluequic_core::SocketId;
 
-use super::{Shared, SocketLink};
+use super::{Shared, SocketLink, State};
 
-/// A socket that was [added](crate::Endpoint::add_socket) to an endpoint.
+/// Tells endpoints apart without keeping them.
+#[derive(Clone)]
+pub(crate) struct EndpointRef(Weak<Shared>);
+
+impl EndpointRef {
+    pub(super) fn new(endpoint: &Arc<Shared>) -> Self {
+        Self(Arc::downgrade(endpoint))
+    }
+}
+
+/// A socket of an endpoint: the [main one](crate::Endpoint::main_socket), or one
+/// that was [added](crate::Endpoint::add_socket).
 ///
 /// This is a handle and does not keep the socket open: dropping it changes
 /// nothing, and it can outlive the socket and the endpoint.
 #[derive(Clone)]
 pub struct LocalSocket {
-    endpoint: Weak<Shared>,
+    endpoint: EndpointRef,
     link: SocketLink,
 }
 
 impl LocalSocket {
     pub(super) fn new(endpoint: &Arc<Shared>, link: SocketLink) -> Self {
         Self {
-            endpoint: Arc::downgrade(endpoint),
+            endpoint: EndpointRef::new(endpoint),
             link,
         }
     }
 
-    pub(super) fn is_of(&self, endpoint: &Arc<Shared>) -> bool {
-        std::ptr::eq(self.endpoint.as_ptr(), Arc::as_ptr(endpoint))
+    /// Whether this is a socket of the endpoint with this state, and not
+    /// retired.
+    pub(super) fn is_available_in(&self, endpoint: &Arc<Shared>, state: &State) -> bool {
+        std::ptr::eq(self.endpoint.0.as_ptr(), Arc::as_ptr(endpoint))
+            && state.sockets.is_available(self.link.id)
+    }
+
+    /// Whether something new can start here for a connection of this endpoint.
+    /// Takes the endpoint's lock.
+    pub(crate) fn is_available_to(&self, endpoint: &EndpointRef) -> bool {
+        (endpoint.0.upgrade())
+            .is_some_and(|endpoint| self.is_available_in(&endpoint, &endpoint.lock()))
     }
 
     /// The number by which the transport knows the socket. No other socket of
@@ -50,15 +71,19 @@ impl LocalSocket {
         self.link.socket.strong_count() > 0
     }
 
-    /// Has the endpoint give up the socket: no connection starts or arrives
-    /// there any more, and it closes when none uses it.
+    /// Has the endpoint give up the socket: no connection starts or arrives there
+    /// any more, this side opens no path from it, and it closes when nothing uses
+    /// it. Until then, a peer whose connection has a path there can open more.
     ///
-    /// Does nothing if that happened before.
+    /// Does nothing if that happened before, or if this is the main socket,
+    /// which only [another one](crate::Endpoint::rebind) can replace.
     pub fn retire(&self) {
-        if let Some(endpoint) = self.endpoint.upgrade() {
+        if let Some(endpoint) = self.endpoint.0.upgrade() {
             let state = &mut *endpoint.lock();
-            state.sockets.retire(self.link.id);
-            state.check_sockets();
+            if state.sockets.main() != self.link.id {
+                state.sockets.retire(self.link.id);
+                state.check_sockets();
+            }
         }
     }
 }

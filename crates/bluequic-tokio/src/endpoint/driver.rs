@@ -121,12 +121,17 @@ impl EndpointDriver {
             match receiver.receive(&self.shared, &mut self.buf, &mut self.response, cx) {
                 Ok(received) => more |= received,
                 Err(error) => {
-                    let sockets = &mut self.shared.lock().sockets;
-                    if sockets.is_essential(receiver.id) {
+                    let state = &mut *self.shared.lock();
+                    if state.sockets.is_essential(receiver.id) {
                         return Err(error);
                     }
-                    // Those who cannot move away run into their idle timeout.
-                    sockets.close(receiver.id);
+                    // Those who have no other path and cannot move away run into
+                    // their idle timeout.
+                    state.sockets.close(receiver.id);
+                    for connection in state.connections.values() {
+                        let failed = Answer::SocketFailed(receiver.id);
+                        let _ = connection.answers.send(failed);
+                    }
                     more = true;
                 }
             }

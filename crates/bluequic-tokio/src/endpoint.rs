@@ -36,6 +36,7 @@ mod sockets;
 use driver::EndpointDriver;
 use ids::Renewals;
 pub use incoming::Incoming;
+pub(crate) use local_socket::EndpointRef;
 pub use local_socket::LocalSocket;
 use sockets::{Held, Sockets};
 pub(crate) use sockets::{InUse, Links, SocketLink};
@@ -113,7 +114,7 @@ impl Shared {
 
     /// Starts the task of a new connection.
     fn start(
-        &self,
+        self: &Arc<Self>,
         state: &mut State,
         handle: ConnectionHandle,
         mut connection: TransportConnection,
@@ -132,6 +133,7 @@ impl Shared {
             connection,
             handle,
             self.clock,
+            EndpointRef::new(self),
             sockets,
             Inbox {
                 datagrams: received,
@@ -271,19 +273,15 @@ impl Endpoint {
             limit_min_ack_delay(&mut config.transport);
             config
         };
-        let shared = &*self.0.0;
+        let shared = &self.0.0;
         let session_driver = shared.make_session_driver();
         let state = &mut *shared.lock();
         if state.closed {
             return Err(ConnectError::EndpointStopped);
         }
         let socket = match socket {
-            Some(socket)
-                if !socket.is_of(&self.0.0) || !state.sockets.is_available(socket.id()) =>
-            {
-                return Err(ConnectError::SocketRetired);
-            }
-            Some(socket) => socket.id(),
+            Some(socket) if socket.is_available_in(shared, state) => socket.id(),
+            Some(_) => return Err(ConnectError::SocketRetired),
             None => state.sockets.main(),
         };
         let now = shared.clock.now();
@@ -447,6 +445,22 @@ impl Endpoint {
         }
         state.wake_driver();
         Ok(LocalSocket::new(&self.0.0, link))
+    }
+
+    /// The main socket: the one the endpoint started with or
+    /// [moved](Self::rebind) to last. `None` once the endpoint is closed.
+    pub fn main_socket(&self) -> Option<LocalSocket> {
+        let state = self.0.0.lock();
+        if state.closed {
+            return None;
+        }
+        let id = state.sockets.main();
+        let link = SocketLink {
+            id,
+            socket: Arc::downgrade(state.sockets.get(id)?),
+            is_main: true,
+        };
+        Some(LocalSocket::new(&self.0.0, link))
     }
 
     /// The address that the main socket is bound to: the one the endpoint
@@ -639,7 +653,10 @@ fn limit_min_ack_delay(config: &mut Arc<TransportConfig>) {
 }
 
 /// Accepts `incoming` for its handle.
-fn accept(shared: &Shared, incoming: TransportIncoming) -> Result<Connecting, ConnectionError> {
+fn accept(
+    shared: &Arc<Shared>,
+    incoming: TransportIncoming,
+) -> Result<Connecting, ConnectionError> {
     let session_driver = shared.make_session_driver();
     let state = &mut *shared.lock();
     if state.closed {
