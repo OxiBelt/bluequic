@@ -38,7 +38,7 @@ nix = { version = "0.32", default-features = false, features = ["net", "socket",
 rustix = { version = "1.1.7", default-features = false, features = ["net", "std"] }
 
 [dev-dependencies]
-bluequic-core = { workspace = true, features = ["std", "testing"] }
+bluequic-core = { workspace = true, features = ["std", "testing", "bbr"] }
 browntls = { workspace = true, features = ["std", "native"] }
 # Certificates generated at test run time (no committed private keys).
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

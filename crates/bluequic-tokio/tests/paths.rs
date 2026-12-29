@@ -9,7 +9,9 @@ mod peers;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bluequic_tokio::bluequic::{ClientConfig, ServerConfig, TransportConfig, VarInt};
+use bluequic_tokio::bluequic::{
+    ClientConfig, CongestionControl, ServerConfig, TransportConfig, VarInt,
+};
 use bluequic_tokio::{Connection, Endpoint};
 use network::{Bottleneck, Conditions, Network};
 use peers::*;
@@ -54,59 +56,72 @@ const LINK: Bottleneck = Bottleneck {
 };
 const LINK_DELAY: Duration = Duration::from_millis(20);
 
+const ALGORITHMS: [CongestionControl; 3] = [
+    CongestionControl::NewReno,
+    CongestionControl::Cubic,
+    CongestionControl::Bbr,
+];
+
+/// Sends `len` bytes through `link` with each algorithm, and has `check` look
+/// at the share of the link that it used and at the sender.
+async fn with_each_algorithm(
+    link: Bottleneck,
+    delay: Duration,
+    len: usize,
+    check: impl Fn(CongestionControl, f64, &Pair, &Connection),
+) {
+    for algorithm in ALGORITHMS {
+        let conditions = Conditions {
+            bottleneck: Some(link),
+            delay,
+            ..Conditions::default()
+        };
+        let (client, server) = configs(|transport| transport.congestion_control = algorithm);
+        let pair = Pair::with(1, conditions, server);
+        let (client, server) = pair.connect(client).await;
+        let rate = transfer(&client, &server, len).await;
+        check(algorithm, rate / link.rate as f64, &pair, &client);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_connection_fills_a_slow_link() {
-    let conditions = Conditions {
-        bottleneck: Some(LINK),
-        delay: LINK_DELAY,
-        ..Conditions::default()
-    };
-    let (client, server) = configs(|_| {});
-    let pair = Pair::with(1, conditions, server);
-    let (client, server) = pair.connect(client).await;
-    let rate = transfer(&client, &server, 10_000_000).await;
-    assert!(rate > 0.7 * LINK.rate as f64, "{rate}");
+    with_each_algorithm(LINK, LINK_DELAY, 5_000_000, |algorithm, share, _, _| {
+        assert!(share > 0.8, "{algorithm:?}: {share}");
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn marks_take_the_place_of_losses() {
-    let conditions = Conditions {
-        bottleneck: Some(Bottleneck {
-            queue: 1_000_000,
-            mark_at: 50_000,
-            ..LINK
-        }),
-        delay: LINK_DELAY,
-        ..Conditions::default()
+    let link = Bottleneck {
+        queue: 1_000_000,
+        mark_at: 50_000,
+        ..LINK
     };
-    let (client, server) = configs(|_| {});
-    let pair = Pair::with(1, conditions, server);
-    let (client, server) = pair.connect(client).await;
-    let rate = transfer(&client, &server, 10_000_000).await;
-    let (queue, marked) = pair.network.take_queue(SERVER);
-    let (_, lost) = pair.network.counts();
-    assert!(rate > 0.7 * LINK.rate as f64, "{rate}");
-    assert_eq!(lost, 0);
-    assert!(marked > 0 && queue < 250_000, "{marked} {queue}");
+    with_each_algorithm(link, LINK_DELAY, 5_000_000, |algorithm, share, pair, _| {
+        assert!(share > 0.8, "{algorithm:?}: {share}");
+        assert_eq!(pair.network.counts().1, 0);
+        let (queue, marked) = pair.network.take_queue(SERVER);
+        assert!(marked > 0 && queue < 250_000, "{algorithm:?}: {queue}");
+    })
+    .await;
 }
 
-/// The timers of Tokio count milliseconds, and must not limit the rate.
+/// The timers of Tokio count milliseconds, and must not limit the rate. An
+/// initial window for each of them would be a tenth of this link.
 #[tokio::test(start_paused = true)]
 async fn timers_do_not_limit_a_fast_path() {
-    let conditions = Conditions {
-        bottleneck: Some(Bottleneck {
-            rate: 125_000_000,
-            queue: 1_000_000,
-            mark_at: usize::MAX,
-        }),
-        delay: Duration::from_millis(5),
-        ..Conditions::default()
+    let link = Bottleneck {
+        rate: 125_000_000,
+        queue: 1_000_000,
+        mark_at: usize::MAX,
     };
-    let (client, server) = configs(|_| {});
-    let pair = Pair::with(1, conditions, server);
-    let (client, server) = pair.connect(client).await;
-    let rate = transfer(&client, &server, 50_000_000).await;
-    assert!(rate > 60_000_000.0, "{rate}");
+    let delay = Duration::from_millis(5);
+    with_each_algorithm(link, delay, 20_000_000, |algorithm, share, _, _| {
+        assert!(share > 0.4, "{algorithm:?}: {share}");
+    })
+    .await;
 }
 
 /// With datagrams this large, fewer than usual fit into one send operation.

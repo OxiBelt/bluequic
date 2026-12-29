@@ -396,6 +396,7 @@ contradiction.
 | browntls session, reset tokens and address validation tokens | Implemented |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |
+| Congestion control and datagram size with Tokio's timers and sockets | Implemented; tested on a simulated network, and by hand between Linux network namespaces with a small MTU and a slow link |
 | Moving an endpoint to another socket, a socket for the preferred address | Implemented; tested on a simulated network and on loopback |
 | Tokio endpoints, connections and streams | Implemented; tested on a simulated network and on loopback, there also by hand against quinn 0.11 |
 | Certificate status lookups (`ocsp`) | Implemented; tested in [Docker](../tests/e2e/README.md) against the OCSP responders of OpenSSL and cfssl |
