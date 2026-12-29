@@ -70,6 +70,66 @@ fn issues_up_to_the_limit_and_replaces_retired_ones() {
 }
 
 #[test]
+fn spare_ids_are_known_to_the_peer_and_not_used() {
+    let mut ids = LocalIds::new(cid(0), token(0));
+    ids.set_limit(5);
+    for value in 1..5 {
+        ids.issue(&[(cid(value), token(value))]);
+    }
+    ids.write_frames(&mut Vec::new(), 1000, None, &mut Vec::new());
+    // Sent, but maybe lost.
+    assert!(!ids.has_spare(0));
+    for sequence in 1..5 {
+        ids.on_ack(sequence);
+    }
+    assert!(ids.has_spare(3) && !ids.has_spare(4));
+
+    // The one of the handshake is no news, nor is one from elsewhere.
+    assert!(!ids.on_used(&cid(0)) && !ids.on_used(&cid(9)));
+    // Whoever uses the second one has used the first.
+    assert!(ids.on_used(&cid(2)));
+    assert!(ids.has_spare(1) && !ids.has_spare(2));
+    assert!(!ids.on_used(&cid(2)) && !ids.on_used(&cid(1)));
+    ids.on_ack(1);
+    assert!(!ids.has_spare(2));
+
+    // One can be retired without use.
+    ids.on_retire(4, &cid(2)).unwrap();
+    ids.on_ack(4);
+    assert!(ids.has_spare(0) && !ids.has_spare(1));
+
+    let ids = LocalIds::new(ConnectionId::EMPTY, token(0));
+    assert!(ids.has_spare(100));
+}
+
+#[test]
+fn ids_to_be_replaced_are_not_spare() {
+    let mut ids = LocalIds::new(cid(0), token(0));
+    ids.set_limit(3);
+    ids.issue(&[(cid(1), token(1)), (cid(2), token(2))]);
+    ids.write_frames(&mut Vec::new(), 1000, None, &mut Vec::new());
+    ids.on_ack(1);
+    ids.on_ack(2);
+    assert!(ids.has_spare(1));
+
+    ids.renew();
+    let new = [3, 4, 5].map(|value| (cid(value), token(value)));
+    ids.issue(&new);
+    assert!(!ids.has_spare(0));
+    // An acknowledgment that comes late changes nothing.
+    ids.on_ack(2);
+    assert!(!ids.has_spare(0));
+    ids.write_frames(&mut Vec::new(), 1000, None, &mut Vec::new());
+    for sequence in 3..6 {
+        ids.on_ack(sequence);
+    }
+    // The peer needs one of them for the path that it has.
+    assert!(ids.has_spare(1) && !ids.has_spare(2));
+    assert!(ids.on_used(&cid(3)));
+    assert!(ids.has_spare(1) && !ids.has_spare(2));
+}
+
+#[test]
 fn zero_length_ids_are_never_issued_or_retired() {
     let mut ids = LocalIds::new(ConnectionId::EMPTY, token(0));
     ids.set_limit(4);

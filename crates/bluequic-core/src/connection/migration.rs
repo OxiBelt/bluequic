@@ -12,6 +12,10 @@ use crate::recovery::{Fingerprint, Space};
 use crate::time::Instant;
 use crate::transport_parameters::PreferredAddress;
 
+/// After how many probe timeouts without an answer a path seems dead. With heavy
+/// loss, one that works may seem so too.
+const DEAD_PATH_PTOS: u32 = 3;
+
 impl Connection {
     /// Has a client go on from another local address: that of another socket,
     /// or a new one of the same socket. It takes another connection ID and
@@ -19,15 +23,29 @@ impl Connection {
     ///
     /// Returns whether it does. If not, nothing changed, and the connection
     /// still sends from where it did. A client cannot move before the
-    /// handshake is confirmed, or while the server left no connection ID to
-    /// use; it can try again after the next events. If the server forbids it,
-    /// it can only once it uses the server's preferred address (§18.2). It
-    /// never can if the server has no connection IDs and so might not find the
-    /// connection again (§9.5), and a server never can.
+    /// handshake is confirmed, or while either side may lack a connection ID
+    /// for the new path; it can try again after the next events. With a server
+    /// that stores few connection IDs, that can take seconds. That the server
+    /// may lack one (§5.1.1) does not count once the current path seems dead,
+    /// which a refused attempt finds out with a PING frame if necessary. That
+    /// counts as activity, so repeated attempts keep the connection open. An
+    /// idle path that fails after the last attempt seems dead only once
+    /// something is sent, if only to keep the connection alive.
+    /// If the server forbids it, a client can only move once it uses the
+    /// server's preferred address (§18.2). It never can if the server has no
+    /// connection IDs and so might not find the connection again (§9.5), and a
+    /// server never can.
     ///
     /// Datagrams on their way to the old address still count if they arrive.
     pub fn change_local_address(&mut self, now: Instant, socket: SocketId) -> bool {
         if !self.is_confirmed || self.is_closed() || !self.may_move() {
+            return false;
+        }
+        // A server without a connection ID for the new path cannot send there,
+        // not even to retire others and so get new ones: both sides would wait
+        // forever. It is worth the risk only if this path does not work either.
+        if !self.peer_can_follow() && self.recovery.pto_count() < DEAD_PATH_PTOS {
+            self.test_path(now);
             return false;
         }
         let (Ok(data), Ok(spin)) = (self.random_u64(), self.random_u64()) else {
@@ -46,16 +64,38 @@ impl Connection {
         let old = core::mem::replace(&mut self.path, path);
         self.retire(old.remote_id);
         self.recovery.reset_backoff();
-        // A client has no other path than one to the preferred address. That
-        // one starts again too, from the new address (§9.6.3).
+        self.unseen_ids += 1 + usize::from(self.other.is_some());
+        // With a client, `other` is the path to the preferred address. That one
+        // starts again too, from the new address (§9.6.3).
         if self.other.is_some() {
             self.replace_other(None);
-            if let Err(error) = self.probe_preferred_address(now) {
-                self.fail(now, error);
-            }
+            self.owes_probe = true;
+        }
+        if let Err(error) = self.repeat_probe(now) {
+            self.fail(now, error);
         }
         self.update_reset_tokens();
         true
+    }
+
+    /// Finds out whether the path in use works. One that carries nothing would
+    /// never seem dead. This does not repeat with every attempt to leave it, or
+    /// each answer could lead to the next attempt.
+    fn test_path(&mut self, now: Instant) {
+        let interval = self.pto().saturating_mul(DEAD_PATH_PTOS);
+        let is_recent = |at: Instant| at + interval > now;
+        if !self.path.tested_at.is_some_and(is_recent) {
+            self.path.tested_at = Some(now);
+            self.recovery.test_path();
+        }
+    }
+
+    /// Whether the server should have a connection ID of this client for one
+    /// more address. This assumes that it uses them in order, and counts one
+    /// for the path to its preferred address.
+    fn peer_can_follow(&self) -> bool {
+        let taken = self.unseen_ids + usize::from(self.other.is_some());
+        self.local_ids.has_spare(taken)
     }
 
     /// Whether the server lets this client move. What it forbids is a new
@@ -238,20 +278,38 @@ impl Connection {
     /// Gives paths another connection ID if the peer withdrew theirs. If there
     /// is none, the path in use waits for one: that of the other path must not
     /// go to a second address (RFC 9000 §9.5).
+    ///
+    /// A client sees only the connection ID of the path in use, and takes those
+    /// after it for unused. So a server gives no other to a second path once it
+    /// does not need to fall back to one. Before, the path in use gets a later
+    /// one than the second path, as soon as there is one.
     pub(super) fn replace_ids(&mut self) -> Result<(), TransportError> {
-        if self.remote_ids.get(self.path.remote_id).is_none()
+        let lacks_id = |path: &Path| self.remote_ids.get(path.remote_id).is_none();
+        let is_lacking = lacks_id(&self.path);
+        let mut is_behind = false;
+        if self.other.as_ref().is_some_and(lacks_id) {
+            let is_client = self.side.is_client();
+            let is_needed = is_client || !self.path.is_validated;
+            let has_enough = self.remote_ids.unused_count() > usize::from(is_lacking);
+            let remote = if is_needed && has_enough {
+                self.remote_ids.take()
+            } else {
+                None
+            };
+            match (remote, &mut self.other) {
+                (Some(remote), Some(other)) => {
+                    other.remote_id = remote.sequence;
+                    is_behind = !is_client && self.path.remote_id < remote.sequence;
+                }
+                _ => self.other = None,
+            }
+        }
+        if (is_lacking || is_behind)
             && let Some(remote) = self.remote_ids.take()
         {
-            self.path.remote_id = remote.sequence;
+            let old = core::mem::replace(&mut self.path.remote_id, remote.sequence);
+            self.retire(old);
             self.path.spin = self.random_u64()? & 1 == 1;
-        }
-        if let Some(other) = &mut self.other
-            && self.remote_ids.get(other.remote_id).is_none()
-        {
-            match self.remote_ids.take() {
-                Some(remote) => other.remote_id = remote.sequence,
-                None => self.other = None,
-            }
         }
         Ok(())
     }
@@ -269,6 +327,9 @@ impl Connection {
             if !was_validated {
                 self.issue_tokens();
             }
+            // The server followed this client here, maybe with a connection
+            // ID that it already had for this address.
+            self.unseen_ids = 0;
             if self.expand_validation(now, true)? {
                 self.on_path_works();
             }
@@ -351,6 +412,17 @@ impl Connection {
         let failed = core::mem::replace(&mut self.path, path);
         self.retire(failed.remote_id);
         self.recovery.reset_backoff();
+    }
+
+    /// Starts the probe again that a move ended, once both sides have a
+    /// connection ID for it: it must not take the one that the server needs to
+    /// follow the move.
+    pub(super) fn repeat_probe(&mut self, now: Instant) -> Result<(), TransportError> {
+        if self.owes_probe && self.remote_ids.has_unused() && self.peer_can_follow() {
+            self.owes_probe = false;
+            self.probe_preferred_address(now)?;
+        }
+        Ok(())
     }
 
     /// Lets a client find out whether it reaches the preferred address of the

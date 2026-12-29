@@ -64,6 +64,8 @@ pub(super) struct Path {
     received: u64,
     sent: u64,
     pub(super) challenge: Option<Challenge>,
+    /// When a client that wanted to leave the path last tested it.
+    pub(super) tested_at: Option<Instant>,
 }
 
 impl Path {
@@ -84,6 +86,7 @@ impl Path {
             received: 0,
             sent: 0,
             challenge: None,
+            tested_at: None,
         }
     }
 

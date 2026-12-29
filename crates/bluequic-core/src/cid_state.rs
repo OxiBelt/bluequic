@@ -40,6 +40,13 @@ pub(crate) struct LocalIds {
     limit: usize,
     /// The sequence numbers to put into NEW_CONNECTION_ID frames.
     pending: BTreeSet<u64>,
+    /// Those that the peer acknowledged and did not use yet, as far as this
+    /// endpoint heard, without those that it was told to retire.
+    spare: BTreeSet<u64>,
+    /// The highest sequence number that the peer used.
+    last_used: u64,
+    /// The peer was told to retire those below this sequence number.
+    withdrawn: u64,
 }
 
 impl LocalIds {
@@ -64,6 +71,9 @@ impl LocalIds {
             first_unsent: 1,
             limit: 1,
             pending: BTreeSet::new(),
+            spare: BTreeSet::new(),
+            last_used: 0,
+            withdrawn: 0,
         }
     }
 
@@ -77,6 +87,10 @@ impl LocalIds {
             first_unsent: 0,
             limit: 0,
             pending: BTreeSet::new(),
+            spare: BTreeSet::new(),
+            // The first one is for the path itself.
+            last_used: 0,
+            withdrawn: 0,
         };
         ids.set_limit(limit);
         ids
@@ -156,6 +170,8 @@ impl LocalIds {
                 _ => self.outdated,
             };
             self.pending.insert(self.next_sequence);
+            self.withdrawn = retire_prior_to;
+            self.spare = self.spare.split_off(&self.withdrawn);
             self.add(*id, *token, retire_prior_to);
         }
     }
@@ -198,6 +214,7 @@ impl LocalIds {
             }
             _ => {
                 self.pending.remove(&sequence);
+                self.spare.remove(&sequence);
                 let retired = self.active.remove(&sequence).map(|local| local.id);
                 if self.renew_again {
                     self.renew();
@@ -241,6 +258,39 @@ impl LocalIds {
             }
             self.pending.pop_first();
         }
+    }
+
+    /// Notes that the peer knows a connection ID.
+    pub(crate) fn on_ack(&mut self, sequence: u64) {
+        self.pending.remove(&sequence);
+        // Peers should use them in order. One that does not makes this too low,
+        // and the client waits longer before it moves.
+        if sequence > self.last_used
+            && sequence >= self.withdrawn
+            && self.active.contains_key(&sequence)
+        {
+            self.spare.insert(sequence);
+        }
+    }
+
+    /// Notes that the peer sent a packet to this connection ID. Returns
+    /// whether that is newer than those it used before.
+    pub(crate) fn on_used(&mut self, id: &ConnectionId) -> bool {
+        let mut newer = self.active.range(self.last_used + 1..);
+        let Some((&sequence, _)) = newer.find(|(_, local)| local.id == *id) else {
+            return false;
+        };
+        self.last_used = sequence;
+        self.spare = self.spare.split_off(&(sequence + 1));
+        true
+    }
+
+    /// Whether the peer can take more than this many connection IDs for new
+    /// paths. With a zero-length one, every path uses that.
+    pub(crate) fn has_spare(&self, more_than: usize) -> bool {
+        // If it has to give up the one it uses, the next one replaces that.
+        let is_replacing = self.last_used < self.withdrawn;
+        self.is_zero_length() || self.spare.len() > more_than + usize::from(is_replacing)
     }
 
     /// Has a lost NEW_CONNECTION_ID frame sent again.
@@ -309,6 +359,11 @@ impl RemoteIds {
             pending: BTreeSet::new(),
             unacknowledged: BTreeSet::new(),
         }
+    }
+
+    /// How many were never used.
+    pub(crate) fn unused_count(&self) -> usize {
+        self.unused.len()
     }
 
     /// Whether [`Self::take`] has one to give.

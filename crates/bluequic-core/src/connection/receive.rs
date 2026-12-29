@@ -355,6 +355,7 @@ impl Connection {
         self.sent_since_active = false;
         if packet.level == EncryptionLevel::OneRtt {
             self.on_path_activity(now, meta, packet, is_newest && !is_probing)?;
+            self.repeat_probe(now)?;
         }
         self.read_crypto(now, packet.level)
     }
@@ -387,6 +388,11 @@ impl Connection {
             if makes_path && is_here {
                 self.used_local_id = packet.dst_id;
                 path.local.ip = from.local.ip.or(path.local.ip);
+            }
+            // The server followed this client here, so the connection IDs it
+            // took on the way are older than this one.
+            if is_here && self.side.is_client() && self.local_ids.on_used(&packet.dst_id) {
+                self.unseen_ids = 0;
             }
             return Ok(());
         }
@@ -539,9 +545,9 @@ impl Connection {
                 SentFrame::HandshakeDone => self.handshake_done_pending = false,
                 #[cfg(feature = "ack-frequency")]
                 SentFrame::AckFrequency { sequence } => self.ack_frequency.on_ack(*sequence),
-                SentFrame::RetireConnectionId { .. } | SentFrame::PathAbandon { .. } => {
-                    self.on_multipath_acked(frame);
-                }
+                SentFrame::NewConnectionId { .. }
+                | SentFrame::RetireConnectionId { .. }
+                | SentFrame::PathAbandon { .. } => self.on_multipath_acked(frame),
                 frame => self.streams.on_ack(frame),
             }
         }

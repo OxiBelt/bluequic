@@ -295,6 +295,11 @@ impl Connection {
                     closing.is_pending = false;
                 }
             }
+            SentFrame::NewConnectionId { path, sequence } => {
+                if let Some(ids) = self.ids_mut(path) {
+                    ids.local.on_ack(sequence);
+                }
+            }
             SentFrame::RetireConnectionId { path, sequence } => {
                 if let Some(ids) = self.ids_mut(path) {
                     ids.remote.on_ack(sequence);

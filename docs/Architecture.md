@@ -281,9 +281,9 @@ Decisions that the RFCs leave open:
 | Packet numbers | Some 1-RTT numbers are left out to detect acknowledgments of packets that were never sent (RFC 9000 §21.4). |
 | QUIC bit | Random in packets to a peer that takes any value, once its transport parameters are there (RFC 9287). A client does not remember it for a later connection, which RFC 9287 §3.1 permits. `TransportConfig::grease_quic_bit` turns all of this off. |
 | Spin bit | Disabled: a random value per connection ID (RFC 9000 §17.4). |
-| Preferred address | A client probes it once the handshake is confirmed and moves there when it answers. If the client moves meanwhile, it starts the probe again from its new address. |
+| Preferred address | A client probes it once the handshake is confirmed and moves there when it answers. If the client moves meanwhile, it starts the probe again from its new address, once both sides have a connection ID to spare for it. |
 | `disable_active_migration` | It covers the address of the handshake only (RFC 9000 §18.2): at the preferred address, a client may change its address, and a server accepts it from any. |
-| Clients that move | `Connection::change_local_address` moves at once, without a probe first, because the old path may be gone. |
+| Clients that move | `Connection::change_local_address` moves at once, without a probe first, because the old path may be gone. It refuses while the server may have no connection ID left to answer with (RFC 9000 §5.1.1), unless the path in use seems dead: three probe timeouts passed. A refusal has an idle path tested with a PING frame. A server whose client replaces its connection IDs gives up the path to fall back to once it does not need it. |
 | Congestion control | `TransportConfig::congestion_control` chooses the algorithm: CUBIC (RFC 9438), the default, NewReno (RFC 9002) or, with the feature `bbr`, BBR (draft-ietf-ccwg-bbr-07). All of them pace, and up to 2 ms of sending may leave at once, so that timers do not limit the rate. |
 | CUBIC | HyStart++ (RFC 9406) ends the first slow start. Time in which the application has too little to send does not let the window grow (RFC 9438 §4.2). If all packets whose loss reduced the window arrive after all, the window comes back (RFC 9438 §4.9.2). |
 | BBR | As the draft says, except for these: ECN-CE marks count as lost packets, which the draft leaves open. State is saved for late packets once for each recovery period, as the text of §5.5.11 says and not the pseudocode. Data that waits for flow control counts as too little data, like that of a slow application. Up to 2 ms of sending may leave at once, or ten datagrams if that is more, instead of 1 ms or two datagrams. A cycle without a sample of the rate keeps the old one. Networks that hold less than four datagrams are probed as if they held four. |
@@ -434,6 +434,10 @@ An endpoint follows peers that move, and has sockets of four kinds:
   them until something arrives at the new one. Connections that this side
   accepted stay, because the address of a server does not change (RFC 9000 §9),
   and so do those to a server that forbids moving or has no connection IDs.
+  Each move takes a connection ID on both sides. A connection that moves again
+  too soon waits at its socket for new ones, or until that socket seems dead. If
+  the server has none left by then, the connection is lost. With several paths,
+  each one has its own connection IDs and moves on its own.
   Connections and paths from an added socket stay there, unless it was closed.
 - **Failure.** If the main or a built-in socket keeps failing, the endpoint ends.
   If an added or old one does, only the connections that cannot move away from it

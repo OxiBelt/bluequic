@@ -332,6 +332,12 @@ pub struct Connection {
     responses: VecDeque<(Addresses, [u8; 8])>,
     /// The connection ID in the last packet that made the peer's path.
     used_local_id: ConnectionId,
+    /// How many connection IDs of this client the server may have taken for its
+    /// moves without having shown them.
+    unseen_ids: usize,
+    /// Whether a move ended the probe of the server's preferred address, which
+    /// has to start again.
+    owes_probe: bool,
     local_ids: LocalIds,
     /// How many connection IDs the endpoint was asked for.
     requested_ids: usize,
@@ -492,6 +498,8 @@ impl Connection {
             responses: VecDeque::new(),
             handshake_id: local_id,
             used_local_id: local_id,
+            unseen_ids: 0,
+            owes_probe: false,
             is_known_to_server: false,
             local_ids,
             requested_ids: 0,
