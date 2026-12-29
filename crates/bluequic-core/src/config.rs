@@ -12,6 +12,7 @@ use crate::codec::VarInt;
 use crate::crypto::{AddressTokenKey, ClientCrypto, RandomSource, ResetTokenKey, ServerCrypto};
 #[cfg(feature = "receive-timestamps")]
 use crate::receive_timestamps::ReceiveTimestampsConfig;
+use crate::types::Version;
 
 /// The configuration of an endpoint, whether it is a client, a server or both.
 #[derive(Clone)]
@@ -216,6 +217,39 @@ impl Default for TransportConfig {
     }
 }
 
+/// The versions of QUIC that a server uses, in the terms of RFC 9368 §5.
+///
+/// Where several servers share an address, a version is added in three steps,
+/// each of which has to reach all servers a while before the next one starts:
+/// first to [`acceptable`](Self::acceptable), then to
+/// [`offered`](Self::offered), then to [`deployed`](Self::deployed). It is
+/// removed in the opposite order. Otherwise clients take the difference
+/// between two servers for an attack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerVersions {
+    /// The versions this server accepts connections in, by descending
+    /// preference.
+    pub acceptable: Vec<Version>,
+    /// The versions this server names to a client whose version it does not
+    /// accept.
+    pub offered: Vec<Version>,
+    /// The versions that every server of the deployment uses. Clients learn
+    /// them in the handshake and check that nobody made them take a worse one.
+    pub deployed: Vec<Version>,
+}
+
+impl ServerVersions {
+    /// The versions, by descending preference, of a server that is alone or
+    /// has the same ones as all others.
+    pub fn new(versions: &[Version]) -> Self {
+        Self {
+            acceptable: versions.to_vec(),
+            offered: versions.to_vec(),
+            deployed: versions.to_vec(),
+        }
+    }
+}
+
 /// The configuration of an endpoint that accepts connections.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -225,6 +259,9 @@ pub struct ServerConfig {
     /// The key of address validation tokens. Servers that share an address
     /// share it, and it must outlive the tokens.
     pub token_key: Arc<dyn AddressTokenKey>,
+    /// The versions of QUIC. Those that the transport or the TLS configuration
+    /// does not implement have no effect. The default is version 1.
+    pub versions: ServerVersions,
     /// How connections behave.
     pub transport: Arc<TransportConfig>,
     /// The Unix time at the origin of the [`Instant`]s this endpoint gets.
@@ -267,6 +304,7 @@ impl ServerConfig {
         Self {
             crypto,
             token_key,
+            versions: ServerVersions::new(&[Version::V1]),
             transport: Arc::default(),
             unix_time_of_origin: Duration::ZERO,
             retry_token_lifetime: Duration::from_secs(15),
@@ -277,11 +315,22 @@ impl ServerConfig {
             max_incoming: 4096,
         }
     }
+
+    /// Whether a connection can use this version.
+    pub(crate) fn accepts(&self, version: Version) -> bool {
+        self.versions.acceptable.contains(&version) && self.implements(version)
+    }
+
+    /// Whether the transport and TLS have this version.
+    pub(crate) fn implements(&self, version: Version) -> bool {
+        version.is_supported() && self.crypto.supports_version(version)
+    }
 }
 
 impl fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerConfig")
+            .field("versions", &self.versions)
             .field("transport", &self.transport)
             .field("migration", &self.migration)
             .field("preferred_address", &self.preferred_address)
@@ -295,11 +344,26 @@ impl fmt::Debug for ServerConfig {
 pub struct ClientConfig {
     /// The TLS configuration.
     pub crypto: Arc<dyn ClientCrypto>,
+    /// The versions of QUIC to use, by descending preference. The transport and
+    /// the TLS configuration must implement them all. The default is version 1.
+    ///
+    /// [Reserved](Version::is_reserved) versions may be among them. They are
+    /// never used; they keep servers from relying on the versions they know.
+    pub versions: Vec<Version>,
+    /// The version to start in, which must be one of
+    /// [`versions`](Self::versions). The default is version 1.
+    ///
+    /// A server that does not have it costs a round trip, so the best one is
+    /// that which most servers have, not the preferred one (RFC 9368 §2.5).
+    pub first_version: Version,
     /// How the connection behaves.
     pub transport: Arc<TransportConfig>,
     /// A token from [`Event::NewToken`] of an earlier connection to the same
     /// server. It can save a round trip. Using a token twice lets observers
     /// link the connections (RFC 9000 §8.1.3).
+    ///
+    /// It is of use only if the connection starts in the version of QUIC that
+    /// the earlier one had, which the token tells (RFC 9369 §5).
     ///
     /// [`Event::NewToken`]: crate::Event::NewToken
     pub token: Vec<u8>,
@@ -310,15 +374,30 @@ impl ClientConfig {
     pub fn new(crypto: Arc<dyn ClientCrypto>) -> Self {
         Self {
             crypto,
+            versions: alloc::vec![Version::V1],
+            first_version: Version::V1,
             transport: Arc::default(),
             token: Vec::new(),
         }
+    }
+
+    /// A version that makes the configuration unusable.
+    pub(crate) fn unusable_version(&self) -> Option<Version> {
+        let is_usable =
+            |version: Version| version.is_supported() && self.crypto.supports_version(version);
+        if !self.versions.contains(&self.first_version) || !is_usable(self.first_version) {
+            return Some(self.first_version);
+        }
+        let mut versions = self.versions.iter().copied();
+        versions.find(|version| !version.is_reserved() && !is_usable(*version))
     }
 }
 
 impl fmt::Debug for ClientConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClientConfig")
+            .field("versions", &self.versions)
+            .field("first_version", &self.first_version)
             .field("transport", &self.transport)
             .field("has_token", &!self.token.is_empty())
             .finish_non_exhaustive()

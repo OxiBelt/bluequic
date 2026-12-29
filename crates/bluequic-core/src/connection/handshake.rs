@@ -15,7 +15,7 @@ use crate::packet::{InvariantHeader, supported_versions};
 use crate::recovery::Space;
 use crate::streams::Streams;
 use crate::time::Instant;
-use crate::transport_parameters::{TransportParameters, VersionInformation};
+use crate::transport_parameters::TransportParameters;
 use crate::types::Version;
 
 /// How many bytes of CRYPTO data may wait for those before them. RFC 9000
@@ -24,7 +24,8 @@ const CRYPTO_BUFFER: u64 = 64 * 1024;
 /// With a longer token an Initial packet would have no room for its content.
 const MAX_TOKEN: usize = 900;
 
-/// The transport parameters both sides send. A server adds its own.
+/// The transport parameters both sides send, without the versions. A server
+/// adds its own.
 pub(crate) fn local_parameters(
     endpoint: &EndpointConfig,
     config: &TransportConfig,
@@ -48,10 +49,6 @@ pub(crate) fn local_parameters(
         initial_source_connection_id: Some(local_id),
         max_datagram_frame_size: max_frame_size(config),
         reset_stream_at: config.reset_stream_at,
-        version_information: Some(VersionInformation {
-            chosen: Version::V1,
-            available: alloc::vec![Version::V1],
-        }),
         #[cfg(feature = "ack-frequency")]
         min_ack_delay: crate::ack_frequency::min_ack_delay(config),
         #[cfg(feature = "receive-timestamps")]
@@ -68,10 +65,21 @@ fn parameter_error(reason: &'static str) -> TransportError {
     TransportError::new(TransportErrorCode::TRANSPORT_PARAMETER_ERROR, reason)
 }
 
-/// Drops the token of a client if it is too long to be sent.
-pub(super) fn drop_long_token(token: &mut Vec<u8>) {
-    if token.len() > MAX_TOKEN {
-        token.clear();
+/// A token of a server with the version of QUIC it is good for, as the
+/// application keeps it.
+pub(super) fn token_to_keep(version: Version, token: &[u8]) -> Vec<u8> {
+    [&version.0.to_be_bytes(), token].concat()
+}
+
+/// The token for a connection that starts in `version`, from what
+/// [`token_to_keep`] returned. Empty if the token is for another version or
+/// too long to be sent.
+pub(super) fn token_to_send(version: Version, kept: &[u8]) -> Vec<u8> {
+    match kept.split_first_chunk() {
+        Some((of, token)) if *of == version.0.to_be_bytes() && token.len() <= MAX_TOKEN => {
+            token.to_vec()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -193,7 +201,7 @@ impl Connection {
         // RFC 9368 §4: this endpoint never followed a Version Negotiation
         // packet, so only the version in use can be right.
         if let Some(versions) = &peer.version_information
-            && versions.chosen != Version::V1
+            && versions.chosen != self.version
         {
             return Err(TransportError::new(
                 TransportErrorCode::VERSION_NEGOTIATION_ERROR,
@@ -363,13 +371,13 @@ impl Connection {
         let Some((body, tag)) = packet.split_last_chunk::<TAG_LEN>() else {
             return Ok(());
         };
-        let expected = crypto.retry_integrity_tag(Version::V1, &self.original_dst_id, body);
+        let expected = crypto.retry_integrity_tag(self.version, &self.original_dst_id, body);
         // The key of this tag is public: there is nothing to hide.
         if expected.as_ref() != Ok(tag) {
             return Ok(());
         }
         let keys = crypto
-            .initial_keys(Version::V1, &src_id, self.side)
+            .initial_keys(self.version, &src_id, self.side)
             .map_err(|_| {
                 TransportError::new(TransportErrorCode::INTERNAL_ERROR, "no Initial keys")
             })?;
@@ -410,7 +418,7 @@ impl Connection {
         }
         if let Some(versions) = supported_versions(rest) {
             let supported: Vec<_> = versions.collect();
-            if !supported.contains(&Version::V1) {
+            if !supported.contains(&self.version) {
                 self.abandon(ConnectionError::VersionMismatch { supported });
             }
         }

@@ -26,7 +26,7 @@ bluequic          the crate applications depend on; no code of its own
 
 | Crate | Standards | I/O |
 |---|---|---|
-| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, RFC 9221, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406, RFC 9438, draft-ietf-ccwg-bbr-07 and draft-ietf-quic-reliable-stream-reset | None: time, randomness and datagrams come from the caller |
+| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, RFC 9221, RFC 9369, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406, RFC 9438, draft-ietf-ccwg-bbr-07 and draft-ietf-quic-reliable-stream-reset | None: time, randomness and datagrams come from the caller |
 | `bluequic-tls` | RFC 9001 and RFC 9846, through browntls | None |
 | `bluequic-tokio` | The I/O of the same standards | Sockets and timers at the root; files and network for TLS in `tls` |
 | `bluequic` | None of its own | None |
@@ -239,6 +239,8 @@ Decisions that the RFCs leave open:
 | Subject | Decision |
 |---|---|
 | Paths | One path in use and one more, which is validated or kept to go back to. A connection uses no two paths at once. |
+| Versions of QUIC | Version 1 by default. `ServerConfig::versions` has the three sets of RFC 9368 §5; a client names its versions and the one it starts in. |
+| Tokens for a client | The application gets them with the version in front, so it need not store that separately. |
 | Server connection IDs | At least 8 random bytes. Those that clients invent count only together with their address. |
 | Address validation tokens | Encrypted by the application's `AddressTokenKey`. Those from NEW_TOKEN frames work once per endpoint, for the same IP address. A Retry token is bound to address, connection ID and time. |
 | Reset tokens | Looked up through a pseudorandom function, so the time of a lookup tells nothing about them (RFC 9000 §10.3.1). |
@@ -431,7 +433,8 @@ contradiction.
 
 | Subject | Rule that applies |
 |---|---|
-| Version negotiation | RFC 9368, which updates RFC 8999: the `version_information` transport parameter and its downgrade checks. Version 1 is the only version implemented. |
+| Version negotiation | RFC 9368, which updates RFC 8999: the `version_information` transport parameter and its downgrade checks. |
+| Tokens | Tied to the QUIC version of the connection they are from (RFC 9369 §5) |
 | TLS 1.3 | RFC 9846, which obsoletes RFC 8446, the version RFC 9001 cites. |
 | Sequence number of the first NEW_CONNECTION_ID | 2 if `preferred_address` was sent, otherwise 1 (RFC 9000 erratum 6811) |
 | Unreadable tokens | Only a token recognisable as a Retry token is an INVALID_TOKEN error; any other is ignored (RFC 9000 erratum 7861) |
@@ -455,6 +458,8 @@ contradiction.
 |---|---|
 | Crate layout, features, `crypto` traits, `testing` session | Implemented |
 | Packets, frames, transport parameters | Codecs implemented |
+| QUIC version 2 (RFC 9369) | Implemented in `bluequic-core`; `bluequic-tls` has version 1 only, as browntls has no keys for version 2 |
+| Version negotiation (RFC 9368) | A server names its versions, and both sides check the version of the other; neither changes the version yet |
 | Streams, flow control, connection IDs | Implemented |
 | Datagrams (RFC 9221) | Implemented in `bluequic-core` and `bluequic-tokio`; tested on a simulated network, and by hand against quinn 0.11 over loopback |
 | Stream resets with partial delivery (draft-ietf-quic-reliable-stream-reset) | Implemented in `bluequic-core` and `bluequic-tokio` after version 11 of the draft; tested on a simulated network, only between bluequic endpoints |

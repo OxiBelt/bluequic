@@ -10,7 +10,7 @@ pub(crate) enum InvariantHeader<'a> {
     /// A long header (RFC 8999 §5.1).
     Long {
         version: Version,
-        /// Up to 255 bytes: only version 1 limits connection IDs to 20.
+        /// Up to 255 bytes: versions 1 and 2 limit connection IDs to 20.
         dst_cid: &'a [u8],
         src_cid: &'a [u8],
         /// What follows the Source Connection ID.

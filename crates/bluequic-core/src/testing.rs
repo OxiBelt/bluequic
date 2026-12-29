@@ -87,7 +87,8 @@ impl TestCrypto {
     }
 
     /// Makes a client resume and offer 0-RTT with a ticket from
-    /// [`TestSession::ticket`].
+    /// [`TestSession::ticket`]. It does so only in the version of QUIC that
+    /// the ticket is from.
     #[must_use]
     pub fn with_ticket(mut self, ticket: &[u8]) -> Self {
         self.ticket = Some(ticket.to_vec());
@@ -121,27 +122,35 @@ impl TestCrypto {
         server_name: &str,
         params: Vec<u8>,
     ) -> Result<Box<dyn Session>, CryptoError> {
-        if version != Version::V1 {
-            return Err(CryptoError::UnsupportedVersion(version));
-        }
-        Ok(Box::new(TestSession::new(side, server_name, params, self)))
+        check(version)?;
+        let session = TestSession::new(side, version, server_name, params, self);
+        Ok(Box::new(session))
+    }
+}
+
+fn check(version: Version) -> Result<(), CryptoError> {
+    if version.is_supported() {
+        Ok(())
+    } else {
+        Err(CryptoError::UnsupportedVersion(version))
     }
 }
 
 impl InitialCrypto for TestCrypto {
+    fn supports_version(&self, version: Version) -> bool {
+        version.is_supported()
+    }
+
     fn initial_keys(
         &self,
         version: Version,
         client_dst_cid: &ConnectionId,
         side: Side,
     ) -> Result<Keys, CryptoError> {
-        if version != Version::V1 {
-            return Err(CryptoError::UnsupportedVersion(version));
-        }
-        Ok(keys(
-            checksum(&[b"initial", client_dst_cid.as_slice()]),
-            side,
-        ))
+        check(version)?;
+        let version = version.0.to_be_bytes();
+        let secret = checksum(&[b"initial", &version, client_dst_cid.as_slice()]);
+        Ok(keys(secret, side))
     }
 
     fn retry_integrity_tag(
@@ -150,10 +159,10 @@ impl InitialCrypto for TestCrypto {
         original_dst_cid: &ConnectionId,
         retry: &[u8],
     ) -> Result<[u8; TAG_LEN], CryptoError> {
-        if version != Version::V1 {
-            return Err(CryptoError::UnsupportedVersion(version));
-        }
-        Ok(checksum(&[b"retry", original_dst_cid.as_slice(), retry]))
+        check(version)?;
+        let version = version.0.to_be_bytes();
+        let id = original_dst_cid.as_slice();
+        Ok(checksum(&[b"retry", &version, id, retry]))
     }
 }
 

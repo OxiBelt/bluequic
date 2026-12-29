@@ -15,7 +15,7 @@
 //!
 //! A client that offers 0-RTT sends the ticket of an earlier connection. The
 //! ticket is the server's transport parameters of then, after a byte that
-//! tells an empty list from no ticket.
+//! tells an empty list from no ticket and the version of QUIC.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -30,7 +30,7 @@ use super::{TICKET_MARK, TestCrypto};
 use crate::crypto::{CryptoError, DirectionalKeys, EncryptionLevel, KeyChange, Session, TAG_LEN};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::transport_parameters::TransportParameters;
-use crate::types::Side;
+use crate::types::{Side, Version};
 
 const HELLO: u8 = 1;
 const ACCEPT: u8 = 2;
@@ -71,6 +71,7 @@ impl Flight {
 /// from outside.
 pub struct TestSession {
     side: Side,
+    version: Version,
     transport_parameters: Vec<u8>,
     alpn_protocols: Vec<Vec<u8>>,
     server_name: String,
@@ -99,12 +100,14 @@ pub struct TestSession {
 impl TestSession {
     pub(super) fn new(
         side: Side,
+        version: Version,
         server_name: &str,
         transport_parameters: Vec<u8>,
         config: &TestCrypto,
     ) -> Self {
         let mut session = Self {
             side,
+            version,
             transport_parameters,
             alpn_protocols: config.alpn_protocols.clone(),
             server_name: String::from(server_name),
@@ -121,7 +124,8 @@ impl TestSession {
             ticket: config
                 .ticket
                 .clone()
-                .filter(|_| side.is_client() && config.resumes()),
+                .filter(|_| side.is_client() && config.resumes())
+                .filter(|ticket| split_ticket(ticket).0 == Some(version)),
             received_ticket: None,
             keeps_tickets: config.resumes(),
             #[cfg(feature = "extended-key-update")]
@@ -178,17 +182,18 @@ impl TestSession {
     fn new_ticket(&self) -> Option<Vec<u8>> {
         let params = TransportParameters::decode(self.side, &self.transport_parameters).ok()?;
         let remembered = params.remembered_for_zero_rtt().encode(self.side).ok()?;
-        Some([&[TICKET_MARK], remembered.as_slice()].concat())
+        let version = self.version.0.to_be_bytes();
+        Some([&[TICKET_MARK], &version[..], &remembered].concat())
     }
 
     /// Whether this server accepts 0-RTT from a client with `ticket`.
     fn accepts(&self, ticket: &[u8]) -> bool {
-        let Some((_, remembered)) = ticket.split_first() else {
-            return false;
-        };
+        let (version, remembered) = split_ticket(ticket);
         let decode = |encoded| TransportParameters::decode(self.side, encoded);
         match (decode(&self.transport_parameters), decode(remembered)) {
-            (Ok(now), Ok(then)) => self.accepts_zero_rtt && now.permits_zero_rtt_under(&then),
+            (Ok(now), Ok(then)) if version == Some(self.version) => {
+                self.accepts_zero_rtt && now.permits_zero_rtt_under(&then)
+            }
             _ => false,
         }
     }
@@ -340,7 +345,7 @@ impl TestSession {
     }
 
     fn level_secret(&self, level: &[u8]) -> [u8; TAG_LEN] {
-        checksum(&[level, &self.secret])
+        checksum(&[level, &self.version.0.to_be_bytes(), &self.secret])
     }
 }
 
@@ -408,7 +413,7 @@ impl Session for TestSession {
     }
 
     fn remembered_transport_parameters(&self) -> Option<&[u8]> {
-        self.ticket.as_deref().and_then(|ticket| ticket.get(1..))
+        self.ticket.as_deref().map(|ticket| split_ticket(ticket).1)
     }
 
     fn zero_rtt_keys(&mut self) -> Option<DirectionalKeys> {
@@ -508,6 +513,16 @@ impl Message {
         let message = Self { kind: *kind, body };
         received.drain(..message.body.len() + 3);
         Some(message)
+    }
+}
+
+/// The version of QUIC that a ticket is from, and the transport parameters.
+/// Nothing is in an empty ticket.
+fn split_ticket(ticket: &[u8]) -> (Option<Version>, &[u8]) {
+    let ticket = ticket.get(1..).unwrap_or_default();
+    match ticket.split_first_chunk() {
+        Some((version, params)) => (Some(Version(u32::from_be_bytes(*version))), params),
+        None => (None, &[]),
     }
 }
 

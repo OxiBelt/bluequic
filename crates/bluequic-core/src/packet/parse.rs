@@ -1,4 +1,4 @@
-//! Parsing version 1 packets up to their header protection.
+//! Parsing packets of versions 1 and 2 up to their header protection.
 
 use core::ops::Range;
 
@@ -11,7 +11,7 @@ use crate::types::Version;
 /// The longest encoding of a packet number.
 const MAX_NUMBER_LEN: usize = 4;
 
-/// A packet that is not valid in version 1. Its receiver drops it and the
+/// A packet that is not valid in the versions the transport implements. Its receiver drops it and the
 /// rest of its datagram, whose packet boundaries are unknown. The datagram may
 /// still be a stateless reset (RFC 9000 §10.3), which can be shorter than any
 /// valid packet.
@@ -33,20 +33,49 @@ pub(crate) enum LongType {
 }
 
 impl LongType {
-    /// The Long Packet Type bits (RFC 9000 §17.2, Table 5).
-    pub(super) const fn bits(self) -> u8 {
-        match self {
+    /// The Long Packet Type bits (RFC 9000 §17.2, Table 5; RFC 9369 §3.2).
+    pub(super) const fn bits(self, version: Version) -> u8 {
+        let bits = match self {
             Self::Initial => 0x00,
             Self::ZeroRtt => 0x10,
             Self::Handshake => 0x20,
+        };
+        rotate(bits, version)
+    }
+
+    /// Reverses [`Self::bits`]; `None` for a Retry.
+    const fn from_bits(first: u8, version: Version) -> Option<Self> {
+        match first & TYPE_BITS {
+            bits if bits == Self::Initial.bits(version) => Some(Self::Initial),
+            bits if bits == Self::ZeroRtt.bits(version) => Some(Self::ZeroRtt),
+            bits if bits == Self::Handshake.bits(version) => Some(Self::Handshake),
+            _ => None,
         }
     }
 }
 
-/// The type of a version 1 packet and the fields only that type has.
+/// The Long Packet Type bits of a Retry.
+pub(super) const fn retry_bits(version: Version) -> u8 {
+    rotate(0x30, version)
+}
+
+const TYPE_BITS: u8 = 0x30;
+
+/// The type bits in `version` for those of version 1: each type of version 2
+/// has the next value, and the last one the first.
+const fn rotate(bits: u8, version: Version) -> u8 {
+    if version.0 == Version::V2.0 {
+        (bits + 0x10) & TYPE_BITS
+    } else {
+        bits
+    }
+}
+
+/// The type of a packet and the fields only that type has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PacketKind {
     Long {
+        version: Version,
         ty: LongType,
         src_cid: ConnectionId,
         /// Where the token of an Initial is; empty in other packets.
@@ -55,6 +84,7 @@ pub(crate) enum PacketKind {
         number_offset: usize,
     },
     Retry {
+        version: Version,
         src_cid: ConnectionId,
         /// Where the token is. The integrity tag follows it and ends the
         /// packet.
@@ -66,7 +96,7 @@ pub(crate) enum PacketKind {
     },
 }
 
-/// One version 1 packet of a datagram, whose header protection is in place.
+/// One packet of a datagram, whose header protection is in place.
 ///
 /// Offsets count from the start of the packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,29 +128,29 @@ impl Packet {
             let number_offset = offset(&reader);
             (PacketKind::Short { number_offset }, dst_cid, input.len())
         } else {
-            if Version(reader.u32()?) != Version::V1 {
+            let version = Version(reader.u32()?);
+            if !version.is_supported() {
                 return Err(InvalidPacket);
             }
             let dst_cid = connection_id(reader.u8_bytes()?)?;
             let src_cid = connection_id(reader.u8_bytes()?)?;
-            let ty = match first & 0x30 {
-                0x00 => LongType::Initial,
-                0x10 => LongType::ZeroRtt,
-                0x20 => LongType::Handshake,
-                _ => {
-                    let start = offset(&reader);
-                    let end = input.len().checked_sub(TAG_LEN).ok_or(InvalidPacket)?;
-                    // A Retry without a token is discarded (§17.2.5.2).
-                    if start >= end {
-                        return Err(InvalidPacket);
-                    }
-                    let token = start..end;
-                    return Ok(Self {
-                        kind: PacketKind::Retry { src_cid, token },
-                        dst_cid,
-                        len: input.len(),
-                    });
+            let Some(ty) = LongType::from_bits(first, version) else {
+                let start = offset(&reader);
+                let end = input.len().checked_sub(TAG_LEN).ok_or(InvalidPacket)?;
+                // A Retry without a token is discarded (§17.2.5.2).
+                if start >= end {
+                    return Err(InvalidPacket);
                 }
+                let kind = PacketKind::Retry {
+                    version,
+                    src_cid,
+                    token: start..end,
+                };
+                return Ok(Self {
+                    kind,
+                    dst_cid,
+                    len: input.len(),
+                });
             };
             let mut token = 0..0;
             if ty == LongType::Initial {
@@ -132,6 +162,7 @@ impl Packet {
             let number_offset = offset(&reader);
             reader.bytes(payload_len)?;
             let kind = PacketKind::Long {
+                version,
                 ty,
                 src_cid,
                 token,
@@ -174,7 +205,7 @@ impl Packet {
     }
 }
 
-/// Version 1 drops packets with longer connection IDs (RFC 9000 §17.2).
+/// Versions 1 and 2 drop packets with longer connection IDs (RFC 9000 §17.2).
 fn connection_id(id: &[u8]) -> Result<ConnectionId, InvalidPacket> {
     ConnectionId::new(id).map_err(|_| InvalidPacket)
 }

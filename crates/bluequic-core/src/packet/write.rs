@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use super::parse::retry_bits;
 use super::{FIXED_BIT, LONG_FORM, LongType, PacketNumber, SPIN_BIT};
 use crate::cid::ConnectionId;
 use crate::codec::put_varint_bytes;
@@ -13,6 +14,7 @@ const MAX_LENGTH: usize = 0x3fff;
 /// The header of an Initial, 0-RTT or Handshake packet (RFC 9000 §17.2).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LongHeader<'a> {
+    pub(crate) version: Version,
     pub(crate) ty: LongType,
     pub(crate) dst_cid: ConnectionId,
     pub(crate) src_cid: ConnectionId,
@@ -26,8 +28,8 @@ impl LongHeader<'_> {
     /// [`set_length`](Self::set_length), and returns the offset of the packet
     /// number in `out`.
     pub(crate) fn write(&self, out: &mut Vec<u8>) -> usize {
-        let first = LONG_FORM | FIXED_BIT | self.ty.bits() | self.number.length_bits();
-        write_invariant(out, first, Version::V1, &self.dst_cid, &self.src_cid);
+        let first = LONG_FORM | FIXED_BIT | self.ty.bits(self.version) | self.number.length_bits();
+        write_invariant(out, first, self.version, &self.dst_cid, &self.src_cid);
         if self.ty == LongType::Initial {
             put_varint_bytes(out, self.token);
         }
@@ -79,20 +81,21 @@ impl ShortHeader {
 /// Appends a Retry packet without its integrity tag (RFC 9000 §17.2.5).
 pub(crate) fn write_retry(
     out: &mut Vec<u8>,
+    version: Version,
     dst_cid: &ConnectionId,
     src_cid: &ConnectionId,
     token: &[u8],
 ) {
     // The low four bits are unused.
-    let first = LONG_FORM | FIXED_BIT | 0x30;
-    write_invariant(out, first, Version::V1, dst_cid, src_cid);
+    let first = LONG_FORM | FIXED_BIT | retry_bits(version);
+    write_invariant(out, first, version, dst_cid, src_cid);
     out.extend_from_slice(token);
 }
 
 /// Appends a Version Negotiation packet (RFC 8999 §6, RFC 9000 §17.2.1).
 ///
 /// The connection IDs are those of the packet it answers, exchanged. They may
-/// be longer than version 1 allows. `random` fills the unused bits.
+/// be longer than versions 1 and 2 allow. `random` fills the unused bits.
 pub(crate) fn write_version_negotiation(
     out: &mut Vec<u8>,
     random: u8,

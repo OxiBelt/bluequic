@@ -216,6 +216,10 @@ async fn without_negotiation_there_are_no_generations() {
 struct FailingCrypto(TestCrypto);
 
 impl InitialCrypto for FailingCrypto {
+    fn supports_version(&self, version: Version) -> bool {
+        self.0.supports_version(version)
+    }
+
     fn initial_keys(
         &self,
         version: Version,

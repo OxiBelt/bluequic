@@ -3,6 +3,7 @@
 use core::time::Duration;
 
 use super::close::State;
+use super::handshake::token_to_keep;
 use super::path::Addresses;
 use super::{Connection, ConnectionError, Datagram, Event, ToEndpoint, Undecryptable};
 use crate::cid::{ConnectionId, ResetToken};
@@ -145,7 +146,12 @@ impl Connection {
         bytes: &mut [u8],
     ) -> Result<bool, TransportError> {
         let src_id = match &packet.kind {
-            PacketKind::Retry { src_cid, token } => {
+            PacketKind::Retry { version, .. } | PacketKind::Long { version, .. }
+                if *version != self.version =>
+            {
+                return Ok(false);
+            }
+            PacketKind::Retry { src_cid, token, .. } => {
                 self.on_retry(now, *src_cid, bytes, &bytes[token.clone()])?;
                 return Ok(false);
             }
@@ -371,7 +377,8 @@ impl Connection {
                 if self.side.is_server() {
                     return not_for_server(ty::NEW_TOKEN);
                 }
-                self.events.push_back(Event::NewToken(token.to_vec()));
+                let token = token_to_keep(self.version, token);
+                self.events.push_back(Event::NewToken(token));
                 Ok(())
             }
             Frame::HandshakeDone => {

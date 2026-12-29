@@ -24,7 +24,7 @@ use crate::streams::{
 };
 use crate::time::Instant;
 use crate::transport_parameters::TransportParameters;
-use crate::types::{Dir, Side, StreamId};
+use crate::types::{Dir, Side, StreamId, Version};
 
 #[cfg(feature = "ack-frequency")]
 mod ack_frequency;
@@ -68,7 +68,8 @@ pub enum Event {
     /// Something happened to a stream.
     Stream(StreamEvent),
     /// The server sent a token for a later connection, see
-    /// [`ClientConfig::token`](crate::ClientConfig::token).
+    /// [`ClientConfig::token`](crate::ClientConfig::token). It is not only what
+    /// the server sent, but tells the version of QUIC too.
     NewToken(Vec<u8>),
     /// An Extended Key Update is complete: this endpoint protects packets with
     /// new keys, and keying material can be exported from `generation` (see
@@ -186,6 +187,7 @@ enum ZeroRtt {
 /// How a connection starts.
 pub(crate) struct Setup {
     pub(crate) endpoint: Arc<EndpointConfig>,
+    pub(crate) version: Version,
     pub(crate) role: SetupRole,
     pub(crate) session: Box<dyn Session>,
     pub(crate) initial_keys: Keys,
@@ -234,6 +236,7 @@ pub(crate) enum SetupRole {
 /// the server's signature, and only this connection waits for it.
 pub struct Connection {
     side: Side,
+    version: Version,
     endpoint: Arc<EndpointConfig>,
     config: Arc<TransportConfig>,
     role: Role,
@@ -346,11 +349,10 @@ impl Connection {
         let (local_id, local_token) = setup.local_id;
         let mut local_ids = LocalIds::new(local_id, local_token);
         let (side, config, role, is_validated) = match setup.role {
-            SetupRole::Client { mut config } => {
-                handshake::drop_long_token(&mut config.token);
+            SetupRole::Client { config } => {
                 let role = Role::Client {
                     crypto: config.crypto,
-                    token: config.token,
+                    token: handshake::token_to_send(setup.version, &config.token),
                     first_remote: setup.remote,
                 };
                 (Side::Client, config.transport, role, true)
@@ -374,6 +376,7 @@ impl Connection {
         let datagrams = Datagrams::new(config.datagram_send_buffer, config.datagram_receive_buffer);
         let mut connection = Self {
             side,
+            version: setup.version,
             path: Path::new(&config, addresses, 0, 0, is_validated),
             first_local: setup.local,
             streams: Streams::new(side, stream_config(&config)),
@@ -577,6 +580,11 @@ impl Connection {
     /// Which side this endpoint is.
     pub fn side(&self) -> Side {
         self.side
+    }
+
+    /// The version of QUIC in use.
+    pub fn version(&self) -> Version {
+        self.version
     }
 
     /// Where the connection currently sends to. It may change.
@@ -803,6 +811,7 @@ impl fmt::Debug for Connection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connection")
             .field("side", &self.side)
+            .field("version", &self.version)
             .field("remote", &self.path.addresses.remote)
             .field("state", &self.state)
             .field("complete", &self.is_complete)

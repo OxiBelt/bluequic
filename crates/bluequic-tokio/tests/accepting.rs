@@ -30,6 +30,10 @@ struct SlowCrypto {
 }
 
 impl InitialCrypto for SlowCrypto {
+    fn supports_version(&self, version: Version) -> bool {
+        self.inner.supports_version(version)
+    }
+
     fn initial_keys(
         &self,
         version: Version,
