@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use super::Connection;
+use super::path::Path;
 use crate::ack_frequency::{AckFrequencyConfig, AckRequest, Conditions, min_ack_delay};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{AckFrequency, Frame, SentFrame, ty};
@@ -26,7 +27,7 @@ impl Connection {
         if self.config.ack_frequency != config {
             if config.is_none() {
                 // The peer reports reordering at once again.
-                for path in core::iter::once(&mut self.path).chain(&mut self.other) {
+                for path in self.all_paths_mut() {
                     path.state.packet_threshold = PACKET_THRESHOLD;
                 }
             }
@@ -99,21 +100,42 @@ impl Connection {
     }
 
     /// What to ask the peer for, if there is a reason to ask it for anything.
-    fn wanted_acks(&self) -> Option<AckRequest> {
+    pub(super) fn wanted_acks(&self) -> Option<AckRequest> {
         let max_ack_delay = Duration::from_millis(self.peer.max_ack_delay);
         let Some(config) = &self.config.ack_frequency else {
             let has_asked = self.ack_frequency.has_asked();
             return has_asked.then(|| AckRequest::default_of(max_ack_delay));
         };
-        let state = &self.path.state;
-        let conditions = Conditions {
-            min_ack_delay: Duration::from_micros(self.peer.min_ack_delay?),
+        let on = |path: &Path| Conditions {
+            min_ack_delay: Duration::from_micros(self.peer.min_ack_delay.unwrap_or(0)),
             max_ack_delay,
-            smoothed_rtt: state.rtt.smoothed(),
-            window: state.congestion.window() / u64::from(self.path.mtu.current()),
-            packet_threshold: state.packet_threshold,
+            smoothed_rtt: path.state.rtt.smoothed(),
+            window: path.state.congestion.window() / u64::from(path.mtu.current()),
+            packet_threshold: path.state.packet_threshold,
         };
+        // One request is for all paths: what suits the most demanding one.
+        let paths = self.open_views().filter(|view| view.control.is_open);
+        let all = paths.map(|view| on(view.path));
+        let conditions = all.fold(on(&self.path), |a, b| Conditions {
+            smoothed_rtt: a.smoothed_rtt.min(b.smoothed_rtt),
+            window: a.window.min(b.window),
+            packet_threshold: a.packet_threshold.min(b.packet_threshold),
+            ..a
+        });
         Some(AckRequest::new(config, &conditions))
+    }
+
+    /// Writes an IMMEDIATE_ACK frame if the packet is a probe of its path, or if
+    /// one is wanted and this path is for what belongs to none.
+    pub(super) fn write_immediate_ack(&mut self, out: &mut Vec<u8>, limit: usize) {
+        let is_probe = self.recovery.probes(Space::Data) > 0;
+        let is_wanted = self.carries_data && self.ack_frequency.wants_immediate;
+        if self.can_ask_for_acks()
+            && (is_probe || is_wanted)
+            && Frame::ImmediateAck.write_within(out, limit)
+        {
+            self.ack_frequency.wants_immediate &= !self.carries_data;
+        }
     }
 
     /// Writes the frames of the extension that should go along with 1-RTT data.
@@ -130,17 +152,12 @@ impl Connection {
         // After a change of the path, a client wants to know soon that it works,
         // and the peer should learn what fits the new one (§8.4).
         let generation = self.path.state.generation;
-        if self.ack_frequency.generation != generation {
-            self.ack_frequency.generation = generation;
+        if self.acks_generation != generation {
+            self.acks_generation = generation;
             self.ack_frequency.set_outdated();
             self.ack_frequency.wants_immediate |= self.side.is_client();
         }
-        let is_probe = self.recovery.probes(Space::Data) > 0;
-        if (is_probe || self.ack_frequency.wants_immediate)
-            && Frame::ImmediateAck.write_within(out, limit)
-        {
-            self.ack_frequency.wants_immediate = false;
-        }
+        self.write_immediate_ack(out, limit);
         let rtt = self.path.state.rtt.smoothed();
         if let Some(wanted) = self.wanted_acks()
             && let Some(frame) = self.ack_frequency.next_frame(now, &wanted, rtt)

@@ -50,7 +50,7 @@ fn error_for(to_server: bool, payload: &[u8]) -> Option<TransportError> {
     Some(error.clone())
 }
 
-fn frame(frame: &Frame<'_>) -> Vec<u8> {
+pub(super) fn frame(frame: &Frame<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     frame.write(&mut out);
     out

@@ -7,6 +7,8 @@ use crate::crypto::EncryptionLevel;
 use crate::error::TransportErrorCode as Code;
 use crate::frame::{Frame, Frames, write_ack_with_timestamps};
 
+const PATH: PathId = PathId(0);
+
 fn us(us: u64) -> Duration {
     Duration::from_micros(us)
 }
@@ -95,7 +97,15 @@ fn read(
     let mut out = Vec::new();
     let largest = times.iter().map(|(number, _)| *number).max().unwrap();
     let ranges = core::iter::once(0..=largest);
-    write_ack_with_timestamps(&mut out, usize::MAX, ranges, 0, None, times.iter().copied());
+    write_ack_with_timestamps(
+        &mut out,
+        None,
+        usize::MAX,
+        ranges,
+        0,
+        None,
+        times.iter().copied(),
+    );
     read_bytes(reader, config, &out)
 }
 
@@ -108,7 +118,7 @@ fn read_bytes(
     let Some(Ok(Frame::Ack(ack))) = frames.next() else {
         panic!("{bytes:?}");
     };
-    let result = reader.on_frame(ack.timestamps.as_ref().unwrap(), config);
+    let result = reader.on_frame(PATH, ack.timestamps.as_ref().unwrap(), config);
     result.map_err(|error| error.code)?;
     let reports = core::iter::from_fn(|| reader.poll());
     Ok(reports
@@ -125,7 +135,7 @@ fn deliver(reader: &mut TimestampReader, numbers: Range<u64>, gap: u64, rtt: u64
             size: 1200,
             sent: at(number * gap),
         };
-        reader.on_delivered(at(number * gap + rtt), &[packet]);
+        reader.on_delivered(at(number * gap + rtt), PATH, &[packet]);
     }
 }
 
@@ -257,19 +267,19 @@ fn what_is_stored_is_bounded() {
     };
     let mut reader = TimestampReader::default();
     deliver(&mut reader, 0..3000, 10, 1000);
-    assert_eq!(reader.delivered.len(), MAX_STORED);
+    assert_eq!(reader.delivered[&PATH].len(), MAX_STORED);
     let mut report = |numbers: Range<u64>| {
         let times: Vec<_> = numbers.rev().map(|n| (n, n * 10 + 500)).collect();
         let mut out = Vec::new();
         let ranges = core::iter::once(0..=3999);
         let times = times.into_iter();
-        write_ack_with_timestamps(&mut out, usize::MAX, ranges, 0, None, times);
+        write_ack_with_timestamps(&mut out, None, usize::MAX, ranges, 0, None, times);
         let mut frames = Frames::new(&out, EncryptionLevel::OneRtt).unwrap();
         let Some(Ok(Frame::Ack(ack))) = frames.next() else {
             panic!("{out:?}");
         };
-        reader.on_frame(ack.timestamps.as_ref().unwrap(), &config)?;
-        assert!(reader.delivered.is_empty());
+        reader.on_frame(PATH, ack.timestamps.as_ref().unwrap(), &config)?;
+        assert!(reader.delivered[&PATH].is_empty());
         deliver(&mut reader, 3000..4000, 10, 1000);
         Ok::<_, TransportError>(reader.ready.len())
     };

@@ -1,11 +1,12 @@
 //! Processing received datagrams (RFC 9000 §5.2, §12, §13).
 
+use alloc::vec::Vec;
 use core::time::Duration;
 
 use super::close::State;
 use super::handshake::token_to_keep;
 use super::path::Addresses;
-use super::{Connection, ConnectionError, Datagram, Event, Role, ToEndpoint, Undecryptable};
+use super::{Connection, ConnectionError, Datagram, Event, Role, Undecryptable};
 use crate::cid::{ConnectionId, ResetToken};
 use crate::crypto::{EncryptionLevel, OpenError};
 use crate::datagram::EcnCodepoint;
@@ -37,10 +38,10 @@ struct Meta {
 
 /// An opened packet that is being processed.
 #[derive(Clone, Copy, Debug)]
-struct Opened {
+pub(super) struct Opened {
     level: EncryptionLevel,
     number: u64,
-    dst_id: ConnectionId,
+    pub(super) dst_id: ConnectionId,
     key_generation: u64,
 }
 
@@ -58,9 +59,29 @@ impl Connection {
             #[cfg(feature = "receive-timestamps")]
             received_at: datagram.received_at.min(now),
         };
-        if matches!(self.state, State::Draining { .. } | State::Drained)
-            || !self.accepts_from(&meta.addresses)
-        {
+        if matches!(self.state, State::Draining { .. } | State::Drained) {
+            return false;
+        }
+        let Ok(is_new_path) = self.select_for(&datagram.data, meta.addresses) else {
+            return false;
+        };
+        let is_genuine = self.on_datagram_of_path(now, meta, datagram.data, is_new_path);
+        self.on_abandoned(now);
+        self.select_first();
+        self.end_paths(now);
+        is_genuine
+    }
+
+    /// Processes a datagram on the current path. `is_new` is whether the
+    /// client opens the path with it.
+    fn on_datagram_of_path(
+        &mut self,
+        now: Instant,
+        meta: Meta,
+        mut data: Vec<u8>,
+        is_new: bool,
+    ) -> bool {
+        if !self.accepts_from(&meta.addresses) {
             return false;
         }
         if self.path.addresses.matches(&meta.addresses) {
@@ -71,7 +92,6 @@ impl Connection {
             other.on_received(meta.datagram_len);
         }
 
-        let mut data = datagram.data;
         if let Ok(header @ InvariantHeader::Long { version, .. }) = InvariantHeader::parse(&data)
             && version == Version::NEGOTIATION
         {
@@ -99,6 +119,15 @@ impl Connection {
                     is_genuine = true;
                     break;
                 }
+            }
+        }
+        if is_new {
+            if !is_genuine {
+                self.undo_path();
+            } else if !self.is_closed()
+                && let Err(error) = self.join_path(now)
+            {
+                self.fail(now, error);
             }
         }
         if !is_genuine {
@@ -130,7 +159,10 @@ impl Connection {
                 received_at: waiting.received_at,
             };
             let id_len = self.endpoint.connection_id_len;
-            if let Ok(packet) = Packet::parse(&waiting.packet, id_len, self.config.grease_quic_bit)
+            // They are of the handshake, or came right after it.
+            if self.select(0)
+                && let Ok(packet) =
+                    Packet::parse(&waiting.packet, id_len, self.config.grease_quic_bit)
                 && let Err(error) = self.on_packet(now, meta, &packet, &mut waiting.packet)
             {
                 self.fail(now, error);
@@ -196,7 +228,7 @@ impl Connection {
         }
         let received = &self.spaces[space as usize].received;
 
-        let pto = self.pto();
+        let (path, pto) = (self.control.id, self.largest_pto());
         let number_offset = packet.number_offset();
         let header = if other_version.is_some() {
             self.protection
@@ -208,7 +240,8 @@ impl Connection {
         let opened = header.and_then(|header| {
             let (number, len) = (header.truncated_packet_number(), header.packet_number_len());
             let number = PacketNumber::from_truncated(number, len).expand(received.largest());
-            let opened = self.protection.open(header, number, bytes, now, pto)?;
+            let protection = &mut self.protection;
+            let opened = protection.open_on_path(path, header, number, bytes, now, pto)?;
             Ok((number, opened))
         });
         let (number, opened) = match opened {
@@ -400,7 +433,10 @@ impl Connection {
             Err(TransportError::new(code, "frame that only servers send").with_frame_type(ty))
         };
         match frame {
-            Frame::Ack(ack) => self.on_ack(now, meta.waited, packet, ack),
+            Frame::Ack(ack) => {
+                let ack = |path: &mut Self| path.on_ack(now, meta.waited, packet, ack);
+                self.with_path(0, ack).unwrap_or(Ok(()))
+            }
             Frame::Crypto { offset, data } => {
                 self.settle_version();
                 self.on_crypto(space, *offset, data)
@@ -419,17 +455,9 @@ impl Connection {
                 }
                 self.on_confirmed(now)
             }
-            Frame::NewConnectionId(frame) => {
-                self.remote_ids.on_new(frame)?;
-                self.replace_ids()
-            }
-            Frame::RetireConnectionId { sequence } => {
-                if let Some(id) = self.local_ids.on_retire(*sequence, &packet.dst_id)? {
-                    self.endpoint_events.push_back(ToEndpoint::Retired(id));
-                    self.request_ids();
-                }
-                Ok(())
-            }
+            // These are about path 0, wherever they arrive (RFC 10069 §3.2).
+            Frame::NewConnectionId(frame) => self.on_new_remote_id(0, frame),
+            Frame::RetireConnectionId { sequence } => self.on_retired_id(0, *sequence, packet),
             Frame::PathChallenge(data) => {
                 self.on_probe(now, meta.addresses, meta.datagram_len)?;
                 if self.responses.len() == MAX_RESPONSES {
@@ -446,17 +474,12 @@ impl Connection {
             Frame::Datagram { data, frame_size } => self
                 .on_datagram_frame(data, *frame_size)
                 .map_err(|error| error.with_frame_type(ty::DATAGRAM)),
-            // Without the extension they are unknown (RFC 9000 §12.4).
-            Frame::Multipath(frame) => {
-                let code = TransportErrorCode::FRAME_ENCODING_ERROR;
-                let error = TransportError::new(code, "frame of multiple paths, not negotiated");
-                Err(error.with_frame_type(frame.ty()))
-            }
+            Frame::Multipath(frame) => self.on_multipath_frame(now, meta.waited, packet, frame),
             frame => self.streams.on_frame(frame),
         }
     }
 
-    fn on_ack(
+    pub(super) fn on_ack(
         &mut self,
         now: Instant,
         waited: Duration,
@@ -479,7 +502,7 @@ impl Connection {
         // Neither does the wait for the keys belong to the path (RFC 9002
         // §5.3).
         let delay = delay.saturating_add(waited);
-        let context = self.timer_context();
+        let context = self.timer_context(&self.view());
         let path = &mut self.path.state;
         let outcome = self
             .recovery
@@ -489,7 +512,9 @@ impl Connection {
         }
         if packet.level == EncryptionLevel::OneRtt {
             let (largest, generation) = (ack.largest, packet.key_generation);
-            self.protection.on_ack_received(largest, generation, now)?;
+            let path = self.control.id;
+            self.protection
+                .on_ack_received_on_path(path, largest, generation, now)?;
         }
         #[cfg(feature = "receive-timestamps")]
         if space == Space::Data {
@@ -503,17 +528,20 @@ impl Connection {
     pub(super) fn on_outcome(&mut self, now: Instant, space: Space, outcome: &Outcome) {
         for frame in &outcome.acked {
             match frame {
-                SentFrame::Ack { largest } => {
+                SentFrame::Ack { largest, .. } if space != Space::Data => {
                     self.spaces[space as usize].received.on_ack_acked(*largest);
                 }
+                SentFrame::Ack { path, largest } => self.on_path_ack_acked(*path, *largest),
                 SentFrame::Crypto(range) => {
                     let crypto = &mut self.spaces[space as usize].crypto_out;
                     crypto.on_ack(range.clone());
                 }
-                SentFrame::RetireConnectionId { sequence } => self.remote_ids.on_ack(*sequence),
                 SentFrame::HandshakeDone => self.handshake_done_pending = false,
                 #[cfg(feature = "ack-frequency")]
                 SentFrame::AckFrequency { sequence } => self.ack_frequency.on_ack(*sequence),
+                SentFrame::RetireConnectionId { .. } | SentFrame::PathAbandon { .. } => {
+                    self.on_multipath_acked(frame);
+                }
                 frame => self.streams.on_ack(frame),
             }
         }
@@ -532,8 +560,11 @@ impl Connection {
                     let crypto = &mut self.spaces[space as usize].crypto_out;
                     crypto.on_loss(range.clone());
                 }
-                SentFrame::NewConnectionId { sequence } => self.local_ids.on_loss(*sequence),
-                SentFrame::RetireConnectionId { sequence } => self.remote_ids.on_loss(*sequence),
+                SentFrame::NewConnectionId { .. }
+                | SentFrame::RetireConnectionId { .. }
+                | SentFrame::PathAbandon { .. }
+                | SentFrame::PathStatus { .. }
+                | SentFrame::MaxPathId(_) => self.on_multipath_lost(frame),
                 SentFrame::HandshakeDone => self.handshake_done_pending = true,
                 SentFrame::NewToken => self.tokens_pending += 1,
                 #[cfg(feature = "ack-frequency")]

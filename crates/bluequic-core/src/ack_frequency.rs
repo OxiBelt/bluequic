@@ -140,8 +140,6 @@ pub(crate) struct AckFrequencyState {
     /// Whether the peer may not know the last request, or something changed
     /// that makes another one worth it in any case.
     is_outdated: bool,
-    /// The path of the last packets, to notice when it changes.
-    pub(crate) generation: u64,
     /// The numbers and effects of requests that the peer may or may not have.
     /// Those of lost packets stay until a later one is acknowledged, because
     /// the peer may have got them. Beyond [`MAX_IN_FLIGHT`], the oldest are
@@ -184,6 +182,11 @@ impl AckFrequencyState {
     /// Whether the peer was asked for anything.
     pub(crate) const fn has_asked(&self) -> bool {
         self.last.is_some()
+    }
+
+    #[cfg(all(test, feature = "testing"))]
+    pub(crate) const fn request_count(&self) -> u64 {
+        self.next_sequence
     }
 
     /// Has the next request sent even if nothing changed.

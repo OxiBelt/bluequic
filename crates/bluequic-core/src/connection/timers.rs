@@ -1,9 +1,10 @@
 //! What a connection does when time passes.
 
+use alloc::vec::Vec;
 use core::time::Duration;
 
 use super::close::State;
-use super::{Connection, ConnectionError};
+use super::{Connection, ConnectionError, LaneView};
 use crate::crypto::EncryptionLevel;
 use crate::recovery::Space;
 use crate::time::Instant;
@@ -22,22 +23,39 @@ impl Connection {
             State::Closing { until, .. } | State::Draining { until } => return Some(until),
             State::Drained => return None,
         }
-        let recovery = self
-            .recovery
-            .poll_timeout(&self.path.state, &self.timer_context());
-        let acks = [Space::Initial, Space::Handshake, Space::Data]
+        let acks = [Space::Initial, Space::Handshake]
             .into_iter()
             .filter_map(|space| self.ack_deadline(space));
         let others = [
             self.idle_deadline(),
             self.keep_alive_deadline(),
-            recovery,
             self.protection.poll_timeout(),
-            self.path.deadline(),
-            self.other.as_ref().and_then(|other| other.deadline()),
-            self.paced_until,
             #[cfg(feature = "extended-key-update")]
             self.exchange_deadline(),
+            self.closing_deadline(),
+        ];
+        let paths = self
+            .open_views()
+            .filter_map(|view| self.path_deadline(&view));
+        let others = others.into_iter().flatten();
+        others.chain(acks).chain(paths).min()
+    }
+
+    /// When a path has something to do.
+    fn path_deadline(&self, view: &LaneView<'_>) -> Option<Instant> {
+        let recovery = view
+            .recovery
+            .poll_timeout(&view.path.state, &self.timer_context(view));
+        let can_send =
+            self.protection.can_seal(EncryptionLevel::OneRtt) && !self.is_view_blocked(view);
+        // Any path that can send takes the acknowledgments of abandoned ones.
+        let acks = [view.received.deadline(), self.closing_ack_deadline()];
+        let acks = acks.into_iter().flatten().filter(|_| can_send);
+        let others = [
+            recovery,
+            view.path.deadline(),
+            view.other.and_then(|other| other.deadline()),
+            view.paced_until,
         ];
         others.into_iter().flatten().chain(acks).min()
     }
@@ -68,9 +86,6 @@ impl Connection {
         if is_due(self.keep_alive_deadline()) {
             self.ping_pending = true;
         }
-        if is_due(self.paced_until) {
-            self.paced_until = None;
-        }
         self.protection.handle_timeout(now);
         self.on_keys_discarded(now);
         #[cfg(feature = "extended-key-update")]
@@ -79,17 +94,40 @@ impl Connection {
             return;
         }
 
-        let context = self.timer_context();
-        if is_due(self.recovery.poll_timeout(&self.path.state, &context)) {
+        let paths: Vec<_> = self.open_views().map(|view| view.control.id).collect();
+        for id in paths {
+            if !self.is_closed() && self.select(id) {
+                self.handle_timeout_of_path(now);
+            }
+        }
+        self.select_first();
+        self.end_paths(now);
+        self.check_wanted_path();
+        self.update_reset_tokens();
+    }
+
+    fn handle_timeout_of_path(&mut self, now: Instant) {
+        if self.paced_until.is_some_and(|at| at <= now) {
+            self.paced_until = None;
+        }
+        let context = self.timer_context(&self.view());
+        let deadline = self.recovery.poll_timeout(&self.path.state, &context);
+        if deadline.is_some_and(|at| at <= now) {
+            let timeouts = self.recovery.pto_count();
             let path = &mut self.path.state;
             for (space, outcome) in self.recovery.on_timeout(now, path, &context) {
                 self.on_outcome(now, space, &outcome);
+            }
+            // The path may be broken: another one takes over at once (RFC 10069
+            // §5.7).
+            if timeouts == 0 && self.recovery.pto_count() > 0 && self.has_better_path() {
+                let frames = self.recovery.frames_in_flight();
+                self.on_lost_frames(Space::Data, &frames);
             }
         }
         if let Err(error) = self.handle_path_timeouts(now) {
             self.fail(now, error);
         }
-        self.update_reset_tokens();
     }
 
     /// When an ACK frame should be sent on its own, if it can be.
@@ -111,7 +149,7 @@ impl Connection {
             (Some(own), Some(peer)) => own.min(peer),
             (own, peer) => own.or(peer)?,
         };
-        Some(self.active_at + timeout.max(self.pto().saturating_mul(3)))
+        Some(self.active_at + timeout.max(self.largest_pto().saturating_mul(3)))
     }
 
     fn keep_alive_deadline(&self) -> Option<Instant> {

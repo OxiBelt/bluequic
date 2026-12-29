@@ -37,6 +37,7 @@ mod extended;
 mod handshake;
 mod migration;
 mod mtu;
+mod multipath;
 mod path;
 mod paths;
 mod quic_bit;
@@ -53,6 +54,8 @@ use close::State;
 pub use error::{ConnectError, ConnectionError};
 pub(crate) use handshake::local_parameters;
 pub(crate) use mtu::MIN_MTU;
+pub(crate) use multipath::MAX_PATHS;
+use multipath::{LaneView, Multipath, PathControl};
 use path::{Addresses, Path};
 pub use paths::{OpenPathError, PathError, PathEvent, PathId, PathInfo, PathStatus};
 use quic_bit::QuicBit;
@@ -110,8 +113,9 @@ pub struct ConnectionEvent(pub(crate) ToConnection);
 #[derive(Debug)]
 pub(crate) enum ToConnection {
     Datagram(Datagram),
-    /// Connection IDs to issue to the peer.
+    /// Connection IDs to issue to the peer for a path.
     Ids {
+        path: u32,
         /// How many the connection asked for.
         requested: usize,
         ids: Vec<(ConnectionId, ResetToken)>,
@@ -154,8 +158,9 @@ impl EndpointEvent {
 
 #[derive(Debug)]
 pub(crate) enum ToEndpoint {
-    /// The connection can issue more connection IDs.
+    /// The connection can issue more connection IDs for a path.
     NeedIds {
+        path: u32,
         count: usize,
         /// Whether the peer has any that it can keep.
         has_any: bool,
@@ -164,8 +169,8 @@ pub(crate) enum ToEndpoint {
     Retired(ConnectionId),
     /// All reset tokens the peer may use now, by address (RFC 9000 §10.3.1).
     ResetTokens(Vec<(SocketAddr, ResetToken)>),
-    /// Where this connection sends to, and with which connection ID.
-    RemoteId(SocketAddr, ConnectionId),
+    /// Where this connection sends to, and with which connection IDs.
+    RemoteIds(Vec<(SocketAddr, ConnectionId)>),
     /// A server's connection has processed what it was accepted with, or
     /// never will.
     Started,
@@ -225,6 +230,8 @@ pub(crate) struct Setup {
     /// The connection ID of the client, or the one a client invents for the
     /// server.
     pub(crate) remote_id: ConnectionId,
+    /// The transport parameter `initial_max_path_id` of this endpoint.
+    pub(crate) max_path_id: Option<u32>,
 }
 
 pub(crate) enum SetupRole {
@@ -267,6 +274,9 @@ pub(crate) enum SetupRole {
 /// [`Endpoint::accept`](crate::Endpoint::accept): the timeout of a new
 /// connection is due at once. That call then takes as long as TLS needs for
 /// the server's signature, and only this connection waits for it.
+//
+// The fields from `control` to `paced_until` are those of the current path.
+// `multipath` holds the others.
 pub struct Connection {
     side: Side,
     versions: Versions,
@@ -295,39 +305,55 @@ pub struct Connection {
     peer_src_id: Option<ConnectionId>,
 
     spaces: [SpaceState; 3],
-    recovery: Recovery,
-    /// The packet number to leave out next (RFC 9000 §21.4).
-    skip_at: u64,
-    /// Packets without ack-eliciting frames since the last one with any.
-    ack_only: u32,
     /// Packets that wait for their keys.
     undecryptable: VecDeque<Undecryptable>,
     /// On a server until its handshake starts, the client's datagrams after
     /// the first one.
     waiting: Option<Vec<Datagram>>,
 
-    path: Path,
     /// The local address of the handshake.
     first_local: LocalAddress,
-    /// Another path: one that was used before, or that may be used next.
-    other: Option<Path>,
     next_generation: u64,
-    /// PATH_CHALLENGE frames to answer, and where they came from.
-    responses: VecDeque<(Addresses, [u8; 8])>,
     /// The connection ID this endpoint had in the handshake.
     handshake_id: ConnectionId,
-    /// The connection ID in the last packet that made the peer's path.
-    used_local_id: ConnectionId,
     /// Whether the server certainly knows this client's address (RFC 9002
     /// §6.2.2.1).
     is_known_to_server: bool,
+    reset_tokens: Vec<(SocketAddr, ResetToken)>,
+    /// The last [`ToEndpoint::RemoteIds`].
+    announced_ids: Vec<(SocketAddr, ConnectionId)>,
+
+    /// The path ID.
+    control: PathControl,
+    path: Path,
+    /// Another path: one that was used before, or that may be used next.
+    other: Option<Path>,
+    /// PATH_CHALLENGE frames to answer, and where they came from.
+    responses: VecDeque<(Addresses, [u8; 8])>,
+    /// The connection ID in the last packet that made the peer's path.
+    used_local_id: ConnectionId,
     local_ids: LocalIds,
     /// How many connection IDs the endpoint was asked for.
     requested_ids: usize,
     remote_ids: RemoteIds,
-    reset_tokens: Vec<(SocketAddr, ResetToken)>,
-    /// The last [`ToEndpoint::RemoteId`].
-    announced_id: Option<(SocketAddr, ConnectionId)>,
+    /// With the path, the packets of the space for application data that
+    /// arrived change too: they are in `spaces`.
+    recovery: Recovery,
+    /// The packet number to leave out next (RFC 9000 §21.4).
+    skip_at: u64,
+    /// Packets without ack-eliciting frames since the last one with any.
+    ack_only: u32,
+    /// When the pacer permits the next datagram.
+    paced_until: Option<Instant>,
+
+    /// The other paths, if both sides support several.
+    multipath: Option<Box<Multipath>>,
+    /// The `initial_max_path_id` that this endpoint sent.
+    local_max_path_id: Option<u32>,
+    /// Whether the current path may carry what does not belong to a path.
+    carries_data: bool,
+    /// Whether the application could not open a path that it wants.
+    wants_path: bool,
 
     streams: Streams,
     handshake_done_pending: bool,
@@ -343,12 +369,14 @@ pub struct Connection {
     /// after that was sent (RFC 9000 §10.1).
     active_at: Instant,
     sent_since_active: bool,
-    /// When the pacer permits the next datagram.
-    paced_until: Option<Instant>,
     events: VecDeque<Event>,
     endpoint_events: VecDeque<ToEndpoint>,
     #[cfg(feature = "ack-frequency")]
     ack_frequency: crate::ack_frequency::AckFrequencyState,
+    /// The generation of the path in use when the peer was last asked for
+    /// something, to notice when other addresses take its place.
+    #[cfg(feature = "ack-frequency")]
+    acks_generation: u64,
     #[cfg(feature = "receive-timestamps")]
     receive_timestamps: crate::receive_timestamps::TimestampReader,
     /// The time from which the timestamps for the peer count.
@@ -423,8 +451,15 @@ impl Connection {
             local: setup.local,
         };
         let datagrams = Datagrams::new(config.datagram_send_buffer, config.datagram_receive_buffer);
+        let mut control = PathControl::new(0);
+        control.is_open = true;
         let mut connection = Self {
             side,
+            control,
+            multipath: None,
+            local_max_path_id: setup.max_path_id,
+            carries_data: true,
+            wants_path: false,
             versions,
             quic_bit: QuicBit::default(),
             path: Path::new(&config, addresses, 0, 0, is_validated),
@@ -462,7 +497,7 @@ impl Connection {
             requested_ids: 0,
             remote_ids: RemoteIds::new(setup.remote_id, ACTIVE_ID_LIMIT),
             reset_tokens: Vec::new(),
-            announced_id: None,
+            announced_ids: Vec::new(),
             handshake_done_pending: false,
             tokens_pending: 0,
             ping_pending: false,
@@ -476,6 +511,8 @@ impl Connection {
             endpoint_events: VecDeque::new(),
             #[cfg(feature = "ack-frequency")]
             ack_frequency: Default::default(),
+            #[cfg(feature = "ack-frequency")]
+            acks_generation: 0,
             #[cfg(feature = "receive-timestamps")]
             receive_timestamps: Default::default(),
             #[cfg(feature = "receive-timestamps")]
@@ -501,28 +538,20 @@ impl Connection {
                 self.start_handshake(now);
                 self.on_datagram(now, datagram);
             }
-            ToConnection::Ids { requested, ids } => {
-                self.requested_ids = self.requested_ids.saturating_sub(requested);
-                self.local_ids.issue(&ids);
-            }
-            ToConnection::RenewIds => {
-                self.local_ids.renew();
-                self.request_ids();
-            }
+            ToConnection::Ids {
+                path,
+                requested,
+                ids,
+            } => self.on_new_ids(path, requested, &ids),
+            ToConnection::RenewIds => self.renew_ids(),
             ToConnection::Reset => self.on_reset(now),
             ToConnection::PacketTooBig {
                 remote,
                 limit,
                 fingerprint,
-            } => {
-                let path = &mut self.path;
-                if path.addresses.remote == remote
-                    && let Some(size) = self.recovery.find_size(&fingerprint, &path.state)
-                {
-                    path.on_packet_too_big(now, size, limit);
-                }
-            }
+            } => self.on_packet_too_big(now, remote, limit, &fingerprint),
         }
+        self.check_wanted_path();
         self.update_reset_tokens();
     }
 
@@ -589,7 +618,7 @@ impl Connection {
         if self.uses_extended_key_update() {
             return self.start_exchange(now).unwrap_or(false);
         }
-        let pto = self.pto();
+        let pto = self.largest_pto();
         self.protection.update_keys(now, pto)
     }
 
@@ -607,9 +636,8 @@ impl Connection {
         if self.config.mtu_discovery.is_some() {
             Arc::make_mut(&mut self.config).mtu_discovery = None;
         }
-        self.path.disable_mtu_discovery();
-        if let Some(other) = &mut self.other {
-            other.disable_mtu_discovery();
+        for path in self.all_paths_mut() {
+            path.disable_mtu_discovery();
         }
     }
 
@@ -628,8 +656,8 @@ impl Connection {
             let addresses = &path.addresses;
             addresses.remote == transmit.destination && addresses.local.socket == transmit.socket
         };
-        let mut paths = core::iter::once(&mut self.path).chain(&mut self.other);
-        if let Some(path) = paths.find(is_to) {
+        // More than one path may go there: the interface is the same.
+        for path in self.all_paths_mut().filter(is_to) {
             path.on_too_large(u16::try_from(size).unwrap_or(u16::MAX));
         }
     }
@@ -783,18 +811,6 @@ impl Connection {
         Ok(u64::from_ne_bytes(bytes))
     }
 
-    /// Asks the endpoint for the connection IDs that the peer has room for.
-    fn request_ids(&mut self) {
-        let wanted = self.local_ids.wanted().saturating_sub(self.requested_ids);
-        if wanted > 0 {
-            self.requested_ids += wanted;
-            self.endpoint_events.push_back(ToEndpoint::NeedIds {
-                count: wanted,
-                has_any: self.local_ids.has_current(),
-            });
-        }
-    }
-
     /// The longest time by which the peer delays acknowledgments.
     fn peer_max_ack_delay(&self) -> Duration {
         let declared = Duration::from_millis(self.peer.max_ack_delay);
@@ -812,17 +828,21 @@ impl Connection {
     /// Whether the connection cannot send: the anti-amplification limit does
     /// not permit it, or the peer left no connection ID to use.
     fn is_blocked(&self) -> bool {
-        if self.remote_ids.get(self.path.remote_id).is_none() {
+        self.is_view_blocked(&self.view())
+    }
+
+    fn is_view_blocked(&self, view: &LaneView<'_>) -> bool {
+        if view.remote_ids.get(view.path.remote_id).is_none() {
             return true;
         }
-        match self.path.datagram_limit() {
+        match view.path.datagram_limit() {
             None => true,
             // Packets of the handshake need a full datagram.
             Some(limit) => limit < usize::from(MIN_MTU) && !self.is_complete,
         }
     }
 
-    fn timer_context(&self) -> TimerContext {
+    fn timer_context(&self, view: &LaneView<'_>) -> TimerContext {
         let may_be_unknown =
             self.side.is_client() && !self.is_known_to_server && !self.is_confirmed;
         let space = if self.protection.can_seal(EncryptionLevel::Handshake) {
@@ -839,7 +859,7 @@ impl Connection {
             (self.reordering_delay(), self.max_packet_threshold());
         TimerContext {
             handshake_confirmed: self.is_confirmed,
-            is_blocked: self.is_blocked(),
+            is_blocked: self.is_view_blocked(view),
             unblock: may_be_unknown.then_some(space),
             stalled: [
                 self.has_data(EncryptionLevel::Initial),

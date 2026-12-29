@@ -7,6 +7,7 @@ use crate::codec::VarInt;
 use crate::crypto::EncryptionLevel;
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::Frame;
+use crate::recovery::Space;
 use crate::time::Instant;
 
 /// Longer reasons are cut.
@@ -89,8 +90,8 @@ impl Connection {
     }
 
     fn start_closing(&mut self, now: Instant, reason: Reason) {
-        if self.side.is_client() && self.recovery.next_number(crate::recovery::Space::Initial) == 0
-        {
+        let is_first = self.control.id == 0;
+        if self.side.is_client() && is_first && self.recovery.next_number(Space::Initial) == 0 {
             // The server does not know of the connection.
             self.drain();
             return;
@@ -100,7 +101,7 @@ impl Connection {
             reason,
             is_pending: true,
             received: 0,
-            until: now + self.pto().saturating_mul(3),
+            until: now + self.largest_pto().saturating_mul(3),
         };
     }
 
@@ -123,7 +124,7 @@ impl Connection {
         let until = match self.state {
             State::Active => {
                 self.events.push_back(Event::Lost(error));
-                now + self.pto().saturating_mul(3)
+                now + self.largest_pto().saturating_mul(3)
             }
             State::Closing { until, .. } => until,
             State::Draining { .. } | State::Drained => return,

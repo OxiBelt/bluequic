@@ -7,8 +7,9 @@ use core::fmt;
 use super::{ConnectionHandle, Endpoint};
 use crate::cid::{ConnectionId, MAX_CID_LEN, ResetToken};
 use crate::cid_generator::ConnectionIdGenerator;
-use crate::connection::{ConnectionEvent, ToConnection};
-use crate::crypto::CryptoError;
+use crate::config::TransportConfig;
+use crate::connection::{ConnectionEvent, MAX_PATHS, ToConnection};
+use crate::crypto::{CryptoError, InitialCrypto};
 
 /// How often a generator may repeat connection IDs that are in use.
 const MAX_ATTEMPTS: usize = 256;
@@ -78,16 +79,35 @@ impl Endpoint {
             .then_some(ConnectionEvent(ToConnection::RenewIds))
     }
 
+    /// How many connection IDs lead to connections, for tests.
+    #[cfg(all(test, feature = "testing"))]
+    pub(crate) fn issued_ids(&self) -> usize {
+        self.ids.len()
+    }
+
     /// Whether connections get connection IDs beyond the first.
     pub(super) fn has_spare_ids(&self) -> bool {
         (self.generator.as_ref()).is_none_or(|generator| generator.has_spares())
     }
 
-    /// Issues connection IDs to a connection that asked for `requested`.
-    /// `has_any` is false if the peer is to retire all of those it has.
+    /// The `initial_max_path_id` of a connection, if it can have multiple
+    /// paths: each needs connection IDs of its own (RFC 10069 §2.1).
+    pub(super) fn max_path_id(
+        &self,
+        config: &TransportConfig,
+        crypto: &dyn InitialCrypto,
+    ) -> Option<u32> {
+        let has_ids = self.config.connection_id_len > 0 && self.has_spare_ids();
+        let paths = config.max_paths?.get().min(MAX_PATHS);
+        (has_ids && crypto.supports_multipath()).then_some(paths - 1)
+    }
+
+    /// Issues connection IDs for a path to a connection that asked for
+    /// `requested`. `has_any` is false if the peer is to retire all of those it has.
     pub(super) fn issue_ids(
         &mut self,
         handle: ConnectionHandle,
+        path: u32,
         requested: usize,
         has_any: bool,
     ) -> Option<ConnectionEvent> {
@@ -107,7 +127,11 @@ impl Endpoint {
             entry.ids.insert(id.0);
             ids.push(id);
         }
-        Some(ConnectionEvent(ToConnection::Ids { requested, ids }))
+        Some(ConnectionEvent(ToConnection::Ids {
+            path,
+            requested,
+            ids,
+        }))
     }
 
     /// A connection ID that is not in use, and its reset token.

@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::time::Duration;
 
+use crate::connection::PathId;
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{MAX_TIMESTAMP, Timestamps};
 use crate::time::Instant;
@@ -51,6 +52,8 @@ impl ReceiveTimestampsConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReceiveTimestamp {
+    /// The path that it went on. Each numbers its packets itself.
+    pub path: PathId,
     /// The number of the 0-RTT or 1-RTT packet.
     pub packet_number: u64,
     /// The size of the packet in bytes.
@@ -67,7 +70,7 @@ pub struct ReceiveTimestamp {
 /// have no room for them for long.
 const MAX_PENDING: usize = 256;
 /// How many timestamps wait for the application, and how many acknowledged
-/// packets for their timestamps.
+/// packets of each path for their timestamps.
 pub(crate) const MAX_STORED: usize = 1024;
 /// How much two clocks and their readers may disagree about a moment.
 const GRANULARITY: Duration = Duration::from_millis(1);
@@ -159,9 +162,9 @@ struct Anchor {
 /// What this endpoint learns from its peer.
 #[derive(Debug, Default)]
 pub(crate) struct TimestampReader {
-    /// The packets without a timestamp so far, by number, with the time of
-    /// their first acknowledgment.
-    delivered: BTreeMap<u64, (Delivered, Instant)>,
+    /// The packets of each path without a timestamp so far, by number, with
+    /// the time of their first acknowledgment.
+    delivered: BTreeMap<PathId, BTreeMap<u64, (Delivered, Instant)>>,
     anchor: Option<Anchor>,
     /// What the application did not ask for yet.
     ready: VecDeque<ReceiveTimestamp>,
@@ -173,19 +176,34 @@ impl TimestampReader {
     }
 
     /// Notes packets that were acknowledged for the first time.
-    pub(crate) fn on_delivered(&mut self, now: Instant, packets: &[Delivered]) {
+    pub(crate) fn on_delivered(&mut self, now: Instant, path: PathId, packets: &[Delivered]) {
+        if packets.is_empty() {
+            return;
+        }
+        let delivered = self.delivered.entry(path).or_default();
         for packet in packets {
-            self.delivered.insert(packet.number, (*packet, now));
-            if self.delivered.len() > MAX_STORED {
-                self.delivered.pop_first();
+            delivered.insert(packet.number, (*packet, now));
+            if delivered.len() > MAX_STORED {
+                delivered.pop_first();
             }
         }
     }
 
-    /// Processes the timestamps of a frame. The packets that it acknowledges
+    /// Forgets a path for which there are no more frames.
+    pub(crate) fn forget_path(&mut self, path: PathId) {
+        self.delivered.remove(&path);
+    }
+
+    #[cfg(all(test, feature = "testing"))]
+    pub(crate) fn knows_path(&self, path: PathId) -> bool {
+        self.delivered.contains_key(&path)
+    }
+
+    /// Processes the timestamps of a frame for a path. The packets that it acknowledges
     /// must be known by then.
     pub(crate) fn on_frame(
         &mut self,
+        path: PathId,
         timestamps: &Timestamps<'_>,
         config: &ReceiveTimestampsConfig,
     ) -> Result<(), TransportError> {
@@ -214,7 +232,9 @@ impl TimestampReader {
         for (number, received) in received.into_iter().rev() {
             // Without an entry, the packet had a timestamp before, or it is
             // older than what is stored.
-            let Some((packet, acked)) = self.delivered.remove(&number) else {
+            let delivered = self.delivered.get_mut(&path);
+            let delivered = delivered.and_then(|packets| packets.remove(&number));
+            let Some((packet, acked)) = delivered else {
                 continue;
             };
             if !self.is_plausible(received, packet.sent, acked, exponent) {
@@ -224,6 +244,7 @@ impl TimestampReader {
                 self.ready.pop_front();
             }
             self.ready.push_back(ReceiveTimestamp {
+                path,
                 packet_number: number,
                 size: packet.size,
                 sent: packet.sent,

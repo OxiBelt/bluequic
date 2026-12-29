@@ -133,7 +133,15 @@ fn error_for(client: ClientConfig, times: &[(u64, u64)]) -> Option<Code> {
     let mut network = Network::connected(server_config(), client);
     let mut payload = Vec::new();
     let ranges = core::iter::once(0..=0);
-    write_ack_with_timestamps(&mut payload, 1000, ranges, 0, None, times.iter().copied());
+    write_ack_with_timestamps(
+        &mut payload,
+        None,
+        1000,
+        ranges,
+        0,
+        None,
+        times.iter().copied(),
+    );
     if times.is_empty() {
         payload = vec![0x83, 0x17, 0x83, 0x07, 0, 0, 0, 0, 0];
     }

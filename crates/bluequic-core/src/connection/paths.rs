@@ -1,10 +1,12 @@
 //! The paths of a connection as the application sees them (RFC 10069).
 
+use alloc::vec::Vec;
 use core::fmt;
 use core::net::SocketAddr;
 use core::time::Duration;
 
 use super::Connection;
+use super::path::{Addresses, Path};
 use crate::datagram::{LocalAddress, SocketId};
 use crate::error::TransportErrorCode;
 use crate::time::Instant;
@@ -133,8 +135,8 @@ impl core::error::Error for OpenPathError {}
 pub enum PathError {
     /// There is no such path, or it is abandoned.
     Unknown,
-    /// Without its last path a connection cannot go on. To end it, there is
-    /// [`Connection::close`].
+    /// Without its last path that works a connection cannot go on. To end it,
+    /// there is [`Connection::close`].
     Last,
     /// The connection does not support multiple paths.
     NotNegotiated,
@@ -144,7 +146,7 @@ impl fmt::Display for PathError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Unknown => "there is no such path",
-            Self::Last => "the connection has no other path",
+            Self::Last => "the connection has no other path that works",
             Self::NotNegotiated => "the connection does not support multiple paths",
         })
     }
@@ -187,30 +189,67 @@ impl Connection {
     /// Whether the connection can have several paths at a time: both sides
     /// support that, which is known once the handshake is complete.
     pub fn is_multipath(&self) -> bool {
-        false
+        self.multipath.is_some()
     }
 
     /// Opens another path from a socket to the server, whose address may be
     /// the one in use. [`PathEvent::Opened`] follows if it works, and
-    /// [`PathEvent::Closed`] if it does not.
+    /// [`PathEvent::Closed`] if it does not. Until then it carries no data,
+    /// unless there is no other path.
     ///
-    /// The path may be one that differs in the local address only. The peer
-    /// must see it at another address, or it takes the path for the other one.
+    /// The path may be one that differs in the local address only. The local IP
+    /// address is for telling paths apart; the system chooses the one that
+    /// packets have, as for all packets of a client.
     pub fn open_path(
         &mut self,
-        _now: Instant,
-        _local: LocalAddress,
-        _remote: SocketAddr,
+        now: Instant,
+        local: LocalAddress,
+        remote: SocketAddr,
     ) -> Result<PathId, OpenPathError> {
         if self.is_closed() {
-            Err(OpenPathError::Closed)
-        } else if self.side.is_server() {
-            Err(OpenPathError::ServerSide)
-        } else if !self.is_confirmed && self.config.max_paths.is_some() {
-            Err(OpenPathError::NotConfirmed)
-        } else {
-            Err(OpenPathError::NotNegotiated)
+            return Err(OpenPathError::Closed);
         }
+        if self.side.is_server() {
+            return Err(OpenPathError::ServerSide);
+        }
+        if !self.is_confirmed && self.local_max_path_id.is_some() {
+            self.want_path();
+            return Err(OpenPathError::NotConfirmed);
+        }
+        if !self.is_multipath() {
+            return Err(OpenPathError::NotNegotiated);
+        }
+        if remote.port() == 0 || remote.ip().is_unspecified() || remote.ip().is_multicast() {
+            return Err(OpenPathError::InvalidAddress);
+        }
+        if !self.may_open_to(remote) {
+            return Err(OpenPathError::Forbidden);
+        }
+        let addresses = Addresses { remote, local };
+        let is_same = |path: &Path| path.addresses.matches(&addresses);
+        let mut open = self.open_views();
+        if open.any(|view| is_same(view.path) || view.other.is_some_and(is_same)) {
+            return Err(OpenPathError::InUse);
+        }
+        drop(open);
+        let id = match self.next_path_id() {
+            Ok(id) => id,
+            Err(lacks_ids) => {
+                self.want_path();
+                return Err(if lacks_ids {
+                    OpenPathError::NoConnectionIds
+                } else {
+                    OpenPathError::TooMany
+                });
+            }
+        };
+        self.wants_path = false;
+        if let Err(error) = self.start_path(now, id, addresses) {
+            self.fail(now, error);
+            return Err(OpenPathError::Closed);
+        }
+        self.update_reset_tokens();
+        Ok(PathId(id))
     }
 
     /// Stops using a path and tells the peer why. What was lost there goes to
@@ -220,46 +259,74 @@ impl Connection {
     /// [`TransportErrorCode::APPLICATION_ABANDON_PATH`] and those after it.
     pub fn abandon_path(
         &mut self,
-        _now: Instant,
+        now: Instant,
         id: PathId,
-        _error_code: TransportErrorCode,
+        error_code: TransportErrorCode,
     ) -> Result<(), PathError> {
-        Err(if id == PathId::INITIAL {
-            PathError::Last
-        } else {
-            PathError::Unknown
-        })
+        self.check_open(id)?;
+        if !self.can_do_without(id.0) {
+            return Err(PathError::Last);
+        }
+        self.close_path(now, id.0, error_code, false);
+        self.select_first();
+        self.end_paths(now);
+        self.update_reset_tokens();
+        Ok(())
     }
 
     /// Tells the peer how willing this endpoint is to have a path used, and
     /// chooses the paths for its own data accordingly.
-    pub fn set_path_status(&mut self, id: PathId, _status: PathStatus) -> Result<(), PathError> {
-        Err(if id == PathId::INITIAL {
-            PathError::NotNegotiated
+    ///
+    /// If either side prefers not to have a path used, it carries data only
+    /// while no other path works.
+    pub fn set_path_status(&mut self, id: PathId, status: PathStatus) -> Result<(), PathError> {
+        self.check_open(id)?;
+        if !self.is_multipath() {
+            return Err(PathError::NotNegotiated);
+        }
+        self.with_path(id.0, |path| path.control.set_status(status));
+        Ok(())
+    }
+
+    /// Whether there is a path with this ID that is not abandoned.
+    fn check_open(&self, id: PathId) -> Result<(), PathError> {
+        let is_open = self.open_views().any(|view| view.control.id == id.0);
+        if is_open && !self.is_closed() {
+            Ok(())
         } else {
-            PathError::Unknown
-        })
+            Err(PathError::Unknown)
+        }
     }
 
     /// The paths of the connection, by ascending ID. A socket is in use while
     /// any of them has it as [`PathInfo::local`].
     pub fn paths(&self) -> impl Iterator<Item = PathInfo> + '_ {
-        core::iter::once(PathInfo {
-            id: PathId::INITIAL,
-            remote: self.path.addresses.remote,
-            local: self.path.addresses.local,
-            is_validated: self.path.is_validated,
-            is_closing: false,
-            status: PathStatus::Available,
-            peer_status: PathStatus::Available,
-            rtt: self.path.state.rtt.smoothed(),
-            max_datagram_size: self.path.mtu.current(),
-        })
+        let mut paths: Vec<_> = self
+            .views()
+            .map(|view| PathInfo {
+                id: PathId(view.control.id),
+                remote: view.path.addresses.remote,
+                local: view.path.addresses.local,
+                is_validated: view.path.is_validated && view.control.is_open,
+                is_closing: view.control.is_closing(),
+                status: view.control.status,
+                peer_status: view.control.peer_status,
+                rtt: view.path.state.rtt.smoothed(),
+                max_datagram_size: view.path.mtu.current(),
+            })
+            .collect();
+        paths.sort_unstable_by_key(|path| path.id);
+        paths.into_iter()
     }
 
     /// Has a client go on with a path from another local address, as
     /// [`Self::change_local_address`] does for the path with the lowest ID.
     pub fn move_path(&mut self, now: Instant, id: PathId, socket: SocketId) -> bool {
-        id == PathId::INITIAL && self.change_local_address(now, socket)
+        if self.check_open(id).is_err() {
+            return false;
+        }
+        let has_moved = self.with_path(id.0, |path| path.change_local_address(now, socket));
+        self.update_reset_tokens();
+        has_moved.unwrap_or(false)
     }
 }

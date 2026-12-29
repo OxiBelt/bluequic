@@ -26,9 +26,9 @@ fn remote(limit: usize) -> RemoteIds {
 /// The sequence numbers of the RETIRE_CONNECTION_ID frames to send.
 fn retired(ids: &mut RemoteIds) -> Vec<u64> {
     let mut sent = Vec::new();
-    ids.write_frames(&mut Vec::new(), 1000, &mut sent);
+    ids.write_frames(&mut Vec::new(), 1000, None, &mut sent);
     let sequence = |frame: &SentFrame| match frame {
-        SentFrame::RetireConnectionId { sequence } => *sequence,
+        SentFrame::RetireConnectionId { sequence, .. } => *sequence,
         _ => u64::MAX,
     };
     sent.iter().map(sequence).collect()
@@ -53,8 +53,8 @@ fn issues_up_to_the_limit_and_replaces_retired_ones() {
     assert_eq!(code(ids.on_retire(1, &cid(0))), VIOLATION);
 
     let mut sent = Vec::new();
-    ids.write_frames(&mut Vec::new(), 1000, &mut sent);
-    let frame = |sequence| SentFrame::NewConnectionId { sequence };
+    ids.write_frames(&mut Vec::new(), 1000, None, &mut sent);
+    let frame = |sequence| SentFrame::NewConnectionId { path: 0, sequence };
     assert_eq!(sent, [frame(1), frame(2)]);
 
     assert_eq!(ids.on_retire(1, &cid(0)), Ok(Some(cid(1))));
