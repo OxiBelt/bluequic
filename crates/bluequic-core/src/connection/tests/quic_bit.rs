@@ -139,3 +139,31 @@ fn refusals_have_the_bit() {
     endpoint.refuse(incoming, &mut out).unwrap();
     assert_eq!(out[0] & FIXED_BIT, FIXED_BIT);
 }
+
+/// §3.1: a server that has only a part of the client's first message does not
+/// know its parameters.
+#[test]
+fn a_server_waits_for_the_parameters() {
+    let names: Vec<_> = (0..60)
+        .map(|i| alloc::format!("protocol-{i:030}"))
+        .collect();
+    let mut client = client_config();
+    client.crypto = Arc::new(TestCrypto::new(30).with_alpn_protocols(&names));
+    let mut network = Network::new(server_config());
+    network.connect(client);
+    let (mut counts, mut number) = (Count::default(), 0);
+    // Only the first datagram arrives.
+    network.run_with(Duration::from_secs(4), &mut |packet| {
+        if packet.from == address(SERVER) {
+            count(&packet.data, &mut counts);
+            return false;
+        }
+        number += 1;
+        number == 1
+    });
+    assert_eq!(
+        network.server.conn().session().peer_transport_parameters(),
+        None
+    );
+    assert!(counts.set > 0 && counts.clear == 0, "{counts:?}");
+}
