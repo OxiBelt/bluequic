@@ -284,6 +284,15 @@ async fn a_socket_does_not_report_icmp_messages() {
         setsockopt(&asking, sockopt::Ipv4RecvErr, &true).unwrap();
         let socket = UdpSocket::from_std(asking).unwrap();
         assert!(!getsockopt(&socket.io, sockopt::Ipv4RecvErr).unwrap());
+
+        if bind_v6(Ipv6Addr::UNSPECIFIED).is_some() {
+            let asking = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+            setsockopt(&asking, sockopt::Ipv4RecvErr, &true).unwrap();
+            setsockopt(&asking, sockopt::Ipv6RecvErr, &true).unwrap();
+            let socket = UdpSocket::from_std(asking).unwrap();
+            assert!(!getsockopt(&socket.io, sockopt::Ipv4RecvErr).unwrap());
+            assert!(!getsockopt(&socket.io, sockopt::Ipv6RecvErr).unwrap());
+        }
     }
 }
 

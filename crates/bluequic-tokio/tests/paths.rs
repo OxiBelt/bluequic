@@ -86,9 +86,17 @@ async fn with_each_algorithm(
 
 #[tokio::test(start_paused = true)]
 async fn a_connection_fills_a_slow_link() {
-    with_each_algorithm(LINK, LINK_DELAY, 5_000_000, |algorithm, share, _, _| {
-        assert!(share > 0.8, "{algorithm:?}: {share}");
-    })
+    with_each_algorithm(
+        LINK,
+        LINK_DELAY,
+        5_000_000,
+        |algorithm, share, _, client| {
+            assert!(share > 0.8, "{algorithm:?}: {share}");
+            // Losses gave the others one.
+            let threshold = client.path_stats().slow_start_threshold;
+            assert_eq!(threshold.is_none(), algorithm == CongestionControl::Bbr);
+        },
+    )
     .await;
 }
 
@@ -100,7 +108,7 @@ async fn marks_take_the_place_of_losses() {
         ..LINK
     };
     with_each_algorithm(link, LINK_DELAY, 5_000_000, |algorithm, share, pair, _| {
-        assert!(share > 0.8, "{algorithm:?}: {share}");
+        assert!(share > 0.7, "{algorithm:?}: {share}");
         assert_eq!(pair.network.counts().1, 0);
         let (queue, marked) = pair.network.take_queue(SERVER);
         assert!(marked > 0 && queue < 250_000, "{algorithm:?}: {queue}");

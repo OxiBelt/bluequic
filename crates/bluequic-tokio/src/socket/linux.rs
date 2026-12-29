@@ -35,6 +35,9 @@ pub(super) struct State {
     /// still refuse it for a network device without checksum offload.
     gso: AtomicBool,
     may_fragment: bool,
+    /// Whether `EMSGSIZE` tells the limit of the network device, and not what
+    /// an ICMP message says.
+    knows_device_limit: bool,
     classes: Classes,
 }
 
@@ -90,9 +93,9 @@ impl State {
         }
         // With it, an ICMP message that anyone can forge would make a send fail
         // as if the network device had refused the size.
-        tolerate(setsockopt(io, sockopt::Ipv4RecvErr, &false))?;
+        let mut reports_icmp = setsockopt(io, sockopt::Ipv4RecvErr, &false).is_err();
         if ipv6 {
-            setsockopt(io, sockopt::Ipv6RecvErr, &false)?;
+            reports_icmp |= setsockopt(io, sockopt::Ipv6RecvErr, &false).is_err();
         }
         // What came before.
         let _ = io.take_error();
@@ -102,6 +105,7 @@ impl State {
         Ok(Self {
             gso: AtomicBool::new(gso),
             may_fragment: fragment,
+            knows_device_limit: !fragment && !reports_icmp,
             classes: Classes::of(io, ipv6),
         })
     }
@@ -137,11 +141,11 @@ impl State {
                 match send(batch, Some(size)) {
                     Ok(()) => continue,
                     Err(Errno::EIO | Errno::EINVAL) => offload_failed = true,
-                    Err(err) => return Err(send_error(err)),
+                    Err(err) => return Err(self.send_error(err)),
                 }
             }
             for datagram in batch.chunks(segment) {
-                send(datagram, None).map_err(send_error)?;
+                send(datagram, None).map_err(|err| self.send_error(err))?;
             }
             if offload_failed {
                 // The same datagrams went out one by one, so the offload was
@@ -150,6 +154,17 @@ impl State {
             }
         }
         Ok(())
+    }
+
+    /// With the Don't Fragment bit set and the path MTU of the kernel ignored,
+    /// only the network device limits the size. The kernel passes on ICMP
+    /// messages only to sockets that are connected or have asked for them,
+    /// which [`super::UdpSocket::new`] and [`State::new`] rule out.
+    fn send_error(&self, err: Errno) -> io::Error {
+        match err {
+            Errno::EMSGSIZE if self.knows_device_limit => DatagramTooLarge.into(),
+            err => err.into(),
+        }
     }
 
     /// `None` for a datagram that cannot be used.
@@ -216,17 +231,6 @@ impl State {
 
     pub(super) fn may_fragment(&self) -> bool {
         self.may_fragment
-    }
-}
-
-/// With the Don't Fragment bit set and the path MTU of the kernel ignored, only
-/// the network device limits the size. The kernel passes on ICMP messages only
-/// to sockets that are connected or have asked for them, which [`State::new`]
-/// and [`super::UdpSocket::new`] rule out.
-fn send_error(err: Errno) -> io::Error {
-    match err {
-        Errno::EMSGSIZE => DatagramTooLarge.into(),
-        err => err.into(),
     }
 }
 
@@ -306,6 +310,7 @@ mod tests {
         State {
             gso: AtomicBool::new(true),
             may_fragment: false,
+            knows_device_limit: true,
             classes: Classes::default(),
         }
     }
@@ -386,6 +391,13 @@ mod tests {
         }
         assert_eq!(state.max_segments(), MAX_SEGMENTS);
         let (result, _) = attempts(&state, 25, 10, |_| Err(Errno::ENOBUFS));
+        assert!(!DatagramTooLarge::is(&result.unwrap_err()));
+        // An ICMP message could be the reason.
+        let state = State {
+            knows_device_limit: false,
+            ..state
+        };
+        let (result, _) = attempts(&state, 25, 10, |_| Err(Errno::EMSGSIZE));
         assert!(!DatagramTooLarge::is(&result.unwrap_err()));
     }
 

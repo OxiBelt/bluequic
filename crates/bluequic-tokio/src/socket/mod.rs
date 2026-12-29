@@ -154,7 +154,8 @@ impl UdpSocket {
     /// Takes over a bound, unconnected socket, for options that
     /// [`bind`](Self::bind) does not set (a dual-stack socket, buffer sizes, a
     /// DSCP). On Linux, datagrams carry the DSCP that the socket has now; the
-    /// ECN field next to it is the transport's.
+    /// ECN field next to it is the transport's. `IP_RECVERR` and
+    /// `IPV6_RECVERR` are turned off.
     ///
     /// Fails outside a Tokio runtime with I/O enabled.
     pub fn from_std(socket: std::net::UdpSocket) -> io::Result<Self> {
