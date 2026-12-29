@@ -152,3 +152,62 @@ fn handles_work_outside_a_runtime() {
     client.unwrap().close(VarInt::from_u32(4), b"");
     runtime.block_on(server.unwrap().closed());
 }
+
+/// The task of the server gets no time to run while datagrams arrive, and
+/// still tells when they did.
+#[cfg(all(target_os = "linux", feature = "receive-timestamps"))]
+#[test]
+fn the_kernel_tells_when_packets_arrived() {
+    use bluequic_tokio::bluequic::{ReceiveTimestampsConfig, TransportConfig};
+    use std::sync::Arc;
+
+    let runtime = || {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.enable_all().build().unwrap()
+    };
+    let (serving, connecting) = (runtime(), runtime());
+    let server = Endpoint::builder(endpoint_config(2)).server(server_config());
+    let server = serving.block_on(async { server.bind(LOCALHOST).unwrap() });
+    let addr = server.local_addr().unwrap();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let serving = std::thread::spawn(move || {
+        let incoming = serving.block_on(server.accept()).unwrap();
+        let accepting = incoming.accept().unwrap();
+        let _connection = serving.block_on(accepting).unwrap();
+        // Runs for a moment every 50 ms only.
+        while stopped.try_recv().is_err() {
+            serving.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    connecting.block_on(async {
+        let client = Endpoint::builder(endpoint_config(1));
+        let client = client.bind(LOCALHOST).unwrap();
+        let mut transport = TransportConfig::default();
+        transport.receive_timestamps = Some(ReceiveTimestampsConfig::default());
+        let mut config = client_config();
+        config.transport = Arc::new(transport);
+        let connection = client.connect(config, addr, "localhost").unwrap();
+        let connection = connection.await.unwrap();
+        let mut stream = connection.open_uni().await.unwrap();
+        for _ in 0..60 {
+            stream.write_all(b"data").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let told = timeout(Duration::from_secs(10), connection.receive_timestamps());
+        let told = told.await.unwrap().unwrap();
+        assert!(told.len() > 30, "{}", told.len());
+        // On their way for no time, though read up to 50 ms later.
+        let offsets = told.iter().map(|packet| {
+            packet.received.as_micros() as i128 - packet.sent.since_origin().as_micros() as i128
+        });
+        let mut offsets: Vec<_> = offsets.collect();
+        offsets.sort_unstable();
+        // A busy host delays some.
+        let (low, high) = (offsets[offsets.len() / 10], offsets[offsets.len() * 9 / 10]);
+        assert!(high - low < 10_000, "{offsets:?}");
+    });
+    stop.send(()).unwrap();
+    serving.join().unwrap();
+}

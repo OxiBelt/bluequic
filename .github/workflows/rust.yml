@@ -50,6 +50,8 @@ jobs:
           cargo clippy -p bluequic-tokio --all-targets --features tls --locked -- -D warnings
           cargo clippy -p bluequic-tokio --all-targets --features extended-key-update --locked -- -D warnings
           cargo clippy -p bluequic-tokio --all-targets --features extended-key-update,tls --locked -- -D warnings
+          cargo clippy -p bluequic-tokio --all-targets --features ack-frequency --locked -- -D warnings
+          cargo clippy -p bluequic-tokio --all-targets --features receive-timestamps --locked -- -D warnings
           cargo clippy -p bluequic-core --all-targets --no-default-features --locked -- -D warnings
           cargo clippy -p bluequic-core --all-targets --features testing --locked -- -D warnings
           cargo clippy -p bluequic-core --all-targets --features extended-key-update --locked -- -D warnings

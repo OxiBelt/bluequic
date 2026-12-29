@@ -3,10 +3,11 @@
 //! [`DatagramSocket`] is what an endpoint needs from its transport, and
 //! [`UdpSocket`] implements it for a Tokio UDP socket. On Linux it reads
 //! and writes the ECN field (RFC 9000 §13.4) and the local address of each
-//! datagram, reads when it arrived, sets the Don't Fragment bit (RFC 9000 §14)
-//! and uses segmentation offload in both directions. On other systems it moves
-//! payloads and addresses only: received datagrams then report no ECN field, no
-//! local address and no time, and [`DatagramSocket::may_fragment`] tells the
+//! datagram, sets the Don't Fragment bit (RFC 9000 §14) and uses segmentation
+//! offload in both directions. With the feature `receive-timestamps`, it also
+//! reads when each datagram arrived. On other systems it moves payloads and
+//! addresses only: received datagrams then report no ECN field, no local
+//! address and no time, and [`DatagramSocket::may_fragment`] tells the
 //! transport not to probe for a larger path MTU.
 
 use std::fmt;
@@ -44,9 +45,10 @@ pub struct Received {
     pub local_ip: Option<IpAddr>,
     /// The ECN codepoint of the datagrams, where the system reports it.
     pub ecn: Option<EcnCodepoint>,
-    /// How long ago the datagrams arrived, where the system reports it: the
-    /// time they waited for this receive. Those of a batch arrived together,
-    /// as far as the system tells.
+    /// How long the datagrams waited in the system before this receive, where
+    /// that is known. Those of a batch arrived together, as far as the system
+    /// tells. [`UdpSocket`] reports it on Linux with the feature
+    /// `receive-timestamps`, which alone makes use of it.
     pub waited: Option<Duration>,
     /// The number of bytes received, at least one.
     pub len: usize,

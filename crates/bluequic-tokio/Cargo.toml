@@ -20,6 +20,13 @@ extended-key-update = [
   "bluequic-core/extended-key-update",
   "bluequic-tls?/extended-key-update",
 ]
+# Extensions that are still Internet-Drafts, as in `bluequic-core`.
+#
+# Ask peers for fewer acknowledgments, and do so for them.
+ack-frequency = ["bluequic-core/ack-frequency"]
+# Ask peers when packets arrived, and tell them, with the kernel's receive
+# timestamps on Linux.
+receive-timestamps = ["bluequic-core/receive-timestamps"]
 
 [dependencies]
 bluequic-core = { workspace = true, features = ["std"] }
@@ -54,6 +61,10 @@ required-features = ["extended-key-update"]
 [[test]]
 name = "tls_extended_key_update"
 required-features = ["extended-key-update", "tls"]
+
+[[test]]
+name = "ack_extensions"
+required-features = ["ack-frequency", "receive-timestamps"]
 
 [[test]]
 name = "revocation"

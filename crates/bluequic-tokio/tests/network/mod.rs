@@ -32,6 +32,8 @@ pub(crate) struct Conditions {
     pub(crate) delay: Duration,
     /// Up to this much on top of `delay`, which reorders.
     pub(crate) jitter: Duration,
+    /// Datagrams wait this long in the socket after they arrived.
+    pub(crate) held: Duration,
     /// Larger datagrams disappear.
     pub(crate) mtu: usize,
     /// Sockets refuse larger datagrams, as the network device of a host does.
@@ -95,6 +97,7 @@ impl Default for Conditions {
             busy: 0,
             delay: Duration::from_millis(10),
             jitter: Duration::ZERO,
+            held: Duration::ZERO,
             mtu: 1_500,
             device_mtu: usize::MAX,
             bottleneck: None,
@@ -121,6 +124,7 @@ struct State {
     links: HashMap<SocketAddr, Link>,
     delivered: usize,
     lost: usize,
+    sent: HashMap<SocketAddr, usize>,
 }
 
 impl State {
@@ -138,6 +142,7 @@ impl State {
 
     fn carry(&mut self, from: SocketAddr, transmit: &Transmit, data: &[u8]) {
         let conditions = self.conditions;
+        *self.sent.entry(from).or_default() += 1;
         if data.len() > conditions.mtu || self.chance(conditions.loss) {
             self.lost += 1;
             return;
@@ -195,6 +200,7 @@ impl Network {
             links: HashMap::new(),
             delivered: 0,
             lost: 0,
+            sent: HashMap::new(),
         })))
     }
 
@@ -219,6 +225,12 @@ impl Network {
                 std::mem::take(&mut link.marked),
             )
         })
+    }
+
+    /// How many datagrams came from this address so far.
+    pub(crate) fn sent_by(&self, addr: SocketAddr) -> usize {
+        let state = self.0.lock().unwrap();
+        state.sent.get(&addr).copied().unwrap_or_default()
     }
 
     /// Whether the socket that was created for this address still exists.
@@ -330,8 +342,9 @@ impl DatagramSocket for Socket {
                 return Poll::Pending;
             };
             let due = next.get().due;
-            if due > Instant::now() {
-                receiving.timer.set(sleep_until(due));
+            let read = due + self.network.0.lock().unwrap().conditions.held;
+            if read > Instant::now() {
+                receiving.timer.set(sleep_until(read));
                 std::task::ready!(receiving.timer.as_mut().poll(cx));
                 continue;
             }
@@ -345,7 +358,7 @@ impl DatagramSocket for Socket {
                 remote: datagram.from,
                 local_ip: Some(self.addr.lock().unwrap().ip()),
                 ecn: datagram.ecn,
-                waited: None,
+                waited: Some(due.elapsed()),
                 len,
                 stride: len,
             }));

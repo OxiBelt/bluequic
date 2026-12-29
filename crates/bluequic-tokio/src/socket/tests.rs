@@ -135,8 +135,8 @@ async fn sends_from_the_chosen_local_address() {
     assert_eq!(recv(&b).await.0.remote.ip(), source);
 }
 
-/// Receives a datagram that waited for at least `wait`.
-#[cfg(target_os = "linux")]
+/// Receives a datagram that waited, and checks for how long.
+#[cfg(all(target_os = "linux", feature = "receive-timestamps"))]
 async fn exchange_late(from: &UdpSocket, to: &UdpSocket, to_addr: SocketAddr) {
     let wait = Duration::from_millis(30);
     // The socket reports that it is empty first, as an endpoint's does.
@@ -150,7 +150,7 @@ async fn exchange_late(from: &UdpSocket, to: &UdpSocket, to_addr: SocketAddr) {
     assert!(waited >= wait && waited <= start.elapsed(), "{waited:?}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "receive-timestamps"))]
 #[tokio::test]
 async fn datagrams_tell_how_long_they_waited() {
     let a = UdpSocket::bind(localhost_v4()).unwrap();

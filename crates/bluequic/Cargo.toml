@@ -24,8 +24,8 @@ tls = ["dep:bluequic-tls", "bluequic-tokio?/tls"]
 tokio = ["std", "dep:bluequic-tokio"]
 
 # Extensions of QUIC that are still Internet-Drafts.
-ack-frequency = ["bluequic-core/ack-frequency"]
-receive-timestamps = ["bluequic-core/receive-timestamps"]
+ack-frequency = ["bluequic-core/ack-frequency", "bluequic-tokio?/ack-frequency"]
+receive-timestamps = ["bluequic-core/receive-timestamps", "bluequic-tokio?/receive-timestamps"]
 
 # Features of `bluequic-tokio`; they enable `tokio`.
 ocsp = ["tokio", "tls", "bluequic-tokio/ocsp"]

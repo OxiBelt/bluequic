@@ -104,7 +104,10 @@ impl State {
         let _ = io.take_error();
         // Optional: without it, datagrams arrive one at a time.
         let _ = setsockopt(io, sockopt::UdpGroSegment, &true);
-        // Optional: without it, nobody knows how long datagrams waited.
+        // Optional: without it, nobody knows how long datagrams waited. It has
+        // the kernel stamp what every socket of the host receives, so only
+        // those who use it turn it on.
+        #[cfg(feature = "receive-timestamps")]
         let _ = setsockopt(io, sockopt::ReceiveTimestampns, &true);
         let gso = getsockopt(io, sockopt::UdpGsoSegment).is_ok();
         Ok(Self {
@@ -346,6 +349,18 @@ mod tests {
             answer(size)
         });
         (result, attempts)
+    }
+
+    #[tokio::test]
+    async fn an_empty_socket_limits_how_long_datagrams_waited() {
+        let io = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let state = State::new(&io, false).unwrap();
+        let before = std::time::SystemTime::now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(state.queue.waited(before).is_some());
+        let error = state.recv(&io, &mut [0; 10]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(state.queue.waited(before), None);
     }
 
     #[test]

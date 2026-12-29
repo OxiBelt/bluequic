@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bluequic_core::{DatagramEvent, LocalAddress, SocketId};
+use bluequic_core::{DatagramEvent, Instant, LocalAddress, SocketId};
 use tokio::sync::mpsc;
 use tokio::time::{Sleep, sleep};
 
@@ -168,11 +168,15 @@ impl Receiver {
                 }
             };
             self.failures = 0;
+            // Before waiting for the lock.
+            let arrived = shared.clock.now() - received.waited.unwrap_or_default();
             let datagrams = buf.get(..received.len).unwrap_or_default();
             // Per receive, so that handles get their turn.
             let state = &mut *shared.lock();
             for datagram in datagrams.chunks(received.stride.max(1)) {
-                dispatch(shared, state, self.id, &received, datagram, response);
+                dispatch(
+                    shared, state, self.id, &received, arrived, datagram, response,
+                );
             }
         }
         Ok(true)
@@ -180,11 +184,16 @@ impl Receiver {
 }
 
 /// Hands one datagram to its connection, or answers it.
+#[cfg_attr(
+    not(feature = "receive-timestamps"),
+    allow(unused_variables, reason = "nobody asks when it `arrived`")
+)]
 fn dispatch(
     shared: &Shared,
     state: &mut State,
     socket: SocketId,
     received: &Received,
+    arrived: Instant,
     datagram: &[u8],
     response: &mut Vec<u8>,
 ) {
@@ -201,6 +210,12 @@ fn dispatch(
     );
     match event {
         Some(DatagramEvent::Connection(handle, event)) => {
+            #[cfg(feature = "receive-timestamps")]
+            let event = {
+                let mut event = event;
+                event.set_received_at(arrived);
+                event
+            };
             if let Some(link) = state.connections.get_mut(&handle) {
                 link.sockets.on_datagram(&mut state.sockets, socket);
                 // A full queue loses the datagram, as a congested network

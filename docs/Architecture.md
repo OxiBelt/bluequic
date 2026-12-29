@@ -57,8 +57,8 @@ to the facade in the change that adds it to one of those crates;
 | `key-log` | `bluequic-tls` | Session secrets for diagnostics; not for production |
 | `zlib`, `brotli`, `zstd` | `bluequic-tls` | Certificate compression with titanium-press (`bluequic::tls::compress`) |
 | `extended-key-update` | all | [Extended Key Update](#extended-key-update), for browntls configurations that ask for it |
-| `ack-frequency` | `bluequic-core` | The ACK Frequency extension: endpoints ask their peers for fewer acknowledgments |
-| `receive-timestamps` | `bluequic-core` | The Receive Timestamps extension: endpoints ask their peers when packets arrived |
+| `ack-frequency` | `bluequic-core`, `bluequic-tokio` | The ACK Frequency extension: endpoints ask their peers for fewer acknowledgments |
+| `receive-timestamps` | `bluequic-core`, `bluequic-tokio` | The Receive Timestamps extension: endpoints ask their peers when packets arrived |
 | `testing` | `bluequic-core` only | The session without security; the facade does not offer it |
 
 `tls` is a default because QUIC cannot run without a cryptographic handshake
@@ -346,6 +346,17 @@ lock that nobody holds while waiting.
   generation that the application knows and waits for a later one, so none is
   missed between two calls. The key exchange is computed in the connection's
   task or in the call of `update_keys`, under the lock of the connection.
+- **ACK Frequency** (feature `ack-frequency`). `Connection::set_ack_frequency`
+  and `request_immediate_ack` ask for acknowledgments. An endpoint offers its
+  peers no `min_ack_delay` below 1 ms, whatever the configuration says, because
+  Tokio's timers are no finer.
+- **Receive Timestamps** (feature `receive-timestamps`).
+  `Connection::receive_timestamps` waits for what the peer tells. What this side
+  tells is when the kernel got a packet (`SO_TIMESTAMPNS`), where the socket
+  reports it, and otherwise when the endpoint's task received it. The kernel
+  stamps with the time of day, so a time from before the socket was last empty
+  is not used: someone set the clock. Datagrams that the kernel coalesced have
+  one time.
 
 An endpoint follows peers that move, and has sockets of three kinds:
 
@@ -380,7 +391,7 @@ implement it. `UdpSocket` implements it for Tokio's socket.
 | ECN field (RFC 9000 §13.4) | Read and set for each datagram | Not available: received datagrams report none, sent ones are Not-ECT |
 | DSCP | What the application gave the socket before the endpoint took it (RFC 3168 §5) | Left to the system |
 | Local address of a datagram | Read and set | Not available |
-| Time a datagram waited in the socket | Read, from the system's receive timestamp; one value for a batch, and none if the time of day was set meanwhile | Not available |
+| Time a datagram waited in the socket | Read with the feature `receive-timestamps`; one value for a batch | Not available |
 | Don't Fragment (RFC 9000 §14) | Set | Not set; `may_fragment` tells the transport not to probe the path MTU |
 | Datagram larger than the network device takes | Reported as `DatagramTooLarge` | An ordinary error |
 | Segmentation offload | Both directions; sending falls back to single datagrams where the device refuses it | None |
@@ -439,7 +450,7 @@ contradiction.
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |
-| Receive Timestamps (draft-ietf-quic-receive-ts-04) | Implemented; tested on a simulated network between bluequic endpoints only |
+| Receive Timestamps (draft-ietf-quic-receive-ts-04) | Implemented; tested on a simulated network, and with the kernel's times on loopback, between bluequic endpoints only |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |
 | Congestion control and datagram size with Tokio's timers and sockets | Implemented; tested on a simulated network, and by hand between Linux network namespaces with a small MTU and a slow link |
