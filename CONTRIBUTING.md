@@ -60,6 +60,10 @@ local destinations and anchors, not external URLs, and is not a full CommonMark
 parser. CI verifies the actionlint download checksum; optional shellcheck and
 pyflakes integrations are disabled for reproducibility.
 
+CI checks each commit once: the push checks a branch of this repository, and the
+pull request checks a branch of a fork. The skipped jobs on a pull request from
+this repository are expected; its results are those of the push.
+
 Every tracked Rust file is limited to 1,000 lines, counting comments, blanks,
 tests, and generated content without exceptions. CI enforces this separately.
 

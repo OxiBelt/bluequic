@@ -2,6 +2,8 @@ name: Repository checks
 
 on:
   push:
+  # Only for forks: a branch of this repository is checked by its push, so the
+  # jobs skip its pull requests instead of running twice for one commit.
   pull_request:
   schedule:
     - cron: '0 0 * * 1'
@@ -10,6 +12,7 @@ on:
 jobs:
   repository-checks:
     name: Documentation and workflows
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
@@ -55,6 +58,7 @@ jobs:
   # protection can require.
   rust-line-limit:
     name: Rust file line limit
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
