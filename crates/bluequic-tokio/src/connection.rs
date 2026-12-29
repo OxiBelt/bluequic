@@ -23,6 +23,7 @@ use crate::stream::{RecvStream, SendStream};
 
 #[cfg(feature = "ack-frequency")]
 mod ack_frequency;
+mod datagrams;
 mod driver;
 #[cfg(feature = "extended-key-update")]
 mod extended;
@@ -59,6 +60,8 @@ pub(crate) struct Shared {
     /// timestamps.
     #[cfg(feature = "receive-timestamps")]
     timestamps: Notify,
+    /// A datagram arrived.
+    datagram_readable: Notify,
     /// The connection ended.
     ended: Notify,
 }
@@ -77,6 +80,8 @@ pub(crate) struct State {
     /// Streams with a [`SendStream`], and those that the peer stopped before
     /// they were accepted.
     pub(crate) senders: HashMap<StreamId, Sender>,
+    /// Calls that wait to send a datagram.
+    datagram_senders: datagrams::Senders,
     /// How many bidirectional streams of the peer were accepted.
     accepted_bidi: u64,
     /// Tokens for later connections, the newest last.
@@ -146,6 +151,7 @@ impl Shared {
                 error: None,
                 readers: HashMap::new(),
                 senders: HashMap::new(),
+                datagram_senders: datagrams::Senders::default(),
                 accepted_bidi: 0,
                 tokens: VecDeque::new(),
             }),
@@ -159,6 +165,7 @@ impl Shared {
             keys_updated: Notify::new(),
             #[cfg(feature = "receive-timestamps")]
             timestamps: Notify::new(),
+            datagram_readable: Notify::new(),
             ended: Notify::new(),
         })
     }
@@ -176,11 +183,15 @@ impl Shared {
         }
         state.error = Some(error);
         state.wake_streams();
-        for notify in [&self.connected, &self.token, &self.ended]
-            .into_iter()
-            .chain(&self.available)
-            .chain(&self.opened)
-        {
+        state.datagram_senders.wake();
+        let single = [
+            &self.connected,
+            &self.token,
+            &self.datagram_readable,
+            &self.ended,
+        ];
+        let by_dir = self.available.iter().chain(&self.opened);
+        for notify in single.into_iter().chain(by_dir) {
             notify.notify_waiters();
         }
         #[cfg(feature = "extended-key-update")]
@@ -208,6 +219,11 @@ impl Shared {
         // There is no event for them. Those who wait look for themselves.
         #[cfg(feature = "receive-timestamps")]
         self.timestamps.notify_waiters();
+        // A server knows the limits of the peer before the handshake
+        // completes, and no event says so.
+        if !state.connected && state.transport.max_datagram_payload().is_some() {
+            state.datagram_senders.wake();
+        }
     }
 
     fn on_event(&self, state: &mut State, event: Event) {
@@ -215,6 +231,8 @@ impl Shared {
             Event::Connected => {
                 state.connected = true;
                 self.connected.notify_waiters();
+                // The peer said by now whether it receives datagrams.
+                state.datagram_senders.wake();
             }
             Event::ZeroRttRejected => {
                 // The transport forgot the streams opened so far and will
@@ -236,6 +254,8 @@ impl Shared {
             }
             #[cfg(feature = "extended-key-update")]
             Event::KeysUpdated { .. } => self.keys_updated.notify_waiters(),
+            Event::DatagramsReadable => self.datagram_readable.notify_waiters(),
+            Event::DatagramsWritable => state.datagram_senders.wake(),
             Event::Lost(error) => {
                 let error = ConnectionError::new(error, state.transport.session());
                 self.end(state, error);
@@ -501,7 +521,15 @@ impl Connection {
         self.0.0.lock().transport.rtt()
     }
 
-    /// The largest datagram the connection currently sends.
+    /// Whether the peer permits [`SendStream::reset_at`]. During the
+    /// handshake it may not be known yet.
+    pub fn supports_reset_at(&self) -> bool {
+        self.0.0.lock().transport.supports_reset_at()
+    }
+
+    /// The largest UDP payload the connection currently sends. For the
+    /// datagrams of the application, there is
+    /// [`max_datagram_payload`](Self::max_datagram_payload).
     pub fn max_datagram_size(&self) -> u16 {
         self.0.0.lock().transport.max_datagram_size()
     }

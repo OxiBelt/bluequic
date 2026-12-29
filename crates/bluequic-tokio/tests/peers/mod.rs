@@ -2,12 +2,15 @@
 
 #![allow(dead_code, reason = "each test uses a part")]
 
+use std::any::Any;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use bluequic_core::testing::TestCrypto;
+use bluequic_core::testing::{TestCrypto, TestSession};
 use bluequic_tokio::bluequic::{ClientConfig, EndpointConfig, ServerConfig};
 use bluequic_tokio::{Connection, Endpoint, RecvStream, SendStream};
+use tokio::time::sleep;
 
 use crate::network::{Conditions, Network};
 
@@ -70,6 +73,26 @@ impl Pair {
         let incoming = self.server.accept().await.unwrap();
         incoming.accept().unwrap().await.unwrap()
     }
+}
+
+/// A server that hands out tickets and a client that has one from it.
+pub(crate) async fn resumable(server: ServerConfig) -> (Pair, ClientConfig) {
+    let pair = Pair::with(1, Conditions::default(), server);
+    let (client, _server) = pair.connect(client_config()).await;
+    sleep(Duration::from_secs(1)).await;
+    let ticket = client.with_session(|session| {
+        let session: &dyn Any = session;
+        let session = session.downcast_ref::<TestSession>().unwrap();
+        session.ticket().unwrap().to_vec()
+    });
+    let crypto = TestCrypto::new(6).with_ticket(&ticket);
+    (pair, ClientConfig::new(Arc::new(crypto)))
+}
+
+pub(crate) fn zero_rtt_server() -> ServerConfig {
+    let mut config = server_config();
+    config.crypto = Arc::new(TestCrypto::new(5).with_zero_rtt());
+    config
 }
 
 /// Bytes whose order shows.
