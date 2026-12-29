@@ -268,6 +268,25 @@ async fn large_segments_arrive_in_more_than_one_batch() {
     }
 }
 
+/// On such sockets, a forged ICMP message would look like the limit of the
+/// network device.
+#[tokio::test]
+async fn a_socket_does_not_report_icmp_messages() {
+    let connected = std::net::UdpSocket::bind(localhost_v4()).unwrap();
+    connected.connect((Ipv4Addr::LOCALHOST, 9)).unwrap();
+    let err = UdpSocket::from_std(connected).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::socket::{getsockopt, setsockopt, sockopt};
+        let asking = std::net::UdpSocket::bind(localhost_v4()).unwrap();
+        setsockopt(&asking, sockopt::Ipv4RecvErr, &true).unwrap();
+        let socket = UdpSocket::from_std(asking).unwrap();
+        assert!(!getsockopt(&socket.io, sockopt::Ipv4RecvErr).unwrap());
+    }
+}
+
 /// The DSCP that the application gave the socket is not the transport's to
 /// change (RFC 3168 §5).
 #[cfg(target_os = "linux")]
@@ -296,16 +315,20 @@ async fn ecn_keeps_the_dscp_of_the_socket() {
         }
     }
 
-    let mut addrs = vec![localhost_v4()];
+    // Where the datagram goes, and what the sender is bound to.
+    let mut pairs = vec![(localhost_v4(), localhost_v4())];
     if bind_v6(Ipv6Addr::LOCALHOST).is_some() {
-        addrs.push((Ipv6Addr::LOCALHOST, 0).into());
+        let localhost_v6 = (Ipv6Addr::LOCALHOST, 0).into();
+        let dual_stack = (Ipv6Addr::UNSPECIFIED, 0).into();
+        pairs.push((localhost_v6, localhost_v6));
+        pairs.push((localhost_v4(), dual_stack));
     }
-    for addr in addrs {
+    for (addr, from) in pairs {
         let receiver = std::net::UdpSocket::bind(addr).unwrap();
         receiver
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let sender = std::net::UdpSocket::bind(addr).unwrap();
+        let sender = std::net::UdpSocket::bind(from).unwrap();
         if addr.is_ipv4() {
             setsockopt(&receiver, sockopt::IpRecvTos, &true).unwrap();
             setsockopt(&sender, sockopt::Ipv4Tos, &CLASS).unwrap();
@@ -322,7 +345,7 @@ async fn ecn_keeps_the_dscp_of_the_socket() {
             let mut transmit = Transmit::new(receiver.local_addr().unwrap(), 1);
             transmit.ecn = ecn;
             send(&sender, &transmit, b"x").await;
-            assert_eq!(class(&receiver), expected, "{addr} {ecn:?}");
+            assert_eq!(class(&receiver), expected, "{addr} {from} {ecn:?}");
         }
     }
 }

@@ -88,6 +88,14 @@ impl State {
             setsockopt(io, sockopt::Ipv6RecvPacketInfo, &true)?;
             fragment |= set_ipv6_mtu_discover(io, Ipv6PathMtuDiscovery::PROBE).is_err();
         }
+        // With it, an ICMP message that anyone can forge would make a send fail
+        // as if the network device had refused the size.
+        tolerate(setsockopt(io, sockopt::Ipv4RecvErr, &false))?;
+        if ipv6 {
+            setsockopt(io, sockopt::Ipv6RecvErr, &false)?;
+        }
+        // What came before.
+        let _ = io.take_error();
         // Optional: without it, datagrams arrive one at a time.
         let _ = setsockopt(io, sockopt::UdpGroSegment, &true);
         let gso = getsockopt(io, sockopt::UdpGsoSegment).is_ok();
@@ -212,7 +220,9 @@ impl State {
 }
 
 /// With the Don't Fragment bit set and the path MTU of the kernel ignored, only
-/// the network device limits the size.
+/// the network device limits the size. The kernel passes on ICMP messages only
+/// to sockets that are connected or have asked for them, which [`State::new`]
+/// and [`super::UdpSocket::new`] rule out.
 fn send_error(err: Errno) -> io::Error {
     match err {
         Errno::EMSGSIZE => DatagramTooLarge.into(),

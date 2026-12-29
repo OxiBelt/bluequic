@@ -16,9 +16,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bluequic_tokio::bluequic::{EcnCodepoint, Transmit};
-use bluequic_tokio::socket::{
-    DatagramSocket, DatagramTooLarge, MAX_UDP_PAYLOAD, Received, Writable,
-};
+use bluequic_tokio::socket::{DatagramSocket, DatagramTooLarge, Received, Writable};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, Sleep, sleep, sleep_until};
 
@@ -295,7 +293,8 @@ impl DatagramSocket for Socket {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let contents = &buf[..transmit.size];
-        assert!(contents.len() < MAX_UDP_PAYLOAD, "a batch is one payload");
+        // Of IPv4.
+        assert!(contents.len() <= 65_507, "a batch is one payload");
         let segment = transmit.segment_size.unwrap_or(contents.len());
         if segment > state.conditions.device_mtu {
             return Err(DatagramTooLarge.into());

@@ -87,7 +87,7 @@ async fn marks_take_the_place_of_losses() {
     let (_, lost) = pair.network.counts();
     assert!(rate > 0.7 * LINK.rate as f64, "{rate}");
     assert_eq!(lost, 0);
-    assert!(marked > 0 && queue < 500_000, "{marked} {queue}");
+    assert!(marked > 0 && queue < 250_000, "{marked} {queue}");
 }
 
 /// The timers of Tokio count milliseconds, and must not limit the rate.
@@ -137,7 +137,7 @@ async fn jumbo_datagrams_leave_in_batches_that_fit() {
 }
 
 /// The device tells its limit at once, so finding it loses nothing in the
-/// network and takes no round trips.
+/// network.
 #[tokio::test(start_paused = true)]
 async fn a_small_device_limits_the_datagrams() {
     let conditions = Conditions {

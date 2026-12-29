@@ -277,9 +277,11 @@ lock that nobody holds while waiting.
   transport saves up at least that much sending time. A send operation takes
   at most 16 datagrams, and no more than fit into one UDP payload.
 - **Datagram size.** If the network device refuses a datagram for its size, the
-  transport learns that at once and lowers its limit; the datagram counts as lost.
-  ICMP messages are not used, because anyone can forge them (RFC 8899 §4.6 leaves
-  them optional): probes and losses tell the rest.
+  transport learns that at once and lowers its limit. Data in it is lost, and
+  loss detection treats it as any other loss. ICMP messages are not used, because
+  anyone can forge them (RFC 8899 §4.6 leaves them optional): probes and losses
+  tell the rest. So a connected socket is refused, for which the system reports
+  them as errors.
 - **End.** A connection closes with code 0 when the last handle and stream are
   dropped. Data not delivered yet is lost then, so an application waits for
   `SendStream::delivered` or for the peer. `Endpoint::wait_idle` waits until

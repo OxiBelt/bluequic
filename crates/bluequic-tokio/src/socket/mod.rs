@@ -164,8 +164,16 @@ impl UdpSocket {
         Self::new(tokio::net::UdpSocket::from_std(socket)?)
     }
 
-    /// Takes over a bound, unconnected Tokio socket.
+    /// Takes over a bound, unconnected Tokio socket. A connected one is
+    /// refused: it has one peer only, and the system would report forged ICMP
+    /// messages as errors of what it sends.
     pub fn new(io: tokio::net::UdpSocket) -> io::Result<Self> {
+        if io.peer_addr().is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the socket is connected",
+            ));
+        }
         let ipv6 = io.local_addr()?.is_ipv6();
         let state = imp::State::new(&io, ipv6)?;
         Ok(Self { io, ipv6, state })
