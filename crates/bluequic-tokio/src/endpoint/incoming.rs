@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
-use bluequic_core::Incoming as TransportIncoming;
+use bluequic_core::{Incoming as TransportIncoming, Version};
 
 use super::{Handle, Shared};
 use crate::connection::Connecting;
@@ -18,6 +18,7 @@ pub struct Incoming {
     endpoint: Handle,
     /// `None` once decided.
     attempt: Option<TransportIncoming>,
+    version: Version,
     remote: SocketAddr,
     local_ip: Option<IpAddr>,
     validated: bool,
@@ -28,12 +29,20 @@ impl Incoming {
     pub(super) fn new(endpoint: Handle, attempt: TransportIncoming) -> Self {
         Self {
             endpoint,
+            version: attempt.version(),
             remote: attempt.remote_address(),
             local_ip: attempt.local_ip(),
             validated: attempt.is_address_validated(),
             may_retry: attempt.may_retry(),
             attempt: Some(attempt),
         }
+    }
+
+    /// The version of QUIC that the client starts in. If the client has another
+    /// one that the server prefers, the connection can end up with that
+    /// (RFC 9368 §2.3).
+    pub fn version(&self) -> Version {
+        self.version
     }
 
     /// Where the attempt claims to come from. Anyone can forge this until
@@ -111,6 +120,7 @@ impl Drop for Incoming {
 impl fmt::Debug for Incoming {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Incoming")
+            .field("version", &self.version)
             .field("remote_address", &self.remote)
             .field("remote_address_validated", &self.validated)
             .finish_non_exhaustive()

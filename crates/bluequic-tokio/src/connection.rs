@@ -13,7 +13,7 @@ use std::time::Duration;
 use bluequic_core::crypto::Session;
 use bluequic_core::{
     Connection as Transport, ConnectionError as Lost, Dir, Event, PathStats, Side, StreamEvent,
-    StreamId, VarInt,
+    StreamId, VarInt, Version,
 };
 use tokio::sync::Notify;
 
@@ -303,6 +303,7 @@ impl fmt::Debug for Shared {
         let mut debug = f.debug_struct("Connection");
         if let Ok(state) = self.state.try_lock() {
             debug
+                .field("version", &state.transport.version())
                 .field("remote_address", &state.transport.remote_address())
                 .field("connected", &state.connected)
                 .field("error", &state.error);
@@ -476,6 +477,13 @@ impl Connection {
         self.0.0.lock().transport.side()
     }
 
+    /// The version of QUIC in use. It is final once the handshake
+    /// [completed](Self::is_connected): until then the endpoints may still agree
+    /// on another one (RFC 9368).
+    pub fn version(&self) -> Version {
+        self.0.0.lock().transport.version()
+    }
+
     /// The peer's address, which can change during the connection.
     pub fn remote_address(&self) -> SocketAddr {
         self.0.0.lock().transport.remote_address()
@@ -507,8 +515,11 @@ impl Connection {
     /// Waits for a token of the server for a later connection to it.
     ///
     /// Put into [`ClientConfig::token`](bluequic_core::ClientConfig::token),
-    /// it can save that connection a round trip. Use each token once, and
-    /// not where an observer must not link the connections (RFC 9000 §8.1.3).
+    /// it can save that connection a round trip, if that starts in the
+    /// [`version`](Self::version) that this one has
+    /// ([`ClientConfig::first_version`](bluequic_core::ClientConfig::first_version)).
+    /// Use each token once, and not where an observer must not link the
+    /// connections (RFC 9000 §8.1.3).
     /// The newest eight are kept. On a server, there are none.
     pub async fn new_token(&self) -> Result<Vec<u8>, ConnectionError> {
         self.wait(&self.0.0.token, |state| state.tokens.pop_back())

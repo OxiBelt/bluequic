@@ -95,6 +95,11 @@ pub type Writable = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 /// One task receives and any number of tasks send. An implementation other
 /// than [`UdpSocket`] can carry QUIC over another datagram service, or drop
 /// and reorder datagrams in a test.
+///
+/// If it separates QUIC from other protocols on the same port by the first byte
+/// of a datagram (RFC 9443), both roles have to turn off
+/// [`TransportConfig::grease_quic_bit`](bluequic_core::TransportConfig::grease_quic_bit):
+/// by default, peers may send any value of the bit that this relies on.
 pub trait DatagramSocket: fmt::Debug + Send + Sync + 'static {
     /// Sends the first [`Transmit::size`] bytes of `buf` as `transmit` says,
     /// without waiting, or fails with [`io::ErrorKind::WouldBlock`]. An empty
