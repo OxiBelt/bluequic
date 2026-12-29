@@ -67,6 +67,10 @@ fn a_goaway_rejects_later_requests() {
     raw.write(control, &[0x07, 1, 4]);
     let events = [
         Event::GoAway { id: varint(4) },
+        Event::Stopped {
+            id: rejected,
+            code: ErrorCode::REQUEST_REJECTED,
+        },
         Event::Readable { id: rejected },
     ];
     assert_eq!(raw.peer.events(), events);
@@ -103,7 +107,7 @@ fn invalid_goaway_frames_end_the_connection() {
     let (mut raw, control) = Raw::with_control(Side::Server);
     raw.write(control, &[0x07, 1, 5, 0x07, 1, 5]);
     let event = Event::GoAway { id: varint(5) };
-    assert_eq!(raw.peer.events(), [event.clone(), event]);
+    assert_eq!(raw.peer.events(), [event]);
     raw.write(control, &[0x07, 1, 6]);
     assert_eq!(raw.peer.error(), Some(ErrorCode::ID_ERROR));
 }

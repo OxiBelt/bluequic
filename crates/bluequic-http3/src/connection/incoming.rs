@@ -97,6 +97,9 @@ impl Connection {
             if let Err(stop) = result {
                 break stop;
             }
+            if self.has_failed {
+                return;
+            }
         };
         let is_critical = !matches!(incoming, Incoming::Unknown(_) | Incoming::Push(_));
         match stop {
@@ -141,10 +144,12 @@ impl Connection {
         let mut buffer = [0; CHUNK];
         let len = read(quic, id, &mut buffer)?;
         self.decoder.on_encoder_data(&buffer[..len])?;
-        while let Some(id) = self.decoder.take_unblocked() {
+        self.flush_decoder(quic);
+        while !self.has_failed
+            && let Some(id) = self.decoder.take_unblocked()
+        {
             self.events.push_back(Event::Readable { id });
         }
-        self.flush_decoder(quic);
         Ok(())
     }
 

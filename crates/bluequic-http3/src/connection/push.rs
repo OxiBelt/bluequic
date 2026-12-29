@@ -1,7 +1,7 @@
 //! Server push (RFC 9114 §4.6).
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use bluequic_core::{Dir, StreamId, VarInt};
@@ -17,6 +17,10 @@ use crate::message::{InvalidMessage, Request, Response, content_length};
 use crate::priority::Priority;
 use crate::transport::Transport;
 
+/// How many cancelled pushes to remember whose stream may still come. Only
+/// one that opened before the server learned of the cancellation does.
+const MAX_CANCELLED: usize = 1024;
+
 /// The pushes of a connection.
 #[derive(Debug, Default)]
 pub(super) struct Pushes {
@@ -28,8 +32,10 @@ pub(super) struct Pushes {
     promised: BTreeMap<u64, Promised>,
     /// On a client, those from `over` on that something is known about.
     known: BTreeMap<u64, Known>,
-    /// On a client, all pushes below this ID are over.
+    /// On a client, all pushes below this ID are over, or are in `cancelled`.
     over: u64,
+    /// On a client, those below `over` that were cancelled without a stream.
+    cancelled: BTreeSet<u64>,
     /// The server could not open a stream for a push.
     is_blocked: bool,
 }
@@ -102,14 +108,20 @@ impl Pushes {
         (!known.is_over).then_some(known)
     }
 
-    /// Forgets what is over at the front.
+    /// Forgets what is over at the front, and what was cancelled there
+    /// without a stream.
     fn compact(&mut self) {
         while let Some(first) = self.known.first_entry()
             && *first.key() == self.over
-            && first.get().is_over
+            && (first.get().is_over || first.get().is_cancelled && !first.get().had_stream)
         {
-            first.remove();
+            if !first.remove().is_over {
+                self.cancelled.insert(self.over);
+            }
             self.over += 1;
+        }
+        while self.cancelled.len() > MAX_CANCELLED {
+            self.cancelled.pop_first();
         }
     }
 }
@@ -146,9 +158,10 @@ impl Connection {
         if self.pushes.max.is_some_and(|last| max < last) {
             return Err(id_error("the highest push ID went down"));
         }
-        self.pushes.max = Some(max);
         let max = PushId(max);
-        self.events.push_back(Event::PushAvailable { max });
+        if self.pushes.permit(max) {
+            self.events.push_back(Event::PushAvailable { max });
+        }
         Ok(())
     }
 
@@ -178,7 +191,8 @@ impl Connection {
         }
         self.check_size(request.pseudo(), &request.fields)?;
         let next = VarInt::from_u64(self.pushes.next).unwrap_or(VarInt::MAX);
-        if self.received_goaway.is_some_and(|first| next >= first) {
+        // Whatever ID the frame has (RFC 9114 §5.2).
+        if self.received_goaway.is_some() {
             return Err(SendError::GoingAway);
         }
         if self.pushes.check(next).is_err() {
@@ -190,7 +204,8 @@ impl Connection {
         payload.extend_from_slice(&section);
         let send = self.sender(id)?;
         let result = send.send_frame(quic, id, ty::PUSH_PROMISE, &payload);
-        self.after_send(id, result)?;
+        self.forget_if_sent(id);
+        result?;
         let promised = Promised {
             is_head: request.method == "HEAD",
             priority: Priority::from_fields(&request.fields),
@@ -298,6 +313,7 @@ impl Connection {
             // A stream may still come if it was open already.
             known.is_cancelled = true;
             known.request = None;
+            self.pushes.compact();
             let push_id = PushId(push_id);
             self.events.push_back(Event::PushCancelled { push_id });
         }
@@ -347,7 +363,14 @@ impl Connection {
         let request = request.and_then(|request| check_promise(&request).map(|()| request));
         let Ok(request) = request else {
             // RFC 9114 §4.6 has the client cancel it.
-            self.cancel_push(quic, PushId(push_id));
+            let stream = known.stream;
+            let push_id = PushId(push_id);
+            self.cancel_push(quic, push_id);
+            if let Some(id) = stream {
+                // The application knows of the stream, and may wait for it.
+                self.events.push_back(Event::PushCancelled { push_id });
+                self.events.push_back(Event::Readable { id });
+            }
             return Ok(None);
         };
         if known.request.as_ref().is_some_and(|last| **last != request) {
@@ -356,9 +379,13 @@ impl Connection {
         }
         if let Some(id) = known.stream
             && let Some(stream) = self.streams.get_mut(&id)
-            && !stream.has_update
         {
-            stream.priority = Priority::from_fields(&request.fields);
+            if !stream.has_update {
+                stream.priority = Priority::from_fields(&request.fields);
+            }
+            if let Some(recv) = &mut stream.recv {
+                recv.on_promise(&request);
+            }
         }
         known.request = Some(Box::new(request.clone()));
         known.update();
@@ -375,6 +402,10 @@ impl Connection {
         push_id: VarInt,
     ) -> Result<(), Error> {
         self.pushes.check(push_id)?;
+        if self.pushes.cancelled.remove(&push_id.into_u64()) {
+            let _ = quic.stop(id, ErrorCode::REQUEST_CANCELLED.into());
+            return Ok(());
+        }
         let is_refused = self.is_refused(push_id);
         let known = self.pushes.mention(push_id);
         let Some(known) = known.filter(|known| !known.had_stream) else {
@@ -391,9 +422,10 @@ impl Connection {
         known.stream = Some(id);
         let request = known.request.as_ref();
         let priority = request.map(|request| Priority::from_fields(&request.fields));
+        let is_head = request.map(|request| request.method == "HEAD");
         let push_id = PushId(push_id);
         let stream = Stream {
-            recv: Some(Recv::new(Role::Push)),
+            recv: Some(Recv::new(Role::Push { is_head })),
             priority: priority.unwrap_or_default(),
             push_id: Some(push_id),
             ..Stream::default()

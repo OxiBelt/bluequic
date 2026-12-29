@@ -232,7 +232,10 @@ fn a_reset_while_the_section_waits_is_noticed() {
     let code = ErrorCode::REQUEST_CANCELLED;
     let client = &mut pair.client;
     client.http.reset(&mut client.quic, id, code);
+    pair.server.events();
     quic::deliver_stream(&mut client.quic, &mut pair.server.quic, id, usize::MAX);
+    pair.server.handle_events();
+    assert_eq!(pair.server.events(), [Event::Readable { id }]);
     assert_eq!(pair.server.receive(id), Err(ReceiveError::Reset(code)));
 }
 
@@ -285,6 +288,7 @@ fn a_blocked_decoder_stream_does_not_grow_without_bound() {
         raw.write(id, &[0x00]);
         if let Some(error) = raw.peer.error() {
             assert_eq!(error, ErrorCode::EXCESSIVE_LOAD);
+            assert!(raw.peer.http.incoming.is_empty());
             return;
         }
     }
