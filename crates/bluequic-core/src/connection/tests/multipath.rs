@@ -5,7 +5,8 @@ use core::num::NonZeroU32;
 use super::hostile::{frame, inject};
 use super::*;
 use crate::TransportErrorCode as Code;
-use crate::frame::{Frame, NewConnectionId, PathFrame};
+use crate::cid_state::RemoteIds;
+use crate::frame::{Frame, NewConnectionId, PathFrame, SentFrame};
 
 mod extensions;
 mod mtu;
@@ -661,6 +662,10 @@ fn an_answer_about_a_path_waits_until_the_peer_allows_it() {
         &frames(&[allow]),
     );
     assert!(network.server.conn().has_multipath_frames());
+    let now = network.now;
+    let server = network.server.conn();
+    assert!(server.poll_transmit(now, &mut Vec::new(), 1).is_some());
+    assert!(!server.has_multipath_frames());
 }
 
 /// The application may not look at the events for a while.
@@ -703,6 +708,89 @@ fn changes_of_a_status_do_not_pile_up() {
         status,
     });
     assert_eq!(path_events(&network.server.events[count..]), expected);
+}
+
+#[test]
+fn the_application_learns_when_to_try_again() {
+    let (server, client) = configs(4, 4);
+    let mut network = Network::new(server);
+    network.connect(client);
+    network.client_sockets = vec![address(SECOND)];
+    assert_eq!(open(&mut network, 1), Err(OpenPathError::NotConfirmed));
+    let end = network.now + ms(1000);
+    let is_available = &mut |network: &mut Network| {
+        path_events(&network.client.events).contains(&PathEvent::Available)
+    };
+    assert!(network.run_until(end, &mut |_| true, is_available));
+    // The peer's connection IDs may take longer.
+    if open(&mut network, 1) == Err(OpenPathError::NoConnectionIds) {
+        network.client.events.clear();
+        assert!(network.run_until(end, &mut |_| true, is_available));
+        assert_eq!(open(&mut network, 1), Ok(FIRST_PATH));
+    }
+}
+
+#[test]
+fn a_busy_socket_leaves_the_data_to_other_paths() {
+    let mut network = two_paths(4);
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    let now = network.now;
+    let client = network.client.conn();
+    client.write(id, &pattern(10_000)).unwrap();
+    let mut out = Vec::new();
+    let mut sockets = Vec::new();
+    let mut busy = |socket| usize::from(socket != SocketId(0));
+    while let Some(transmit) = client.poll_transmit_with(now, &mut out, &mut busy) {
+        sockets.push(transmit.socket);
+    }
+    assert!(sockets.len() > 5 && sockets.iter().all(|socket| *socket == SocketId(1)));
+}
+
+/// A path may stop answering before the peer sent a connection ID for it.
+#[test]
+fn a_path_ends_for_want_of_connection_ids() {
+    let mut network = network(4);
+    assert_eq!(open(&mut network, 1), Ok(FIRST_PATH));
+    let mut is_known = |network: &mut Network| ids(network.server.conn()).len() == 2;
+    let end = network.now + ms(100);
+    assert!(network.run_until(end, &mut |_| true, &mut is_known));
+    let forget = |path: &mut Connection| path.remote_ids = RemoteIds::unused(0);
+    network.server.conn().with_path(1, forget).unwrap();
+    let fate = &mut |packet: &mut network::Packet| packet.from != address(SECOND);
+    network.run_with(Duration::from_secs(5), fate);
+    let closed = PathEvent::Closed {
+        id: FIRST_PATH,
+        error_code: Code::NO_CID_AVAILABLE_FOR_PATH,
+    };
+    assert_eq!(path_events(&network.server.events), [closed]);
+}
+
+/// What a silent path had on its way goes to another one, except for tokens.
+#[test]
+fn a_silent_path_repeats_no_token() {
+    let mut network = two_paths(4);
+    let tokens = |network: &mut Network| {
+        let server = network.server.conn();
+        let count = |path: &mut Connection| {
+            let frames = path.recovery.frames_in_flight();
+            let is_token = |frame: &&SentFrame| matches!(frame, SentFrame::NewToken);
+            frames.iter().filter(is_token).count()
+        };
+        [0, 1].map(|id| server.with_path(id, count).unwrap())
+    };
+    let server = network.server.conn();
+    server.tokens_pending = 1;
+    let id = server.open(Dir::Uni).unwrap();
+    network.server.send(id, pattern(100));
+    network.run_with(ms(1), &mut |packet| packet.to == address(SERVER));
+    assert_eq!(tokens(&mut network), [1, 0]);
+    let path_0_is_silent = &mut |packet: &mut network::Packet| packet.to != address(CLIENT);
+    let count = network.client.events.len();
+    network.run_with(ms(300), path_0_is_silent);
+    assert_eq!(network.client.received[&id], (pattern(100), true));
+    assert_eq!(network.server.conn().tokens_pending, 0);
+    let new = &network.client.events[count..];
+    assert!(!new.iter().any(|event| matches!(event, Event::NewToken(_))));
 }
 
 /// Loss, reordering, key updates, new connection IDs, and paths that come and

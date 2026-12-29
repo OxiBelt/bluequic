@@ -123,7 +123,7 @@ impl Connection {
             // §5.7).
             if timeouts == 0 && self.recovery.pto_count() > 0 && self.has_better_path() {
                 let mut frames = self.recovery.frames_in_flight();
-                // A second token would be a new one, not a copy.
+                // As for a probe, no second token.
                 frames.retain(|frame| !matches!(frame, SentFrame::NewToken));
                 self.on_lost_frames(Space::Data, &frames);
             }

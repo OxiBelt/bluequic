@@ -62,7 +62,8 @@ pub enum PathEvent {
         /// Why, from the side that abandoned it first.
         error_code: TransportErrorCode,
     },
-    /// The peer changed its preference for a path.
+    /// The peer changed its preference for a path. Of several changes that the
+    /// application did not see yet, only the last is reported.
     StatusChanged {
         /// The path.
         id: PathId,

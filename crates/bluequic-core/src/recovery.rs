@@ -611,6 +611,9 @@ impl Recovery {
             let packets = self.spaces[space as usize].packets.values();
             let oldest = packets.filter(|packet| packet.ack_eliciting && !packet.mtu_probe);
             let frames = oldest.take(count).flat_map(|packet| &packet.frames);
+            // Another token would be a new one, not a copy. The probe brings an
+            // acknowledgment, which tells whether the first one is lost.
+            let frames = frames.filter(|frame| !matches!(frame, SentFrame::NewToken));
             let outcome = Outcome {
                 lost: frames.cloned().collect(),
                 ..Outcome::default()

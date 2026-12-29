@@ -218,9 +218,9 @@ impl fmt::Debug for Config {
 /// Every connection ID takes a nonce, and clients decide how many they need:
 /// each attempt to connect takes some, and so does each connection ID that a
 /// client retires. Nonces of 4 bytes last only for small deployments. When
-/// all are used, the connection IDs are no longer routable, which with less
-/// than 8 bytes makes them shorter than §3.2 recommends. [`remaining`] tells
-/// how many are left; change the configuration in time.
+/// all are used, the connection IDs are no longer routable; §3.2 recommends
+/// that such connection IDs have at least 8 bytes. [`remaining`] tells how many
+/// nonces are left; change the configuration in time.
 ///
 /// [`remaining`]: ConnectionIdGenerator::remaining
 pub struct Generator {
