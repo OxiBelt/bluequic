@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ops::RangeInclusive;
 
-use super::{put_fields, ty};
+use super::ty;
 use crate::codec::{Reader, put_varint};
 
 /// The ECN counts of an ACK frame (RFC 9000 §19.3.2).
@@ -93,21 +93,30 @@ impl fmt::Debug for Ack<'_> {
 /// Appends an ACK frame for `ranges`, which are disjoint, not adjacent, and
 /// ordered from the largest down. Nothing is appended if there is none.
 ///
-/// `delay` is the encoded ACK Delay.
+/// `delay` is the encoded ACK Delay. With a `path`, it is the PATH_ACK frame of
+/// that path (RFC 10069 §4.1).
 pub(crate) fn write_ack(
     out: &mut Vec<u8>,
+    path: Option<u32>,
     ranges: impl ExactSizeIterator<Item = RangeInclusive<u64>>,
     delay: u64,
     ecn: Option<EcnCounts>,
 ) {
-    let ty = if ecn.is_some() { ty::ACK_ECN } else { ty::ACK };
-    write_ack_as(out, ty, ranges, delay, ecn);
+    let ty = match (path, ecn) {
+        (None, None) => ty::ACK,
+        (None, Some(_)) => ty::ACK_ECN,
+        (Some(_), None) => ty::PATH_ACK,
+        (Some(_), Some(_)) => ty::PATH_ACK_ECN,
+    };
+    write_ack_as(out, ty, path, ranges, delay, ecn);
 }
 
-/// Appends an ACK frame whose type is `ty`.
+/// Appends an ACK frame whose type is `ty`, with the ID of a `path` if the type
+/// has one.
 pub(super) fn write_ack_as(
     out: &mut Vec<u8>,
     ty: u64,
+    path: Option<u32>,
     mut ranges: impl ExactSizeIterator<Item = RangeInclusive<u64>>,
     delay: u64,
     ecn: Option<EcnCounts>,
@@ -115,9 +124,15 @@ pub(super) fn write_ack_as(
     let Some(first) = ranges.next() else {
         return;
     };
+    put_varint(out, ty);
+    if let Some(path) = path {
+        put_varint(out, path.into());
+    }
     let more = ranges.len() as u64;
     let first_len = first.end() - first.start();
-    put_fields(out, ty, &[*first.end(), delay, more, first_len]);
+    for field in [*first.end(), delay, more, first_len] {
+        put_varint(out, field);
+    }
     let mut smallest = *first.start();
     for range in ranges {
         put_varint(out, smallest - range.end() - 2);

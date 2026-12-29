@@ -1,4 +1,4 @@
-use super::super::tests::{PTO, at, open, pair, seal};
+use super::super::tests::{PTO, at, open, open_on, pair, seal, seal_on};
 use super::super::{CLOSE_RESERVE, PhaseError};
 use super::*;
 use crate::testing::test_keys;
@@ -21,7 +21,7 @@ fn new_keys(exchange: u8, side: Side) -> PacketKeys {
 fn acknowledge(from: &mut KeyPhases, to: &mut KeyPhases, pn: u64, now: u64) {
     open(to, &seal(from, pn), at(now)).unwrap();
     let generation = open(from, &seal(to, pn), at(now)).unwrap();
-    from.on_ack_received(pn, generation, at(now)).unwrap();
+    from.on_ack_received((0, pn), generation, at(now)).unwrap();
 }
 
 #[test]
@@ -131,6 +131,24 @@ fn an_exchange_waits_for_the_last_one() {
     acknowledge(&mut b, &mut a, 1, 20);
     assert_eq!(b.exchange_permitted_at(PTO), Some(at(320)));
     a.on_exchange(new_keys(2, Side::Client), false).unwrap();
+}
+
+/// RFC 10069 §2.5: any path can show that the peer has the new keys.
+#[test]
+fn an_exchange_counts_on_every_path() {
+    let (mut a, mut b) = negotiated();
+    for path in [0, 2] {
+        open_on(&mut b, path, &seal_on(&mut a, path, 7), at(0)).unwrap();
+    }
+    b.on_exchange(new_keys(1, Side::Server), false).unwrap();
+    a.on_exchange(new_keys(1, Side::Client), true).unwrap();
+    assert_eq!(open_on(&mut b, 2, &seal_on(&mut a, 2, 8), at(1)), Ok(1));
+    assert_eq!(open_on(&mut a, 2, &seal_on(&mut b, 2, 0), at(2)), Ok(1));
+    a.on_ack_received((2, 8), 1, at(2)).unwrap();
+    assert_eq!(a.exchange_permitted_at(PTO), Some(at(302)));
+    // That holds when the path is gone.
+    b.forget_path(2);
+    assert_eq!([b.peer_generation(), b.generation()], [1, 1]);
 }
 
 #[test]

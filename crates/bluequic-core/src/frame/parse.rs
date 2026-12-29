@@ -1,9 +1,9 @@
 //! Parsing the frames of a packet.
 
 use super::{
-    Ack, Dir, EcnCounts, EncryptionLevel, Frame, NewConnectionId, Reader, ResetToken, StreamId,
-    TransportError, TransportErrorCode, UnexpectedEnd, VarInt, is_known, is_permitted, ty,
-    varint_len,
+    Ack, Dir, EcnCounts, EncryptionLevel, Frame, NewConnectionId, PathFrame, PathStatus, Reader,
+    ResetToken, StreamId, TransportError, TransportErrorCode, UnexpectedEnd, VarInt, is_known,
+    is_multipath, is_permitted, ty, varint_len,
 };
 use crate::cid::ConnectionId;
 
@@ -213,6 +213,46 @@ fn parse_body<'a>(r: &mut Reader<'a>, ty: u64) -> Result<Frame<'a>, Malformed> {
                 frame_size: varint_len(ty) + after_type - r.remaining(),
             }
         }
+        ty if is_multipath(ty) => Frame::Multipath(path_frame(r, ty)?),
+        _ => return Err(Malformed::encoding("unknown frame type")),
+    })
+}
+
+fn path_frame<'a>(r: &mut Reader<'a>, ty: u64) -> Result<PathFrame<'a>, Malformed> {
+    // The Path Identifier, or the maximum in the two frames without one.
+    let path = r.varint()?;
+    let status = |r: &mut Reader<'_>, status| -> Result<_, Malformed> {
+        Ok(PathFrame::Status {
+            path,
+            sequence: r.varint()?,
+            status,
+        })
+    };
+    Ok(match ty {
+        ty::PATH_ACK | ty::PATH_ACK_ECN => PathFrame::Ack {
+            path,
+            ack: ack(r, ty == ty::PATH_ACK_ECN)?,
+        },
+        ty::PATH_ABANDON => PathFrame::Abandon {
+            path,
+            error_code: transport_code(r)?,
+        },
+        ty::PATH_STATUS_BACKUP => status(r, PathStatus::Backup)?,
+        ty::PATH_STATUS_AVAILABLE => status(r, PathStatus::Available)?,
+        ty::PATH_NEW_CONNECTION_ID => PathFrame::NewConnectionId {
+            path,
+            new: new_connection_id(r)?,
+        },
+        ty::PATH_RETIRE_CONNECTION_ID => PathFrame::RetireConnectionId {
+            path,
+            sequence: r.varint()?,
+        },
+        ty::MAX_PATH_ID => PathFrame::MaxPathId(path),
+        ty::PATHS_BLOCKED => PathFrame::PathsBlocked { max: path },
+        ty::PATH_CIDS_BLOCKED => PathFrame::PathCidsBlocked {
+            path,
+            next_sequence: r.varint()?,
+        },
         _ => return Err(Malformed::encoding("unknown frame type")),
     })
 }

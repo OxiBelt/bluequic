@@ -106,6 +106,39 @@ fn samples() -> Vec<Frame<'static>> {
             reason: b"bye",
         },
         Frame::HandshakeDone,
+        Frame::Multipath(PathFrame::Abandon {
+            path: 70_000,
+            error_code: TransportErrorCode::PATH_UNSTABLE_OR_POOR,
+        }),
+        Frame::Multipath(PathFrame::Status {
+            path: 1,
+            sequence: 2,
+            status: PathStatus::Backup,
+        }),
+        Frame::Multipath(PathFrame::Status {
+            path: 2,
+            sequence: 1 << 40,
+            status: PathStatus::Available,
+        }),
+        Frame::Multipath(PathFrame::NewConnectionId {
+            path: 3,
+            new: NewConnectionId {
+                sequence: 1,
+                retire_prior_to: 0,
+                id: ConnectionId::new(&[9; 8]).unwrap(),
+                reset_token: ResetToken::new([1; 16]),
+            },
+        }),
+        Frame::Multipath(PathFrame::RetireConnectionId {
+            path: 4,
+            sequence: 5,
+        }),
+        Frame::Multipath(PathFrame::MaxPathId(u32::MAX.into())),
+        Frame::Multipath(PathFrame::PathsBlocked { max: 6 }),
+        Frame::Multipath(PathFrame::PathCidsBlocked {
+            path: 7,
+            next_sequence: 8,
+        }),
         Frame::Datagram {
             data: b"",
             frame_size: 2,
@@ -126,6 +159,45 @@ fn samples() -> Vec<Frame<'static>> {
         }),
     ]);
     frames
+}
+
+/// RFC 10069 §4: the types on the wire.
+#[test]
+fn frames_of_multiple_paths_have_their_types() {
+    let types = samples().into_iter().filter_map(|frame| match frame {
+        Frame::Multipath(frame) => Some(frame.ty()),
+        _ => None,
+    });
+    let expected = [
+        0x3e75, 0x3e76, 0x3e77, 0x3e78, 0x3e79, 0x3e7a, 0x3e7b, 0x3e7c,
+    ];
+    assert_eq!(types.collect::<Vec<_>>(), expected);
+    let mut bytes = Vec::new();
+    let max = Frame::Multipath(PathFrame::MaxPathId(5));
+    max.write(&mut bytes);
+    assert_eq!(bytes, [0x7e, 0x7a, 5]);
+}
+
+#[test]
+fn path_acks_round_trip() {
+    let counts = EcnCounts {
+        ect0: 9,
+        ect1: 0,
+        ce: 1,
+    };
+    for (ecn, ty) in [(None, 0x3e), (Some(counts), 0x3f)] {
+        let mut bytes = Vec::new();
+        write_ack(&mut bytes, Some(5), [7..=9, 1..=2].into_iter(), 30, ecn);
+        assert_eq!(bytes[..2], [ty, 5]);
+        let frames = parse(&bytes).unwrap();
+        let [Frame::Multipath(frame @ PathFrame::Ack { path: 5, ack })] = &frames[..] else {
+            panic!("not one PATH_ACK: {frames:?}");
+        };
+        assert_eq!(frame.ty(), ty.into());
+        assert_eq!((ack.largest, ack.delay, ack.ecn), (9, 30, ecn));
+        assert_eq!(ack.ranges().collect::<Vec<_>>(), [7..=9, 1..=2]);
+        assert!(!frames[0].is_ack_eliciting());
+    }
 }
 
 #[test]
@@ -217,7 +289,7 @@ fn stream_header_length_is_an_upper_bound() {
 
 fn ack_bytes(ranges: &[RangeInclusive<u64>], ecn: Option<EcnCounts>) -> Vec<u8> {
     let mut bytes = Vec::new();
-    write_ack(&mut bytes, ranges.iter().cloned(), 300, ecn);
+    write_ack(&mut bytes, None, ranges.iter().cloned(), 300, ecn);
     bytes
 }
 
@@ -388,6 +460,17 @@ fn frames_are_limited_to_their_packet_types() {
     let error = frames.next().unwrap().unwrap_err();
     assert_eq!(error.code, TransportErrorCode::PROTOCOL_VIOLATION);
     assert_eq!(error.frame_type, Some(ty::HANDSHAKE_DONE));
+
+    // RFC 10069 §4: only in 1-RTT packets.
+    for ty in [0x3e, 0x3f].into_iter().chain(0x3e75..=0x3e7c) {
+        let permitted = LEVELS.map(|level| is_permitted(ty, level));
+        assert_eq!(permitted, [false, false, false, true], "{ty:#x}");
+        let mut bytes = Vec::new();
+        put_varint(&mut bytes, ty);
+        let mut frames = Frames::new(&bytes, EncryptionLevel::ZeroRtt).unwrap();
+        let error = frames.next().unwrap().unwrap_err();
+        assert_eq!(error.code, TransportErrorCode::PROTOCOL_VIOLATION);
+    }
 }
 
 /// RFC 9221 §5, draft-ietf-quic-reliable-stream-reset §4.
@@ -418,13 +501,16 @@ fn only_some_frames_elicit_acknowledgments() {
 #[test]
 fn corrupted_frames_parse_or_fail_cleanly() {
     let mut payload = ack_bytes(&[90..=100, 50..=60, 3..=3], Some(EcnCounts::default()));
+    write_ack(&mut payload, Some(300), [3..=9].into_iter(), 0, None);
     for frame in samples() {
         frame.write(&mut payload);
     }
     crate::codec::for_each_corruption(&payload, |bytes| {
         for frame in Frames::new(bytes, EncryptionLevel::OneRtt).unwrap() {
             match frame {
-                Ok(Frame::Ack(ack)) => assert!(ack.ranges().all(|r| r.start() <= r.end())),
+                Ok(Frame::Ack(ack) | Frame::Multipath(PathFrame::Ack { ack, .. })) => {
+                    assert!(ack.ranges().all(|r| r.start() <= r.end()));
+                }
                 // Its size depends on how it was encoded.
                 Ok(Frame::Datagram { data, frame_size }) => {
                     assert!((1..=9).contains(&(frame_size - data.len())));

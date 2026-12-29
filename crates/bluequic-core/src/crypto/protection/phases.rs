@@ -8,8 +8,12 @@
 //! With Extended Key Update, the keys of the next generation come from an
 //! exchange. Until there was one, a packet with the other Key Phase bit takes
 //! the same step with the current keys.
+//!
+//! All paths of a connection share the keys, but each has packet numbers of
+//! its own (RFC 10069 §2.4), so what depends on their order is kept per path.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use core::fmt;
 use core::time::Duration;
 
@@ -43,8 +47,8 @@ struct Sending {
     key: Box<dyn PacketKey>,
     /// Packets protected with `key`.
     packets: u64,
-    /// The first of them.
-    first: Option<u64>,
+    /// The first of them on each path.
+    first: BTreeMap<u32, u64>,
 }
 
 impl Sending {
@@ -52,31 +56,42 @@ impl Sending {
         Self {
             key,
             packets: 0,
-            first: None,
+            first: BTreeMap::new(),
         }
     }
 }
 
-/// The keys of one generation this side receives with, and the range of
-/// packet numbers they opened.
+/// The keys of one generation this side receives with.
 struct Receiving {
     key: Box<dyn PacketKey>,
-    lowest: Option<u64>,
-    highest: Option<u64>,
+    /// The lowest and the highest packet number they opened on each path.
+    opened: BTreeMap<u32, (u64, u64)>,
+    /// Whether they opened any, also on paths that are gone.
+    is_used: bool,
 }
 
 impl Receiving {
     fn new(key: Box<dyn PacketKey>) -> Self {
         Self {
             key,
-            lowest: None,
-            highest: None,
+            opened: BTreeMap::new(),
+            is_used: false,
         }
     }
 
-    fn opened(&mut self, pn: u64) {
-        self.lowest = Some(self.lowest.map_or(pn, |low| low.min(pn)));
-        self.highest = Some(self.highest.map_or(pn, |high| high.max(pn)));
+    fn on_opened(&mut self, path: u32, pn: u64) {
+        self.is_used = true;
+        let (lowest, highest) = self.opened.entry(path).or_insert((pn, pn));
+        *lowest = pn.min(*lowest);
+        *highest = pn.max(*highest);
+    }
+
+    fn lowest(&self, path: u32) -> Option<u64> {
+        self.opened.get(&path).map(|range| range.0)
+    }
+
+    fn highest(&self, path: u32) -> Option<u64> {
+        self.opened.get(&path).map(|range| range.1)
     }
 }
 
@@ -238,9 +253,10 @@ impl KeyPhases {
         self.receiving.key.integrity_limit()
     }
 
-    /// Protects the payload of packet `pn`.
+    /// Protects the payload of packet `pn` of `path`.
     pub(super) fn seal(
         &mut self,
+        path: u32,
         pn: u64,
         header: &[u8],
         payload: &mut [u8],
@@ -249,27 +265,30 @@ impl KeyPhases {
             return Err(SealError::LimitReached);
         }
         self.sending.packets += 1;
-        self.sending.first.get_or_insert(pn);
+        self.sending.first.entry(path).or_insert(pn);
         self.sending
             .key
-            .seal_in_place(pn, header, payload)
+            .seal_in_place_on_path(path, pn, header, payload)
             .map_err(SealError::Crypto)
     }
 
-    /// Opens packet `pn`, whose Key Phase bit is `phase`, and returns the
-    /// length of the plaintext at the front of `payload` and the generation
+    /// Opens packet `pn` of `path`, whose Key Phase bit is `phase`, and returns
+    /// the length of the plaintext at the front of `payload` and the generation
     /// of the keys that opened it.
     pub(super) fn open(
         &mut self,
-        pn: u64,
+        (path, pn): (u32, u64),
         phase: bool,
         header: &[u8],
         payload: &mut [u8],
         (now, pto): (Instant, Duration),
     ) -> Result<(usize, u64), PhaseError> {
         // RFC 9001 §6.5: the bit alone does not tell the previous generation
-        // from the next one; packet numbers do.
-        let older = self.receiving.lowest.is_none_or(|lowest| pn < lowest);
+        // from the next one; packet numbers do. On a path without packets of
+        // the current generation it is the previous one, which goes before the
+        // peer may update again (RFC 10069 §2.5).
+        let lowest = self.receiving.lowest(path);
+        let older = lowest.is_none_or(|lowest| pn < lowest);
         let (choice, key) = match (&self.previous, self.upcoming.keys()) {
             _ if phase == self.key_phase() => (Choice::Current, &self.receiving.key),
             (Some(previous), _) if older => (Choice::Previous, &previous.key),
@@ -278,7 +297,7 @@ impl KeyPhases {
             (_, None) => (Choice::Next, &self.receiving.key),
         };
         let len = key
-            .open_in_place(pn, header, payload)
+            .open_in_place_on_path(path, pn, header, payload)
             .map_err(|_| PhaseError::Authentication)?;
         let expiry = now + pto.saturating_mul(3);
 
@@ -286,18 +305,18 @@ impl KeyPhases {
             Choice::Current => {
                 // RFC 9001 §6.4: no packet uses older keys than a packet with
                 // a lower number.
-                let previous = self.previous.as_ref().and_then(|p| p.highest);
+                let previous = self.previous.as_ref().and_then(|p| p.highest(path));
                 if previous.is_some_and(|highest| pn < highest) {
                     return Err(PhaseError::KeyUpdate(OLD_KEYS));
                 }
                 if self.previous.is_some() {
                     self.previous_expires.get_or_insert(expiry);
                 }
-                self.receiving.opened(pn);
+                self.receiving.on_opened(path, pn);
             }
             Choice::Previous => {
                 if let Some(previous) = &mut self.previous {
-                    previous.opened(pn);
+                    previous.on_opened(path, pn);
                 }
                 return Ok((len, self.generation - 1));
             }
@@ -306,7 +325,7 @@ impl KeyPhases {
                 if self.upcoming.keys().is_none() {
                     return Err(PhaseError::KeyUpdate(extended::WITHOUT_EXCHANGE));
                 }
-                if self.receiving.highest.is_some_and(|highest| pn < highest) {
+                if (self.receiving.highest(path)).is_some_and(|highest| pn < highest) {
                     return Err(PhaseError::KeyUpdate(OLD_KEYS));
                 }
                 // RFC 9001 §6.2: a second update, although nothing was sent
@@ -318,22 +337,23 @@ impl KeyPhases {
                 }
                 self.update();
                 self.previous_expires = Some(expiry);
-                self.receiving.opened(pn);
+                self.receiving.on_opened(path, pn);
             }
         }
         Ok((len, self.generation))
     }
 
-    /// Notes an acknowledgment of packets up to `largest`, received in a
-    /// packet opened with the keys of `generation`. An error is the reason of
+    /// Notes an acknowledgment of packets of `path` up to `largest`, received in
+    /// a packet opened with the keys of `generation`. An error is the reason of
     /// a KEY_UPDATE_ERROR.
     pub(super) fn on_ack_received(
         &mut self,
-        largest: u64,
+        (path, largest): (u32, u64),
         generation: u64,
         now: Instant,
     ) -> Result<(), &'static str> {
-        if self.sending.first.is_none_or(|first| largest < first) {
+        let first = self.sending.first.get(&path);
+        if first.is_none_or(|first| largest < *first) {
             return Ok(());
         }
         // RFC 9001 §6.2: the peer opened a packet of the new generation, so
@@ -343,6 +363,15 @@ impl KeyPhases {
         }
         self.acknowledged.get_or_insert(now);
         Ok(())
+    }
+
+    /// Drops what is kept of the packet numbers of `path`.
+    pub(super) fn forget_path(&mut self, path: u32) {
+        self.sending.first.remove(&path);
+        self.receiving.opened.remove(&path);
+        if let Some(previous) = &mut self.previous {
+            previous.opened.remove(&path);
+        }
     }
 
     /// When [`Self::expire`] has something to do.

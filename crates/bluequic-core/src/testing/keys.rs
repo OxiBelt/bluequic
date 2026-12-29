@@ -38,12 +38,7 @@ impl PacketKey for Key {
         header: &[u8],
         payload: &mut [u8],
     ) -> Result<[u8; TAG_LEN], CryptoError> {
-        Ok(checksum(&[
-            &self.0,
-            &packet_number.to_be_bytes(),
-            header,
-            payload,
-        ]))
+        self.seal_in_place_on_path(0, packet_number, header, payload)
     }
 
     fn open_in_place(
@@ -52,10 +47,38 @@ impl PacketKey for Key {
         header: &[u8],
         payload: &mut [u8],
     ) -> Result<usize, CryptoError> {
+        self.open_in_place_on_path(0, packet_number, header, payload)
+    }
+
+    fn seal_in_place_on_path(
+        &self,
+        path_id: u32,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; TAG_LEN], CryptoError> {
+        Ok(checksum(&[
+            &self.0,
+            &path_id.to_be_bytes(),
+            &packet_number.to_be_bytes(),
+            header,
+            payload,
+        ]))
+    }
+
+    fn open_in_place_on_path(
+        &self,
+        path_id: u32,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<usize, CryptoError> {
         let (text, tag) = payload
             .split_last_chunk::<TAG_LEN>()
             .ok_or(CryptoError::AuthenticationFailed)?;
-        if *tag != checksum(&[&self.0, &packet_number.to_be_bytes(), header, text]) {
+        let path_id = path_id.to_be_bytes();
+        let packet_number = packet_number.to_be_bytes();
+        if *tag != checksum(&[&self.0, &path_id, &packet_number, header, text]) {
             return Err(CryptoError::AuthenticationFailed);
         }
         Ok(text.len())

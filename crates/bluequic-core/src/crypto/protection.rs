@@ -1,6 +1,7 @@
 //! The packet protection state of a connection (RFC 9001 §4.9, §5, §6).
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use core::fmt;
 use core::time::Duration;
 
@@ -221,6 +222,14 @@ struct OneRttKeys {
 ///
 /// Both calls change the packet. Whoever needs its original bytes, as the
 /// detection of a stateless reset does (RFC 9000 §10.3.1), reads them first.
+///
+/// # Multiple paths
+///
+/// The 1-RTT packets of each path have a packet number space of their own (RFC
+/// 10069 §2.4). [`Self::seal`], [`Self::open`] and [`Self::on_ack_received`]
+/// mean the one of path 0; [`Self::seal_on_path`], [`Self::open_on_path`] and
+/// [`Self::on_ack_received_on_path`] are for any. The probe timeout to give is
+/// the largest of all paths (§2.5).
 pub struct PacketProtection {
     side: Side,
     initial: Option<LevelKeys>,
@@ -242,6 +251,8 @@ pub struct PacketProtection {
     discarded: [bool; 3],
     /// The highest packet number sealed in each packet number space.
     highest_sealed: [Option<u64>; 3],
+    /// The same for the paths other than 0.
+    highest_on_paths: BTreeMap<u32, u64>,
 }
 
 impl PacketProtection {
@@ -262,6 +273,7 @@ impl PacketProtection {
             exhausted: false,
             discarded: [false; 3],
             highest_sealed: [None; 3],
+            highest_on_paths: BTreeMap::new(),
         }
     }
 
@@ -436,6 +448,30 @@ impl PacketProtection {
         packet: &mut [u8],
         pn_offset: usize,
     ) -> Result<(), SealError> {
+        self.seal_packet(level, (0, packet_number), packet, pn_offset)
+    }
+
+    /// Protects a 1-RTT packet of a path in place, like [`Self::seal`].
+    pub fn seal_on_path(
+        &mut self,
+        path_id: u32,
+        packet_number: u64,
+        packet: &mut [u8],
+        pn_offset: usize,
+    ) -> Result<(), SealError> {
+        let number = (path_id, packet_number);
+        self.seal_packet(EncryptionLevel::OneRtt, number, packet, pn_offset)
+    }
+
+    /// Seals a packet with the number `(path_id, packet_number)`. The path is 0
+    /// except for 1-RTT packets.
+    fn seal_packet(
+        &mut self,
+        level: EncryptionLevel,
+        (path_id, packet_number): (u32, u64),
+        packet: &mut [u8],
+        pn_offset: usize,
+    ) -> Result<(), SealError> {
         if pn_offset == 0 || packet.len() < pn_offset.saturating_add(MAX_PN_LEN + SAMPLE_LEN) {
             return Err(SealError::TooShort);
         }
@@ -444,7 +480,11 @@ impl PacketProtection {
             EncryptionLevel::Handshake => 1,
             EncryptionLevel::ZeroRtt | EncryptionLevel::OneRtt => 2,
         };
-        if self.highest_sealed[space].is_some_and(|highest| packet_number <= highest) {
+        let highest = match path_id {
+            0 => self.highest_sealed[space],
+            _ => self.highest_on_paths.get(&path_id).copied(),
+        };
+        if highest.is_some_and(|highest| packet_number <= highest) {
             return Err(SealError::PacketNumberReused);
         }
         if let (EncryptionLevel::OneRtt, Some(keys)) = (level, &mut self.one_rtt) {
@@ -477,12 +517,16 @@ impl PacketProtection {
             (EncryptionLevel::ZeroRtt, _) => return Err(SealError::NoKeys),
             (EncryptionLevel::OneRtt, _) => {
                 let keys = self.one_rtt.as_mut().ok_or(SealError::NoKeys)?;
-                let sealed = keys.phases.seal(packet_number, header, payload)?;
+                let sealed = keys.phases.seal(path_id, packet_number, header, payload)?;
                 (&keys.local_header, sealed)
             }
         };
         tag.copy_from_slice(&sealed);
-        self.highest_sealed[space] = Some(packet_number);
+        if path_id == 0 {
+            self.highest_sealed[space] = Some(packet_number);
+        } else {
+            self.highest_on_paths.insert(path_id, packet_number);
+        }
 
         let (first, pn, sample) = header_parts(packet, pn_offset).ok_or(SealError::TooShort)?;
         header_key
@@ -590,7 +634,24 @@ impl PacketProtection {
         now: Instant,
         pto: Duration,
     ) -> Result<OpenedPacket, OpenError> {
+        self.open_on_path(0, header, packet_number, packet, now, pto)
+    }
+
+    /// Opens a packet of a path, like [`Self::open`]. Only 1-RTT packets have
+    /// other paths than 0.
+    pub fn open_on_path(
+        &mut self,
+        path_id: u32,
+        header: UnprotectedHeader,
+        packet_number: u64,
+        packet: &mut [u8],
+        now: Instant,
+        pto: Duration,
+    ) -> Result<OpenedPacket, OpenError> {
         let level = header.level;
+        if path_id != 0 && level != EncryptionLevel::OneRtt {
+            return Err(OpenError::KeysUnavailable);
+        }
         // The keys may be gone if another packet was opened in between.
         self.remote_header(level)?;
         let start = header.pn_offset + header.packet_number_len();
@@ -601,9 +662,10 @@ impl PacketProtection {
         let result = match (level, &self.zero_rtt) {
             (EncryptionLevel::OneRtt, _) => {
                 let keys = self.one_rtt.as_mut().ok_or(OpenError::KeysNotReady)?;
+                let number = (path_id, packet_number);
                 let phase = header.key_phase();
                 keys.phases
-                    .open(packet_number, phase, associated, payload, (now, pto))
+                    .open(number, phase, associated, payload, (now, pto))
             }
             (EncryptionLevel::ZeroRtt, Some(ZeroRttKeys::Server { keys, .. })) => {
                 open_with(&*keys.packet, packet_number, associated, payload)
@@ -680,14 +742,37 @@ impl PacketProtection {
         key_generation: u64,
         now: Instant,
     ) -> Result<(), TransportError> {
+        self.on_ack_received_on_path(0, largest_acknowledged, key_generation, now)
+    }
+
+    /// Notes a PATH_ACK frame for packets of a path, like
+    /// [`Self::on_ack_received`]. It may have arrived on another path.
+    pub fn on_ack_received_on_path(
+        &mut self,
+        path_id: u32,
+        largest_acknowledged: u64,
+        key_generation: u64,
+        now: Instant,
+    ) -> Result<(), TransportError> {
         match &mut self.one_rtt {
             Some(keys) => keys
                 .phases
-                .on_ack_received(largest_acknowledged, key_generation, now)
+                .on_ack_received((path_id, largest_acknowledged), key_generation, now)
                 .map_err(|reason| {
                     TransportError::new(TransportErrorCode::KEY_UPDATE_ERROR, reason)
                 }),
             None => Ok(()),
+        }
+    }
+
+    /// Drops what is kept of the packet numbers of a path that is closed.
+    ///
+    /// No packet may be sealed on it again: its numbers would start over and
+    /// reuse nonces. Path IDs are not used twice (RFC 10069 §3.4).
+    pub fn forget_path(&mut self, path_id: u32) {
+        self.highest_on_paths.remove(&path_id);
+        if let Some(keys) = &mut self.one_rtt {
+            keys.phases.forget_path(path_id);
         }
     }
 

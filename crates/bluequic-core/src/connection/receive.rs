@@ -446,6 +446,12 @@ impl Connection {
             Frame::Datagram { data, frame_size } => self
                 .on_datagram_frame(data, *frame_size)
                 .map_err(|error| error.with_frame_type(ty::DATAGRAM)),
+            // Without the extension they are unknown (RFC 9000 §12.4).
+            Frame::Multipath(frame) => {
+                let code = TransportErrorCode::FRAME_ENCODING_ERROR;
+                let error = TransportError::new(code, "frame of multiple paths, not negotiated");
+                Err(error.with_frame_type(frame.ty()))
+            }
             frame => self.streams.on_frame(frame),
         }
     }

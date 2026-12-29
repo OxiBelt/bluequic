@@ -1,5 +1,5 @@
-//! Transport parameters (RFC 9000 §18, RFC 9368 §3, RFC 9221 §3, RFC 9287 §3
-//! and draft-ietf-quic-reliable-stream-reset §3).
+//! Transport parameters (RFC 9000 §18, RFC 9368 §3, RFC 9221 §3, RFC 9287 §3,
+//! RFC 10069 §2.1 and draft-ietf-quic-reliable-stream-reset §3).
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -12,7 +12,7 @@ use crate::error::{TransportError, TransportErrorCode};
 use crate::types::{Side, StreamId, Version};
 
 /// Transport parameter IDs (RFC 9000 §18.2, RFC 9368 §10.1, RFC 9221 §7.1,
-/// RFC 9287 §5, draft-ietf-quic-reliable-stream-reset §8.1).
+/// RFC 9287 §5, RFC 10069 §2.1, draft-ietf-quic-reliable-stream-reset §8.1).
 mod id {
     pub(super) const ORIGINAL_DESTINATION_CONNECTION_ID: u64 = 0x00;
     pub(super) const MAX_IDLE_TIMEOUT: u64 = 0x01;
@@ -43,6 +43,7 @@ mod id {
     pub(super) const RESET_STREAM_AT: u64 = 0x1d;
     pub(super) const MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
     pub(super) const GREASE_QUIC_BIT: u64 = 0x2ab2;
+    pub(super) const INITIAL_MAX_PATH_ID: u64 = 0x3e;
 }
 
 /// The smallest `max_udp_payload_size` an endpoint may advertise.
@@ -130,6 +131,9 @@ pub struct TransportParameters {
     /// Whether the endpoint takes packets with any value of the QUIC bit
     /// (RFC 9287 §3).
     pub grease_quic_bit: bool,
+    /// The highest path ID the endpoint permits at first (RFC 10069 §2.1).
+    /// Without the parameter it does not support multiple paths.
+    pub initial_max_path_id: Option<u32>,
 }
 
 impl Default for TransportParameters {
@@ -162,6 +166,7 @@ impl Default for TransportParameters {
             max_datagram_frame_size: 0,
             reset_stream_at: false,
             grease_quic_bit: false,
+            initial_max_path_id: None,
         }
     }
 }
@@ -358,6 +363,11 @@ impl TransportParameters {
                 }
                 self.grease_quic_bit = true;
             }
+            id::INITIAL_MAX_PATH_ID => {
+                let max = u32::try_from(integer(value)?);
+                let max = max.map_err(|_| Invalid("initial_max_path_id of 2^32 or more"))?;
+                self.initial_max_path_id = Some(max);
+            }
             _ => {}
         }
         Ok(())
@@ -436,6 +446,11 @@ impl TransportParameters {
             for version in core::iter::once(&versions.chosen).chain(&versions.available) {
                 out.extend_from_slice(&version.0.to_be_bytes());
             }
+        }
+        if let Some(max) = self.initial_max_path_id {
+            put_varint(&mut out, id::INITIAL_MAX_PATH_ID);
+            put_varint(&mut out, varint_len(max.into()) as u64);
+            put_varint(&mut out, max.into());
         }
         out
     }
@@ -534,6 +549,7 @@ impl TransportParameters {
             initial_source_connection_id: _,
             retry_source_connection_id: _,
             version_information: _,
+            initial_max_path_id: _,
             #[cfg(feature = "ack-frequency")]
                 min_ack_delay: _,
             #[cfg(feature = "receive-timestamps")]
@@ -576,6 +592,7 @@ impl TransportParameters {
             retry_source_connection_id: None,
             stateless_reset_token: None,
             version_information: None,
+            initial_max_path_id: None,
             // Both concern acknowledgments, which 0-RTT packets never have, and
             // `min_ack_delay` must not be remembered.
             #[cfg(feature = "ack-frequency")]
@@ -600,6 +617,7 @@ const fn known_index(id: u64) -> Option<u32> {
         id::RESET_STREAM_AT => Some(18),
         id::MAX_DATAGRAM_FRAME_SIZE => Some(19),
         id::GREASE_QUIC_BIT => Some(23),
+        id::INITIAL_MAX_PATH_ID => Some(24),
         #[cfg(feature = "ack-frequency")]
         id::MIN_ACK_DELAY => Some(20),
         #[cfg(feature = "receive-timestamps")]

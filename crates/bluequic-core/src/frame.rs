@@ -1,10 +1,11 @@
-//! Frames (RFC 9000 §19, RFC 9221 §4, draft-ietf-quic-reliable-stream-reset
-//! §4).
+//! Frames (RFC 9000 §19, RFC 9221 §4, RFC 10069 §4,
+//! draft-ietf-quic-reliable-stream-reset §4).
 
 use alloc::vec::Vec;
 
 use crate::cid::{ConnectionId, ResetToken};
 use crate::codec::{Reader, UnexpectedEnd, VarInt, put_varint, put_varint_bytes, varint_len};
+use crate::connection::PathStatus;
 use crate::crypto::EncryptionLevel;
 use crate::error::{TransportError, TransportErrorCode};
 use crate::types::{Dir, StreamId};
@@ -67,6 +68,26 @@ pub(crate) mod ty {
     /// RFC 9221 §4. The data extends to the end of the packet.
     pub(crate) const DATAGRAM: u64 = 0x30;
     pub(crate) const DATAGRAM_LEN: u64 = 0x31;
+
+    // RFC 10069 §4.
+    pub(crate) const PATH_ACK: u64 = 0x3e;
+    pub(crate) const PATH_ACK_ECN: u64 = 0x3f;
+    pub(crate) const PATH_ABANDON: u64 = 0x3e75;
+    pub(crate) const PATH_STATUS_BACKUP: u64 = 0x3e76;
+    pub(crate) const PATH_STATUS_AVAILABLE: u64 = 0x3e77;
+    pub(crate) const PATH_NEW_CONNECTION_ID: u64 = 0x3e78;
+    pub(crate) const PATH_RETIRE_CONNECTION_ID: u64 = 0x3e79;
+    pub(crate) const MAX_PATH_ID: u64 = 0x3e7a;
+    pub(crate) const PATHS_BLOCKED: u64 = 0x3e7b;
+    pub(crate) const PATH_CIDS_BLOCKED: u64 = 0x3e7c;
+}
+
+/// The frame types of connections with multiple paths (RFC 10069 §4).
+pub(crate) const fn is_multipath(ty: u64) -> bool {
+    matches!(
+        ty,
+        ty::PATH_ACK | ty::PATH_ACK_ECN | ty::PATH_ABANDON..=ty::PATH_CIDS_BLOCKED
+    )
 }
 
 /// A frame, borrowing its data from the packet.
@@ -154,6 +175,8 @@ pub(crate) enum Frame<'a> {
         /// `max_datagram_frame_size` limits.
         frame_size: usize,
     },
+    /// A frame of a connection with multiple paths.
+    Multipath(PathFrame<'a>),
 }
 
 /// An ACK_FREQUENCY frame (draft-ietf-quic-ack-frequency-14 §4).
@@ -169,6 +192,86 @@ pub(crate) struct AckFrequency {
     pub(crate) reordering: u64,
 }
 
+/// The frames of connections with multiple paths (RFC 10069 §4).
+///
+/// Path IDs are as they came: the connection compares them with its limit, so
+/// a value of 2^32 or more never gets further.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PathFrame<'a> {
+    Ack {
+        path: u64,
+        ack: Ack<'a>,
+    },
+    Abandon {
+        path: u64,
+        error_code: TransportErrorCode,
+    },
+    Status {
+        path: u64,
+        sequence: u64,
+        status: PathStatus,
+    },
+    NewConnectionId {
+        path: u64,
+        new: NewConnectionId,
+    },
+    RetireConnectionId {
+        path: u64,
+        sequence: u64,
+    },
+    MaxPathId(u64),
+    PathsBlocked {
+        max: u64,
+    },
+    PathCidsBlocked {
+        path: u64,
+        next_sequence: u64,
+    },
+}
+
+impl PathFrame<'_> {
+    /// The type on the wire.
+    pub(crate) const fn ty(&self) -> u64 {
+        match self {
+            Self::Ack { ack, .. } if ack.ecn.is_some() => ty::PATH_ACK_ECN,
+            Self::Ack { .. } => ty::PATH_ACK,
+            Self::Abandon { .. } => ty::PATH_ABANDON,
+            Self::Status { status, .. } => match status {
+                PathStatus::Available => ty::PATH_STATUS_AVAILABLE,
+                PathStatus::Backup => ty::PATH_STATUS_BACKUP,
+            },
+            Self::NewConnectionId { .. } => ty::PATH_NEW_CONNECTION_ID,
+            Self::RetireConnectionId { .. } => ty::PATH_RETIRE_CONNECTION_ID,
+            Self::MaxPathId(_) => ty::MAX_PATH_ID,
+            Self::PathsBlocked { .. } => ty::PATHS_BLOCKED,
+            Self::PathCidsBlocked { .. } => ty::PATH_CIDS_BLOCKED,
+        }
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::Ack { .. } => debug_assert!(false, "ACK frames have a writer of their own"),
+            Self::Abandon { path, error_code } => {
+                put_fields(out, self.ty(), &[path, error_code.into_u64()]);
+            }
+            Self::Status { path, sequence, .. } | Self::RetireConnectionId { path, sequence } => {
+                put_fields(out, self.ty(), &[path, sequence]);
+            }
+            Self::NewConnectionId { path, new } => {
+                put_fields(out, self.ty(), &[path]);
+                new.write(out);
+            }
+            Self::MaxPathId(max) | Self::PathsBlocked { max } => {
+                put_fields(out, self.ty(), &[max]);
+            }
+            Self::PathCidsBlocked {
+                path,
+                next_sequence,
+            } => put_fields(out, self.ty(), &[path, next_sequence]),
+        }
+    }
+}
+
 /// A NEW_CONNECTION_ID frame (RFC 9000 §19.15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NewConnectionId {
@@ -176,6 +279,17 @@ pub(crate) struct NewConnectionId {
     pub(crate) retire_prior_to: u64,
     pub(crate) id: ConnectionId,
     pub(crate) reset_token: ResetToken,
+}
+
+impl NewConnectionId {
+    /// Appends the fields after the type and, if there is one, the path ID.
+    fn write(&self, out: &mut Vec<u8>) {
+        put_varint(out, self.sequence);
+        put_varint(out, self.retire_prior_to);
+        out.push(self.id.len() as u8);
+        out.extend_from_slice(self.id.as_slice());
+        out.extend_from_slice(self.reset_token.as_bytes());
+    }
 }
 
 impl Frame<'_> {
@@ -186,6 +300,7 @@ impl Frame<'_> {
             self,
             Self::Padding
                 | Self::Ack(_)
+                | Self::Multipath(PathFrame::Ack { .. })
                 | Self::ConnectionClose { .. }
                 | Self::ApplicationClose { .. }
         )
@@ -283,12 +398,9 @@ impl Frame<'_> {
                 let ty = by_dir(dir, ty::STREAMS_BLOCKED_BIDI, ty::STREAMS_BLOCKED_UNI);
                 put_fields(out, ty, &[limit]);
             }
-            Self::NewConnectionId(frame) => {
-                let fields = [frame.sequence, frame.retire_prior_to];
-                put_fields(out, ty::NEW_CONNECTION_ID, &fields);
-                out.push(frame.id.len() as u8);
-                out.extend_from_slice(frame.id.as_slice());
-                out.extend_from_slice(frame.reset_token.as_bytes());
+            Self::NewConnectionId(new) => {
+                put_varint(out, ty::NEW_CONNECTION_ID);
+                new.write(out);
             }
             Self::RetireConnectionId { sequence } => {
                 put_fields(out, ty::RETIRE_CONNECTION_ID, &[sequence]);
@@ -332,6 +444,7 @@ impl Frame<'_> {
                 put_varint(out, ty::DATAGRAM_LEN);
                 put_varint_bytes(out, data);
             }
+            Self::Multipath(ref frame) => frame.write(out),
         }
     }
 }
@@ -394,13 +507,14 @@ pub(crate) const fn is_known(ty: u64) -> bool {
         ty::IMMEDIATE_ACK | ty::ACK_FREQUENCY => true,
         #[cfg(feature = "receive-timestamps")]
         ty::ACK_RECEIVE_TIMESTAMPS | ty::ACK_RECEIVE_TIMESTAMPS_ECN => true,
-        _ => false,
+        _ => is_multipath(ty),
     }
 }
 
 /// Whether a frame type may be in a packet of this level (RFC 9000 §12.4,
 /// Table 3 with erratum 7365, and §12.5). Extensions are for application data
-/// only (RFC 9221 §5, draft-ietf-quic-reliable-stream-reset §4).
+/// only (RFC 9221 §5, draft-ietf-quic-reliable-stream-reset §4), and those of
+/// RFC 10069 §4 not for 0-RTT.
 pub(crate) const fn is_permitted(ty: u64, level: EncryptionLevel) -> bool {
     match level {
         EncryptionLevel::OneRtt => true,
@@ -421,7 +535,7 @@ pub(crate) const fn is_permitted(ty: u64, level: EncryptionLevel) -> bool {
             ty::IMMEDIATE_ACK | ty::ACK_FREQUENCY => false,
             #[cfg(feature = "receive-timestamps")]
             ty::ACK_RECEIVE_TIMESTAMPS | ty::ACK_RECEIVE_TIMESTAMPS_ECN => false,
-            _ => true,
+            _ => !is_multipath(ty),
         },
     }
 }

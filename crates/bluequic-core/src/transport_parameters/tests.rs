@@ -42,6 +42,7 @@ fn all() -> TransportParameters {
         max_datagram_frame_size: 65535,
         reset_stream_at: true,
         grease_quic_bit: true,
+        initial_max_path_id: Some(u32::MAX),
     }
 }
 
@@ -176,6 +177,9 @@ fn malformed_parameters_are_refused() {
         &[0x0e, 1, 1],
         // 2^60 + 1 streams.
         &[0x08, 8, 0xd0, 0, 0, 0, 0, 0, 0, 1],
+        // initial_max_path_id of 2^32, and twice.
+        &[0x3e, 8, 0xc0, 0, 0, 1, 0, 0, 0, 0],
+        &[0x3e, 1, 1, 0x3e, 1, 1],
         // A flag with a value, and a connection ID of 21 bytes.
         &[0x0c, 1, 0],
         &[
@@ -280,6 +284,8 @@ fn remembered_parameters_leave_out_the_old_connection() {
     assert_eq!(remembered.max_ack_delay, 25);
     assert_eq!(remembered.stateless_reset_token, None);
     assert_eq!(remembered.preferred_address, None);
+    // RFC 10069 §2.1.
+    assert_eq!(remembered.initial_max_path_id, None);
     assert_eq!(remembered.initial_max_data, all().initial_max_data);
     assert_eq!(remembered.max_datagram_frame_size, 65535);
     assert!(remembered.reset_stream_at);
