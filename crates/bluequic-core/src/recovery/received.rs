@@ -208,8 +208,8 @@ impl ReceivedPackets {
         self.unacknowledged > 0
     }
 
-    /// Writes an ACK frame if `out` does not become longer than `limit`,
-    /// leaving out the oldest ranges if necessary.
+    /// Writes an ACK frame if `out` stays shorter than `limit`, leaving out the
+    /// oldest ranges if necessary. The byte that stays is for a PING frame.
     pub(crate) fn write_ack(
         &mut self,
         out: &mut Vec<u8>,
@@ -223,7 +223,6 @@ impl ReceivedPackets {
             self.on_reported();
             return;
         };
-        // One byte must stay for a PING frame.
         let limit = limit.saturating_sub(1);
         let delay = now.saturating_duration_since(received).as_micros() >> delay_exponent;
         let delay = u64::try_from(delay).unwrap_or(u64::MAX).min((1 << 62) - 1);
