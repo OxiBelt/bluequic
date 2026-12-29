@@ -302,8 +302,7 @@ impl Endpoint {
                 let [bits, reserved @ ..] = random;
                 // Clients must cope with versions that nobody has (§6.3).
                 let reserved = u32::from_be_bytes(reserved) & 0xf0f0_f0f0 | 0x0a0a_0a0a;
-                let offered = server.versions.offered.iter().copied();
-                let offered = offered.filter(|offered| server.implements(*offered));
+                let offered = server.accepted(&server.versions.offered);
                 let versions: Vec<_> = iter::once(Version(reserved)).chain(offered).collect();
                 write_version_negotiation(out, bits, src_cid, dst_cid, &versions);
                 out.len()
@@ -421,7 +420,7 @@ impl Endpoint {
         let mut params = local_parameters(&self.config, &server.transport, local_id.0);
         params.version_information = Some(VersionInformation {
             chosen: version,
-            available: server.versions.deployed.clone(),
+            available: server.accepted(&server.versions.deployed),
         });
         params.stateless_reset_token = Some(local_id.1);
         params.disable_active_migration = !server.migration;

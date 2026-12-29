@@ -87,6 +87,29 @@ fn a_server_offers_what_it_is_configured_with() {
     assert!(network.server.validated.is_empty());
 }
 
+/// A client compares both lists, so what a server cannot use is in neither.
+#[test]
+fn a_server_names_only_versions_that_it_accepts() {
+    let unknown = Version(0x709a_50c4);
+    let mut config = server(&[V1]);
+    config.versions.offered = vec![V2, unknown, V1];
+    config.versions.deployed = vec![Version::NEGOTIATION, V2, unknown, V1];
+    let mut network = Network::new(config.clone());
+    network.connect(client(&[V1]));
+    network.run(ms(200));
+    let params = network.client.conn().session().peer_transport_parameters();
+    let params = TransportParameters::decode(Side::Server, params.unwrap()).unwrap();
+    assert_eq!(params.version_information.unwrap().available, [V1]);
+
+    let mut network = Network::new(config);
+    network.connect(client(&[V2]));
+    network.run(ms(50));
+    let Some(ConnectionError::VersionMismatch { supported }) = network.client.is_lost() else {
+        panic!("{:?}", network.client.events);
+    };
+    assert_eq!(supported[1..], [V1]);
+}
+
 #[test]
 fn a_client_needs_versions_that_it_implements() {
     let mut network = Network::new(server_config());

@@ -231,10 +231,12 @@ pub struct ServerVersions {
     /// preference.
     pub acceptable: Vec<Version>,
     /// The versions this server names to a client whose version it does not
-    /// accept.
+    /// accept. Those that are not [`acceptable`](Self::acceptable) have no
+    /// effect.
     pub offered: Vec<Version>,
     /// The versions that every server of the deployment uses. Clients learn
     /// them in the handshake and check that nobody made them take a worse one.
+    /// Those that are not [`acceptable`](Self::acceptable) have no effect.
     pub deployed: Vec<Version>,
 }
 
@@ -316,13 +318,20 @@ impl ServerConfig {
         }
     }
 
+    /// Those of these versions that a connection can use. A client must not hear
+    /// of others: it would take the difference for an attack.
+    pub(crate) fn accepted(&self, versions: &[Version]) -> Vec<Version> {
+        let versions = versions.iter().copied();
+        versions.filter(|version| self.accepts(*version)).collect()
+    }
+
     /// Whether a connection can use this version.
     pub(crate) fn accepts(&self, version: Version) -> bool {
         self.versions.acceptable.contains(&version) && self.implements(version)
     }
 
     /// Whether the transport and TLS have this version.
-    pub(crate) fn implements(&self, version: Version) -> bool {
+    fn implements(&self, version: Version) -> bool {
         version.is_supported() && self.crypto.supports_version(version)
     }
 }
@@ -362,8 +371,9 @@ pub struct ClientConfig {
     /// server. It can save a round trip. Using a token twice lets observers
     /// link the connections (RFC 9000 §8.1.3).
     ///
-    /// It is of use only if the connection starts in the version of QUIC that
-    /// the earlier one had, which the token tells (RFC 9369 §5).
+    /// It is of use only if [`first_version`](Self::first_version) is the
+    /// version of QUIC that the earlier connection had in the end, which the
+    /// token tells (RFC 9369 §5).
     ///
     /// [`Event::NewToken`]: crate::Event::NewToken
     pub token: Vec<u8>,
