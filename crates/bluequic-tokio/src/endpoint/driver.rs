@@ -122,7 +122,7 @@ impl EndpointDriver {
                 Ok(received) => more |= received,
                 Err(error) => {
                     let sockets = &mut self.shared.lock().sockets;
-                    if !sockets.is_retired(receiver.id) {
+                    if sockets.is_essential(receiver.id) {
                         return Err(error);
                     }
                     // Those who cannot move away run into their idle timeout.
@@ -225,7 +225,7 @@ fn dispatch(
         }
         Some(DatagramEvent::Incoming(incoming)) => {
             // At a retired socket, the endpoint only waits for the end.
-            if state.closed || state.sockets.is_retired(socket) {
+            if state.closed || !state.sockets.is_available(socket) {
                 Shared::refuse(state, incoming);
             } else {
                 state.incoming.push_back(incoming);

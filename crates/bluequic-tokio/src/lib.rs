@@ -65,7 +65,7 @@ pub use bluequic_core as bluequic;
 pub use bluequic_core::ResetAtError;
 
 pub use crate::connection::{Connecting, Connection, HandshakeCompleted};
-pub use crate::endpoint::{Endpoint, EndpointBuilder, Incoming};
+pub use crate::endpoint::{Endpoint, EndpointBuilder, Incoming, LocalSocket};
 pub use crate::error::{
     ClosedStream, ConnectError, ConnectionError, ReadError, SendDatagramError, WriteError,
 };

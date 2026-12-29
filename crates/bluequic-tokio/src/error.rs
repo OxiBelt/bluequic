@@ -231,6 +231,8 @@ impl From<ConnectionError> for SendDatagramError {
 pub enum ConnectError {
     /// The endpoint was closed or its task ended.
     EndpointStopped,
+    /// The endpoint does not have this socket, or no longer.
+    SocketRetired,
     /// The transport refused the configuration or the address.
     Refused(bluequic_core::ConnectError),
 }
@@ -239,6 +241,7 @@ impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EndpointStopped => f.write_str("the endpoint stopped"),
+            Self::SocketRetired => f.write_str("the endpoint does not use this socket"),
             Self::Refused(err) => err.fmt(f),
         }
     }
@@ -247,7 +250,7 @@ impl fmt::Display for ConnectError {
 impl std::error::Error for ConnectError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::EndpointStopped => None,
+            Self::EndpointStopped | Self::SocketRetired => None,
             Self::Refused(err) => Some(err),
         }
     }

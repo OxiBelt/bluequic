@@ -29,12 +29,14 @@ use crate::socket::{DatagramSocket, UdpSocket};
 
 mod driver;
 mod incoming;
+mod local_socket;
 mod sockets;
 
 use driver::EndpointDriver;
 pub use incoming::Incoming;
+pub use local_socket::LocalSocket;
 use sockets::{Held, Sockets};
-pub(crate) use sockets::{InUse, Links};
+pub(crate) use sockets::{InUse, Links, SocketLink};
 
 /// Received datagrams a connection's task has not handled yet. More are
 /// dropped.
@@ -80,9 +82,14 @@ impl State {
     /// Has the endpoint's task see whether a socket can be closed. For when a
     /// connection attempt was decided on, which kept its socket open.
     fn check_sockets(&mut self) {
-        if self.sockets.has_retired()
-            && let Some(waker) = self.driver.take()
-        {
+        if self.sockets.has_retired() {
+            self.wake_driver();
+        }
+    }
+
+    /// Has the endpoint's task look at the sockets and connections again.
+    fn wake_driver(&mut self) {
+        if let Some(waker) = self.driver.take() {
             waker.wake();
         }
     }
@@ -170,9 +177,7 @@ impl Shared {
             Self::refuse(state, incoming);
         }
         self.incoming.notify_waiters();
-        if let Some(waker) = state.driver.take() {
-            waker.wake();
-        }
+        state.wake_driver();
     }
 }
 
@@ -196,8 +201,8 @@ impl Drop for Handle {
 
 /// A QUIC endpoint: a socket that carries any number of connections, as a
 /// client, a server or both. It can move to another socket
-/// ([`rebind`](Self::rebind)), and a server can have more than one
-/// ([`EndpointBuilder::add_socket`]).
+/// ([`rebind`](Self::rebind)) and have more than one
+/// ([`add_socket`](Self::add_socket), [`EndpointBuilder::add_socket`]).
 ///
 /// Clones are handles to the same endpoint. When the last one is dropped, it
 /// accepts nothing more, and its sockets close after its last connection is
@@ -229,6 +234,33 @@ impl Endpoint {
         remote: SocketAddr,
         server_name: &str,
     ) -> Result<Connecting, ConnectError> {
+        self.start_connection(config, None, remote, server_name)
+    }
+
+    /// Starts a connection from a socket that was added to the endpoint.
+    ///
+    /// The connection does not depend on the main socket, so it stays where it
+    /// is when the endpoint [moves](Self::rebind). It goes on from the main
+    /// socket at the next move after its own socket was closed.
+    ///
+    /// Like [`connect`](Self::connect) otherwise.
+    pub fn connect_from(
+        &self,
+        socket: &LocalSocket,
+        config: ClientConfig,
+        remote: SocketAddr,
+        server_name: &str,
+    ) -> Result<Connecting, ConnectError> {
+        self.start_connection(config, Some(socket), remote, server_name)
+    }
+
+    fn start_connection(
+        &self,
+        config: ClientConfig,
+        socket: Option<&LocalSocket>,
+        remote: SocketAddr,
+        server_name: &str,
+    ) -> Result<Connecting, ConnectError> {
         #[cfg(feature = "ack-frequency")]
         let config = {
             let mut config = config;
@@ -241,7 +273,16 @@ impl Endpoint {
         if state.closed {
             return Err(ConnectError::EndpointStopped);
         }
-        let (now, socket) = (shared.clock.now(), state.sockets.main());
+        let socket = match socket {
+            Some(socket)
+                if !socket.is_of(&self.0.0) || !state.sockets.is_available(socket.id()) =>
+            {
+                return Err(ConnectError::SocketRetired);
+            }
+            Some(socket) => socket.id(),
+            None => state.sockets.main(),
+        };
+        let now = shared.clock.now();
         let (handle, connection) = state
             .transport
             .connect(now, config, socket, remote, server_name)
@@ -337,6 +378,42 @@ impl Endpoint {
     /// Like [`rebind`](Self::rebind) otherwise. Fails only if the endpoint was
     /// closed or has this very socket already.
     pub fn rebind_to(&self, socket: Arc<dyn DatagramSocket>) -> io::Result<()> {
+        self.start_socket(socket, true)?;
+        Ok(())
+    }
+
+    /// Has the endpoint use another UDP socket, bound to `addr`, next to those
+    /// it has.
+    ///
+    /// Works outside a runtime too. Like [`add_socket`](Self::add_socket)
+    /// otherwise.
+    pub fn bind_another(&self, addr: SocketAddr) -> io::Result<LocalSocket> {
+        let socket = {
+            let _guard = self.0.0.runtime.enter();
+            UdpSocket::bind(addr)?
+        };
+        self.add_socket(Arc::new(socket))
+    }
+
+    /// Has the endpoint use `socket` next to those it has, for example one on
+    /// another network that the device is connected to.
+    ///
+    /// Connections start there with [`connect_from`](Self::connect_from), and a
+    /// server accepts clients there. It stays until it is
+    /// [retired](LocalSocket::retire) or fails, also when the endpoint
+    /// [moves](Self::rebind). Unlike the sockets that the endpoint started
+    /// with, it can fail without ending the endpoint.
+    ///
+    /// Fails only if the endpoint was closed or has this very socket already.
+    pub fn add_socket(&self, socket: Arc<dyn DatagramSocket>) -> io::Result<LocalSocket> {
+        self.start_socket(socket, false)
+    }
+
+    fn start_socket(
+        &self,
+        socket: Arc<dyn DatagramSocket>,
+        is_main: bool,
+    ) -> io::Result<LocalSocket> {
         let state = &mut *self.0.0.lock();
         if state.closed {
             let error = ConnectError::EndpointStopped;
@@ -346,23 +423,31 @@ impl Endpoint {
             let reason = "the endpoint has this socket already";
             return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
         }
-        let link = Arc::downgrade(&socket);
-        let id = state.sockets.replace_main(socket);
+        let weak = Arc::downgrade(&socket);
+        let id = if is_main {
+            state.sockets.replace_main(socket)
+        } else {
+            state.sockets.add(socket)
+        };
+        let link = SocketLink {
+            id,
+            socket: weak,
+            is_main,
+        };
         for connection in state.connections.values_mut() {
-            connection.sockets.add(&mut state.sockets, id);
+            if is_main {
+                connection.sockets.add_main(&mut state.sockets, id);
+            }
             // Fails when the connection's task just ended.
-            let _ = connection.answers.send(Answer::Socket(id, link.clone()));
+            let _ = connection.answers.send(Answer::Socket(link.clone()));
         }
-        // It has to receive there.
-        if let Some(waker) = state.driver.take() {
-            waker.wake();
-        }
-        Ok(())
+        state.wake_driver();
+        Ok(LocalSocket::new(&self.0.0, link))
     }
 
-    /// The address that the socket is bound to: the one the endpoint started
-    /// with or moved to last, not those
-    /// [added](EndpointBuilder::add_socket) to it.
+    /// The address that the main socket is bound to: the one the endpoint
+    /// started with or moved to last, not those [added](Self::add_socket) to
+    /// it.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         let state = self.0.0.lock();
         match state.sockets.get(state.sockets.main()) {
