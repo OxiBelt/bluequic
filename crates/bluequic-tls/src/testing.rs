@@ -157,6 +157,11 @@ pub(crate) fn server(config: &impl ServerCrypto) -> Peer {
     server_with(config, params(SERVER_MAX_DATA))
 }
 
+/// A server that gets its parameters after the ClientHello.
+pub(crate) fn open_server(config: &impl ServerCrypto) -> Peer {
+    Peer::new(concrete(config.start_open_session(Version::V1).unwrap()))
+}
+
 /// Handshake bytes and the level they are sent at.
 pub(crate) type Message = (EncryptionLevel, Vec<u8>);
 

@@ -1,5 +1,6 @@
 //! What the connections of an endpoint share (RFC 9000 §5.2).
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -11,7 +12,7 @@ use crate::cid::{ConnectionId, MAX_CID_LEN, ResetToken};
 use crate::config::{ClientConfig, EndpointConfig, ServerConfig};
 use crate::connection::{
     ConnectError, Connection, ConnectionError, ConnectionEvent, Datagram, EndpointEvent, MIN_MTU,
-    Setup, SetupRole, ToConnection, ToEndpoint, local_parameters,
+    Setup, SetupRole, ToConnection, ToEndpoint, client_setup, local_parameters,
 };
 use crate::crypto::CryptoError;
 use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
@@ -442,10 +443,14 @@ impl Endpoint {
                 stateless_reset_token: token,
             });
         }
-        let params = params
-            .encode(Side::Server)
-            .map_err(|_| internal("the configuration has invalid values"))?;
-        let session = server.crypto.start_session(version, params);
+        let encoded = params.encode(Side::Server);
+        let encoded = encoded.map_err(|_| internal("the configuration has invalid values"))?;
+        let (session, undecided) = if server.may_change_from(version) {
+            let session = server.crypto.start_open_session(version);
+            (session, Some(Box::new(params)))
+        } else {
+            (server.crypto.start_session(version, encoded), None)
+        };
         let session = session.map_err(|_| internal("the TLS session does not start"))?;
         let keys = (server.crypto).initial_keys(version, &incoming.dst_id, Side::Server);
         let setup = Setup {
@@ -453,6 +458,7 @@ impl Endpoint {
             version,
             role: SetupRole::Server {
                 config: server,
+                undecided,
                 preferred_id,
                 is_validated: incoming.is_address_validated(),
             },
@@ -554,30 +560,19 @@ impl Endpoint {
         if let Some(version) = config.unusable_version() {
             return Err(CryptoError::UnsupportedVersion(version).into());
         }
-        let version = config.first_version;
         let local_id = self.new_id()?;
-        let mut params = local_parameters(&self.config, &config.transport, local_id.0);
-        params.version_information = Some(VersionInformation {
-            chosen: version,
-            available: config.versions.clone(),
-        });
-        let params = params.encode(Side::Client);
-        let params = params.map_err(ConnectError::InvalidConfiguration)?;
-        let mut remote_id = [0; MIN_INITIAL_ID];
-        self.config.random.fill(&mut remote_id)?;
-        let remote_id = ConnectionId::new(&remote_id).unwrap_or(ConnectionId::EMPTY);
-        let crypto = &config.crypto;
-        let setup = Setup {
-            endpoint: self.config.clone(),
+        let version = config.first_version;
+        let setup = client_setup(
+            &self.config,
+            config,
+            server_name.into(),
             version,
-            session: crypto.start_session(version, server_name, params)?,
-            initial_keys: crypto.initial_keys(version, &remote_id, Side::Client)?,
-            role: SetupRole::Client { config },
-            remote,
-            local: LocalAddress { socket, ip: None },
+            false,
             local_id,
-            remote_id,
-        };
+            remote,
+            LocalAddress { socket, ip: None },
+        )?;
+        let remote_id = setup.remote_id;
         let connection = Connection::new(setup, remote_id, now).map_err(ConnectError::Transport)?;
 
         let handle = self.new_handle();

@@ -17,7 +17,7 @@ use browntls::pki_types::ServerName;
 
 use crate::error::ConfigError;
 use crate::keys::{InitialSuite, quic_version};
-use crate::session::TlsSession;
+use crate::session::{Source, TlsSession};
 
 /// A client's TLS configuration, checked for use with QUIC.
 ///
@@ -175,6 +175,12 @@ impl ServerCrypto for ServerConfig {
         TlsSession::server(self.tls.clone(), version, transport_parameters)
             .map(|session| Box::new(session) as Box<dyn Session>)
             .map_err(start_error)
+    }
+
+    fn start_open_session(&self, version: Version) -> Result<Box<dyn Session>, CryptoError> {
+        let source = Source::Fixed(self.clone());
+        let session = TlsSession::accepting_server(source, quic_version(version)?, None);
+        Ok(Box::new(session))
     }
 }
 

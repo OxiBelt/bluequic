@@ -2,6 +2,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
@@ -44,6 +45,7 @@ mod start;
 mod stats;
 mod timers;
 mod transmit;
+mod versions;
 
 use close::State;
 pub use error::{ConnectError, ConnectionError};
@@ -51,6 +53,8 @@ pub(crate) use handshake::local_parameters;
 pub(crate) use mtu::MIN_MTU;
 use path::{Addresses, Path};
 pub use stats::PathStats;
+pub(crate) use versions::client_setup;
+use versions::{Restart, Versions};
 
 /// Something that happened to a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,8 +66,9 @@ pub enum Event {
     /// The handshake is confirmed (RFC 9001 §4.1.2): the peer completed it
     /// too.
     HandshakeConfirmed,
-    /// The server refused 0-RTT data. All streams opened so far are gone, and
-    /// stream IDs start from the beginning again.
+    /// The server refused 0-RTT data, or does not have the version of QUIC that
+    /// the client started in. All streams opened so far are gone, and stream IDs
+    /// start from the beginning again. This happens once at most.
     ZeroRttRejected,
     /// Something happened to a stream.
     Stream(StreamEvent),
@@ -172,8 +177,17 @@ enum Role {
         /// Where the connection started: packets may still come from there
         /// after a move to the preferred address.
         first_remote: SocketAddr,
+        /// What a second attempt in another version needs, while the server may
+        /// still ask for one.
+        restart: Option<Box<Restart>>,
+        /// The version of the second pair of Initial keys, if there is one.
+        other_keys: Option<Version>,
     },
-    Server(Arc<ServerConfig>),
+    Server {
+        config: Arc<ServerConfig>,
+        /// The transport parameters to send, until the version is decided.
+        undecided: Option<Box<TransportParameters>>,
+    },
 }
 
 /// Whether a client sends 0-RTT data.
@@ -203,9 +217,15 @@ pub(crate) struct Setup {
 pub(crate) enum SetupRole {
     Client {
         config: crate::config::ClientConfig,
+        server_name: String,
+        /// Whether a Version Negotiation packet led to this attempt.
+        is_second_attempt: bool,
     },
     Server {
         config: Arc<ServerConfig>,
+        /// The transport parameters, if the session waits for them and the
+        /// version may change.
+        undecided: Option<Box<TransportParameters>>,
         /// The second connection ID, for the preferred address.
         preferred_id: Option<(ConnectionId, ResetToken)>,
         /// Whether a token proved the address of the client.
@@ -236,7 +256,7 @@ pub(crate) enum SetupRole {
 /// the server's signature, and only this connection waits for it.
 pub struct Connection {
     side: Side,
-    version: Version,
+    versions: Versions,
     endpoint: Arc<EndpointConfig>,
     config: Arc<TransportConfig>,
     role: Role,
@@ -348,17 +368,29 @@ impl Connection {
     ) -> Result<Self, TransportError> {
         let (local_id, local_token) = setup.local_id;
         let mut local_ids = LocalIds::new(local_id, local_token);
+        let versions = Versions::new(setup.version, &setup.role);
+        let mut may_offer_zero_rtt = false;
         let (side, config, role, is_validated) = match setup.role {
-            SetupRole::Client { config } => {
+            SetupRole::Client {
+                config,
+                server_name,
+                is_second_attempt,
+            } => {
+                // The application has heard already that there is none.
+                may_offer_zero_rtt = !is_second_attempt;
+                let transport = config.transport.clone();
                 let role = Role::Client {
-                    crypto: config.crypto,
+                    crypto: config.crypto.clone(),
                     token: handshake::token_to_send(setup.version, &config.token),
                     first_remote: setup.remote,
+                    restart: (!is_second_attempt).then(|| Restart::new(config, server_name)),
+                    other_keys: None,
                 };
-                (Side::Client, config.transport, role, true)
+                (Side::Client, transport, role, true)
             }
             SetupRole::Server {
                 config,
+                undecided,
                 preferred_id,
                 is_validated,
             } => {
@@ -366,7 +398,8 @@ impl Connection {
                     local_ids.issue_preferred(id, token);
                 }
                 let transport = config.transport.clone();
-                (Side::Server, transport, Role::Server(config), is_validated)
+                let role = Role::Server { config, undecided };
+                (Side::Server, transport, role, is_validated)
             }
         };
         let addresses = Addresses {
@@ -376,7 +409,7 @@ impl Connection {
         let datagrams = Datagrams::new(config.datagram_send_buffer, config.datagram_receive_buffer);
         let mut connection = Self {
             side,
-            version: setup.version,
+            versions,
             path: Path::new(&config, addresses, 0, 0, is_validated),
             first_local: setup.local,
             streams: Streams::new(side, stream_config(&config)),
@@ -436,7 +469,9 @@ impl Connection {
         connection.path.state.congestion.set_seed(random);
         connection.skip_at = 1 + (random >> 1) % 64;
         if side.is_client() {
-            connection.offer_zero_rtt()?;
+            if may_offer_zero_rtt {
+                connection.offer_zero_rtt()?;
+            }
             connection.drive_handshake(now)?;
         }
         Ok(connection)
@@ -495,6 +530,9 @@ impl Connection {
 
     /// The TLS session. Downcasting it to its type gives access to what only
     /// that type has.
+    ///
+    /// It is another session once a client starts again in another version of
+    /// QUIC, which can happen until the first genuine packet of the server.
     pub fn session(&self) -> &dyn Session {
         &*self.session
     }
@@ -582,9 +620,10 @@ impl Connection {
         self.side
     }
 
-    /// The version of QUIC in use.
+    /// The version of QUIC in use. It can change until the handshake is
+    /// complete, but not after that.
     pub fn version(&self) -> Version {
-        self.version
+        self.versions.current()
     }
 
     /// Where the connection currently sends to. It may change.
@@ -811,7 +850,7 @@ impl fmt::Debug for Connection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Connection")
             .field("side", &self.side)
-            .field("version", &self.version)
+            .field("version", &self.versions.current())
             .field("remote", &self.path.addresses.remote)
             .field("state", &self.state)
             .field("complete", &self.is_complete)

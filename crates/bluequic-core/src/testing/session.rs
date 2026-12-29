@@ -40,6 +40,8 @@ const TICKET: u8 = 5;
 #[cfg(feature = "extended-key-update")]
 pub(super) const EXTENDED_KEY_UPDATE: u8 = 6;
 
+const ZERO_RTT: &[u8] = b"0-rtt";
+
 /// The TLS alerts the handshake raises (RFC 9846 §6).
 pub(super) const UNEXPECTED_MESSAGE: u8 = 10;
 const DECODE_ERROR: u8 = 50;
@@ -65,13 +67,25 @@ impl Flight {
     }
 }
 
+/// A Hello whose answer depends on the version.
+struct Undecided {
+    hello: Message,
+    transport_parameters: Vec<u8>,
+}
+
 /// A session of [`TestCrypto`](super::TestCrypto).
 ///
 /// [`TestSession::hold`] makes it wait as a session does that needs an answer
 /// from outside.
 pub struct TestSession {
     side: Side,
+    /// The version of QUIC that the session started in, and the one in use.
+    original_version: Version,
     version: Version,
+    /// Whether this server waits for its transport parameters once it has the
+    /// Hello, and the Hello.
+    is_open: bool,
+    undecided: Option<Undecided>,
     transport_parameters: Vec<u8>,
     alpn_protocols: Vec<Vec<u8>>,
     server_name: String,
@@ -107,7 +121,10 @@ impl TestSession {
     ) -> Self {
         let mut session = Self {
             side,
+            original_version: version,
             version,
+            is_open: false,
+            undecided: None,
             transport_parameters,
             alpn_protocols: config.alpn_protocols.clone(),
             server_name: String::from(server_name),
@@ -147,10 +164,17 @@ impl TestSession {
             session.send(HELLO, &body, None);
             session.expected = Some(ACCEPT);
             if session.ticket.is_some() {
-                let secret = session.level_secret(b"0-rtt");
+                let secret = session.level_secret(ZERO_RTT);
                 session.zero_rtt_keys = Some(keys(secret, side).local);
             }
         }
+        session
+    }
+
+    /// A server without its transport parameters.
+    pub(super) fn open(version: Version, config: &TestCrypto) -> Self {
+        let mut session = Self::new(Side::Server, version, "", Vec::new(), config);
+        session.is_open = true;
         session
     }
 
@@ -191,7 +215,7 @@ impl TestSession {
         let (version, remembered) = split_ticket(ticket);
         let decode = |encoded| TransportParameters::decode(self.side, encoded);
         match (decode(&self.transport_parameters), decode(remembered)) {
-            (Ok(now), Ok(then)) if version == Some(self.version) => {
+            (Ok(now), Ok(then)) if version == Some(self.original_version) => {
                 self.accepts_zero_rtt && now.permits_zero_rtt_under(&then)
             }
             _ => false,
@@ -249,6 +273,14 @@ impl TestSession {
                     "handshake data after a change of keys",
                 ));
             }
+            if self.is_open && message.kind == HELLO {
+                self.expected = None;
+                self.undecided = Some(Undecided {
+                    transport_parameters: transport_parameters(&message)?,
+                    hello: message,
+                });
+                return Ok(());
+            }
             self.handle(&message)?;
         }
         Ok(())
@@ -267,7 +299,7 @@ impl TestSession {
                 let accepted = self.accepts(take_field(&mut body)?);
                 self.zero_rtt_accepted = Some(accepted);
                 if accepted {
-                    let secret = self.level_secret(b"0-rtt");
+                    let secret = self.level_secret(ZERO_RTT);
                     self.zero_rtt_keys = Some(keys(secret, self.side).remote);
                 }
                 #[cfg(feature = "extended-key-update")]
@@ -345,7 +377,12 @@ impl TestSession {
     }
 
     fn level_secret(&self, level: &[u8]) -> [u8; TAG_LEN] {
-        checksum(&[level, &self.version.0.to_be_bytes(), &self.secret])
+        let version = if level == ZERO_RTT {
+            self.original_version
+        } else {
+            self.version
+        };
+        checksum(&[level, &version.0.to_be_bytes(), &self.secret])
     }
 }
 
@@ -405,7 +442,33 @@ impl Session for TestSession {
     }
 
     fn is_handshaking(&self) -> bool {
-        self.expected.is_some()
+        self.expected.is_some() || self.undecided.is_some()
+    }
+
+    fn undecided_client_parameters(&self) -> Option<&[u8]> {
+        let undecided = self.undecided.as_ref();
+        undecided.map(|undecided| undecided.transport_parameters.as_slice())
+    }
+
+    fn set_version(&mut self, version: Version) -> Result<(), CryptoError> {
+        if !version.is_supported() {
+            return Err(CryptoError::UnsupportedVersion(version));
+        }
+        let is_early = self.undecided.is_some() || self.expected == Some(ACCEPT);
+        if !is_early {
+            return Err(CryptoError::Other("too late for another version".into()));
+        }
+        self.version = version;
+        Ok(())
+    }
+
+    fn set_transport_parameters(&mut self, encoded: Vec<u8>) -> Result<(), TransportError> {
+        self.transport_parameters = encoded;
+        self.is_open = false;
+        match self.undecided.take() {
+            Some(undecided) => self.handle(&undecided.hello),
+            None => Ok(()),
+        }
     }
 
     fn peer_transport_parameters(&self) -> Option<&[u8]> {
@@ -498,6 +561,14 @@ impl fmt::Debug for TestSession {
             .field("held", &self.held)
             .finish_non_exhaustive()
     }
+}
+
+/// The transport parameters in a Hello.
+fn transport_parameters(hello: &Message) -> Result<Vec<u8>, TransportError> {
+    let mut body = hello.body.as_slice();
+    take_field(&mut body)?;
+    take_field(&mut body)?;
+    Ok(take_field(&mut body)?.to_vec())
 }
 
 struct Message {

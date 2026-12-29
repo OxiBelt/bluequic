@@ -35,6 +35,19 @@
 //! downcast to the concrete session and give it the answer. The transport
 //! then repeats step 3, where the session reports what the answer led to.
 //!
+//! # Several versions of QUIC
+//!
+//! A server that can go on in another version than the client started in
+//! (RFC 9368 §2.3) has to read the ClientHello before it decides on the
+//! version and on its transport parameters. Its session comes from
+//! [`ServerCrypto::start_open_session`] and stops once it has the
+//! ClientHello. [`Session::undecided_client_parameters`] then returns what the
+//! decision needs. The transport calls [`Session::set_version`] if the version
+//! changes, [`Session::set_transport_parameters`], and repeats step 3.
+//!
+//! A client learns of the change from the server's first packet, and calls
+//! [`Session::set_version`] before the session reads what is in it.
+//!
 //! # 0-RTT
 //!
 //! A client that resumes has [`Session::zero_rtt_keys`] and
@@ -195,6 +208,11 @@ pub trait ServerCrypto: InitialCrypto {
         version: Version,
         transport_parameters: Vec<u8>,
     ) -> Result<Box<dyn Session>, CryptoError>;
+
+    /// Accepts a handshake of a client that started in `version`. The session
+    /// waits for [`Session::set_transport_parameters`] once it has the
+    /// ClientHello.
+    fn start_open_session(&self, version: Version) -> Result<Box<dyn Session>, CryptoError>;
 }
 
 /// The TLS session of one connection.
@@ -235,6 +253,30 @@ pub trait Session: Any + Send {
     /// must not return parameters that the peer can still replace, as it can
     /// after a HelloRetryRequest.
     fn peer_transport_parameters(&self) -> Option<&[u8]>;
+
+    /// The transport parameters that the client offers, while a session from
+    /// [`ServerCrypto::start_open_session`] waits for
+    /// [`Self::set_transport_parameters`]; `None` at any other time.
+    ///
+    /// They decide on the version of QUIC and nothing else, because
+    /// [`Self::peer_transport_parameters`] may be different: what a client puts
+    /// into the outer ClientHello of Encrypted Client Hello is for everyone to
+    /// see.
+    fn undecided_client_parameters(&self) -> Option<&[u8]>;
+
+    /// Changes the version of QUIC. It applies to the Handshake and 1-RTT keys
+    /// and to the tickets that a server issues. 0-RTT, and the ticket that the
+    /// client resumes with, stay with the version that the session started in
+    /// (RFC 9369 §4.1, §5).
+    ///
+    /// A client calls it before the session read anything, a server while
+    /// [`Self::undecided_client_parameters`] returns some.
+    fn set_version(&mut self, version: Version) -> Result<(), CryptoError>;
+
+    /// Sets the transport parameters of a server and ends the wait of a session
+    /// from [`ServerCrypto::start_open_session`]. An error means what one of
+    /// [`Self::read_handshake`] means.
+    fn set_transport_parameters(&mut self, encoded: Vec<u8>) -> Result<(), TransportError>;
 
     /// The server's transport parameters of an earlier connection, which apply
     /// to the 0-RTT data that a client sends (RFC 9000 §7.4.1).

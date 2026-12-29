@@ -67,7 +67,7 @@ impl Connection {
                 !self.remote_ids.is_zero_length()
                     && !(self.peer.disable_active_migration && is_first)
             }
-            Role::Server(_) => false,
+            Role::Server { .. } => false,
         }
     }
 
@@ -95,7 +95,7 @@ impl Connection {
             Role::Client { first_remote, .. } => {
                 [self.path.addresses.remote, *first_remote].contains(&addresses.remote)
             }
-            Role::Server(config) => {
+            Role::Server { config, .. } => {
                 // At the preferred address, the client may have any address:
                 // `disable_active_migration` does not concern it (§18.2), and
                 // a NAT may show another one there (§9.6.3). Without knowing

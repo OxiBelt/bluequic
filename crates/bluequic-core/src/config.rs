@@ -228,7 +228,8 @@ impl Default for TransportConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerVersions {
     /// The versions this server accepts connections in, by descending
-    /// preference.
+    /// preference. A client that starts in one of them and has a better one that
+    /// is compatible gets the better one (RFC 9368 §2.3).
     pub acceptable: Vec<Version>,
     /// The versions this server names to a client whose version it does not
     /// accept. Those that are not [`acceptable`](Self::acceptable) have no
@@ -330,6 +331,14 @@ impl ServerConfig {
         self.versions.acceptable.contains(&version) && self.implements(version)
     }
 
+    /// Whether a client that started in this version may get another one.
+    pub(crate) fn may_change_from(&self, version: Version) -> bool {
+        let mut others = self.versions.acceptable.iter();
+        others.any(|other| {
+            *other != version && version.is_compatible_with(*other) && self.implements(*other)
+        })
+    }
+
     /// Whether the transport and TLS have this version.
     fn implements(&self, version: Version) -> bool {
         version.is_supported() && self.crypto.supports_version(version)
@@ -353,7 +362,9 @@ impl fmt::Debug for ServerConfig {
 pub struct ClientConfig {
     /// The TLS configuration.
     pub crypto: Arc<dyn ClientCrypto>,
-    /// The versions of QUIC to use, by descending preference. The transport and
+    /// The versions of QUIC to use, by descending preference. The server
+    /// decides among them if they are compatible with the
+    /// [first one](Self::first_version). The transport and
     /// the TLS configuration must implement them all. The default is version 1.
     ///
     /// [Reserved](Version::is_reserved) versions may be among them. They are
@@ -362,7 +373,8 @@ pub struct ClientConfig {
     /// The version to start in, which must be one of
     /// [`versions`](Self::versions). The default is version 1.
     ///
-    /// A server that does not have it costs a round trip, so the best one is
+    /// If a server does not have it, the client starts again in the best version
+    /// that both have. That costs a round trip, so the best one is
     /// that which most servers have, not the preferred one (RFC 9368 §2.5).
     pub first_version: Version,
     /// How the connection behaves.

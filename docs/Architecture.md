@@ -240,6 +240,8 @@ Decisions that the RFCs leave open:
 |---|---|
 | Paths | One path in use and one more, which is validated or kept to go back to. A connection uses no two paths at once. |
 | Versions of QUIC | Version 1 by default. `ServerConfig::versions` has the three sets of RFC 9368 §5; a client names its versions and the one it starts in. |
+| Changing the version | A server goes on in the first version of its `acceptable` ones that the client offers and that is compatible (RFC 9368 §2.3). If the server does not have the client's version, the client starts again in its best common one, in the same `Connection`. |
+| Second attempt after a Version Negotiation packet | Without 0-RTT, so an application hears at most once that its early data is gone |
 | Tokens for a client | The application gets them with the version in front, so it need not store that separately. |
 | Server connection IDs | At least 8 random bytes. Those that clients invent count only together with their address. |
 | Address validation tokens | Encrypted by the application's `AddressTokenKey`. Those from NEW_TOKEN frames work once per endpoint, for the same IP address. A Retry token is bound to address, connection ID and time. |
@@ -459,7 +461,7 @@ contradiction.
 | Crate layout, features, `crypto` traits, `testing` session | Implemented |
 | Packets, frames, transport parameters | Codecs implemented |
 | QUIC version 2 (RFC 9369) | Implemented in `bluequic-core`; `bluequic-tls` has version 1 only, as browntls has no keys for version 2 |
-| Version negotiation (RFC 9368) | A server names its versions, and both sides check the version of the other; neither changes the version yet |
+| Version negotiation (RFC 9368) | Implemented in `bluequic-core`, compatible and incompatible; tested on a simulated network. `bluequic-tls` can keep a server's transport parameters open until the version is decided, but has only one version to choose. |
 | Streams, flow control, connection IDs | Implemented |
 | Datagrams (RFC 9221) | Implemented in `bluequic-core` and `bluequic-tokio`; tested on a simulated network, and by hand against quinn 0.11 over loopback |
 | Stream resets with partial delivery (draft-ietf-quic-reliable-stream-reset) | Implemented in `bluequic-core` and `bluequic-tokio` after version 11 of the draft; tested on a simulated network, only between bluequic endpoints |

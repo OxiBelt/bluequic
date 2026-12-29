@@ -93,6 +93,8 @@ pub struct UnprotectedHeader {
     first: u8,
     pn_offset: usize,
     truncated_pn: u32,
+    /// Whether the keys were the second pair of Initial keys.
+    is_other_initial: bool,
 }
 
 impl UnprotectedHeader {
@@ -222,6 +224,8 @@ struct OneRttKeys {
 pub struct PacketProtection {
     side: Side,
     initial: Option<LevelKeys>,
+    /// The Initial keys of another version of QUIC, to open packets with.
+    other_initial: Option<LevelKeys>,
     zero_rtt: Option<ZeroRttKeys>,
     handshake: Option<LevelKeys>,
     one_rtt: Option<OneRttKeys>,
@@ -246,6 +250,7 @@ impl PacketProtection {
         Self {
             side,
             initial: Some(LevelKeys::new(initial)),
+            other_initial: None,
             zero_rtt: None,
             handshake: None,
             one_rtt: None,
@@ -268,6 +273,25 @@ impl PacketProtection {
     pub fn replace_initial_keys(&mut self, initial: Keys) {
         if !self.past_initial {
             self.initial = Some(LevelKeys::new(initial));
+            self.other_initial = None;
+        }
+    }
+
+    /// Adds the Initial keys of another version of QUIC, which open packets
+    /// through [`Self::unprotect_other_initial_header`]. They replace others
+    /// that were added before, and go with the Initial keys.
+    pub fn add_initial_keys(&mut self, keys: Keys) {
+        if self.initial.is_some() {
+            self.other_initial = Some(LevelKeys::new(keys));
+        }
+    }
+
+    /// Exchanges the Initial keys with those of [`Self::add_initial_keys`]: a
+    /// connection that changes its version sends with the new ones, and still
+    /// opens packets with the old ones (RFC 9369 §4.1).
+    pub fn switch_initial_keys(&mut self) {
+        if self.other_initial.is_some() {
+            core::mem::swap(&mut self.initial, &mut self.other_initial);
         }
     }
 
@@ -349,7 +373,10 @@ impl PacketProtection {
 
     fn discard(&mut self, level: EncryptionLevel) {
         let (existed, flag) = match level {
-            EncryptionLevel::Initial => (self.initial.take().is_some(), 0),
+            EncryptionLevel::Initial => {
+                self.other_initial = None;
+                (self.initial.take().is_some(), 0)
+            }
             EncryptionLevel::ZeroRtt => (self.zero_rtt.take().is_some(), 1),
             EncryptionLevel::Handshake => (self.handshake.take().is_some(), 2),
             EncryptionLevel::OneRtt => return,
@@ -522,16 +549,26 @@ impl PacketProtection {
             return Err(OpenError::Fatal(integrity_limit_exceeded()));
         }
         let key = self.remote_header(level)?;
-        let (first, pn, sample) = header_parts(packet, pn_offset).ok_or(OpenError::TooShort)?;
-        key.unprotect(&sample, first, pn)
-            .map_err(|_| OpenError::AuthenticationFailed)?;
-        // The shift drops the bytes after the packet number.
-        let unused = 8 * (3 - u32::from(*first & 0x03));
+        unprotect(key, level, packet, pn_offset)
+    }
+
+    /// Does what [`Self::unprotect_header`] does, for an Initial packet and
+    /// with the keys of [`Self::add_initial_keys`].
+    pub fn unprotect_other_initial_header(
+        &self,
+        packet: &mut [u8],
+        pn_offset: usize,
+    ) -> Result<UnprotectedHeader, OpenError> {
+        if self.exhausted {
+            return Err(OpenError::Fatal(integrity_limit_exceeded()));
+        }
+        let keys = self.other_initial.as_ref();
+        let keys = keys.ok_or(OpenError::KeysUnavailable)?;
+        let level = EncryptionLevel::Initial;
+        let header = unprotect(&*keys.remote.header, level, packet, pn_offset)?;
         Ok(UnprotectedHeader {
-            level,
-            first: *first,
-            pn_offset,
-            truncated_pn: u32::from_be_bytes(*pn) >> unused,
+            is_other_initial: true,
+            ..header
         })
     }
 
@@ -572,6 +609,7 @@ impl PacketProtection {
             (EncryptionLevel::ZeroRtt, _) => return Err(OpenError::KeysUnavailable),
             (EncryptionLevel::Initial | EncryptionLevel::Handshake, _) => {
                 let keys = match level {
+                    EncryptionLevel::Initial if header.is_other_initial => &self.other_initial,
                     EncryptionLevel::Initial => &self.initial,
                     _ => &self.handshake,
                 };
@@ -717,6 +755,26 @@ fn header_parts(
     let from_pn = rest.get_mut(pn_offset.checked_sub(1)?..)?;
     let (pn, rest) = from_pn.split_first_chunk_mut()?;
     Some((first, pn, *rest.first_chunk()?))
+}
+
+fn unprotect(
+    key: &dyn HeaderKey,
+    level: EncryptionLevel,
+    packet: &mut [u8],
+    pn_offset: usize,
+) -> Result<UnprotectedHeader, OpenError> {
+    let (first, pn, sample) = header_parts(packet, pn_offset).ok_or(OpenError::TooShort)?;
+    key.unprotect(&sample, first, pn)
+        .map_err(|_| OpenError::AuthenticationFailed)?;
+    // The shift drops the bytes after the packet number.
+    let unused = 8 * (3 - u32::from(*first & 0x03));
+    Ok(UnprotectedHeader {
+        level,
+        first: *first,
+        pn_offset,
+        truncated_pn: u32::from_be_bytes(*pn) >> unused,
+        is_other_initial: false,
+    })
 }
 
 fn open_with(

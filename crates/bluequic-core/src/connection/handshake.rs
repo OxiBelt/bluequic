@@ -4,14 +4,11 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::datagrams::max_frame_size;
-use super::{
-    ACTIVE_ID_LIMIT, Connection, ConnectionError, Event, Role, SpaceState, ZeroRtt, stream_config,
-};
+use super::{ACTIVE_ID_LIMIT, Connection, Event, Role, SpaceState, ZeroRtt, stream_config};
 use crate::cid::ConnectionId;
 use crate::config::{EndpointConfig, TransportConfig};
 use crate::crypto::{EncryptionLevel, KeyChange, TAG_LEN};
 use crate::error::{TransportError, TransportErrorCode};
-use crate::packet::{InvariantHeader, supported_versions};
 use crate::recovery::Space;
 use crate::streams::Streams;
 use crate::time::Instant;
@@ -145,6 +142,7 @@ impl Connection {
 
     /// Takes everything the session has to say.
     pub(super) fn drive_handshake(&mut self, now: Instant) -> Result<(), TransportError> {
+        self.decide_version()?;
         loop {
             let mut data = Vec::new();
             let change = self.session.write_handshake(&mut data)?;
@@ -198,16 +196,7 @@ impl Connection {
         };
         let peer = TransportParameters::decode(!self.side, encoded)?;
         self.check_peer_ids(&peer)?;
-        // RFC 9368 §4: this endpoint never followed a Version Negotiation
-        // packet, so only the version in use can be right.
-        if let Some(versions) = &peer.version_information
-            && versions.chosen != self.version
-        {
-            return Err(TransportError::new(
-                TransportErrorCode::VERSION_NEGOTIATION_ERROR,
-                "the chosen version is not the one in use",
-            ));
-        }
+        self.check_versions(&peer)?;
         self.path.mtu.set_peer_max(peer.max_udp_payload_size);
         self.local_ids.set_limit(peer.active_connection_id_limit);
         if let Some(token) = peer.stateless_reset_token {
@@ -343,7 +332,7 @@ impl Connection {
 
     /// Lets a server send tokens for later connections.
     pub(super) fn issue_tokens(&mut self) {
-        if let Role::Server(config) = &self.role {
+        if let Role::Server { config, .. } = &self.role {
             self.tokens_pending = config.tokens_per_connection;
         }
     }
@@ -359,11 +348,13 @@ impl Connection {
         let Role::Client {
             crypto,
             token: current,
+            other_keys,
             ..
         } = &mut self.role
         else {
             return Ok(());
         };
+        let version = self.versions.current();
         let is_expected = self.peer_src_id.is_none() && self.retry_src_id.is_none();
         if !is_expected || src_id == self.original_dst_id || token.len() > MAX_TOKEN {
             return Ok(());
@@ -371,17 +362,18 @@ impl Connection {
         let Some((body, tag)) = packet.split_last_chunk::<TAG_LEN>() else {
             return Ok(());
         };
-        let expected = crypto.retry_integrity_tag(self.version, &self.original_dst_id, body);
+        let expected = crypto.retry_integrity_tag(version, &self.original_dst_id, body);
         // The key of this tag is public: there is nothing to hide.
         if expected.as_ref() != Ok(tag) {
             return Ok(());
         }
         let keys = crypto
-            .initial_keys(self.version, &src_id, self.side)
+            .initial_keys(version, &src_id, self.side)
             .map_err(|_| {
                 TransportError::new(TransportErrorCode::INTERNAL_ERROR, "no Initial keys")
             })?;
         *current = token.to_vec();
+        *other_keys = None;
         self.retry_src_id = Some(src_id);
         self.remote_ids.set_handshake_id(src_id);
         self.protection.replace_initial_keys(keys);
@@ -394,33 +386,5 @@ impl Connection {
             self.streams.on_loss(&frame);
         }
         Ok(())
-    }
-
-    /// Processes a Version Negotiation packet (RFC 9000 §6.2).
-    pub(super) fn on_version_negotiation(&mut self, header: InvariantHeader<'_>) {
-        let InvariantHeader::Long {
-            dst_cid,
-            src_cid,
-            rest,
-            ..
-        } = header
-        else {
-            return;
-        };
-        let is_expected = self.side.is_client()
-            && self.peer_src_id.is_none()
-            && self.retry_src_id.is_none()
-            && !self.is_closed();
-        let is_answer =
-            dst_cid == self.handshake_id.as_slice() && src_cid == self.original_dst_id.as_slice();
-        if !is_expected || !is_answer {
-            return;
-        }
-        if let Some(versions) = supported_versions(rest) {
-            let supported: Vec<_> = versions.collect();
-            if !supported.contains(&self.version) {
-                self.abandon(ConnectionError::VersionMismatch { supported });
-            }
-        }
     }
 }
