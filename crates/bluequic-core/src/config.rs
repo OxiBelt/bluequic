@@ -162,9 +162,10 @@ pub struct TransportConfig {
     pub report_receive_timestamps: bool,
     /// How many bytes of received datagrams may wait for the application
     /// (RFC 9221), or zero to receive none. Nothing slows down the peer: if
-    /// they are more, the oldest are dropped. Each counts 32 bytes more than
-    /// its content. The peer can send datagrams up to this size, and up to
-    /// what fits into a packet. The default is zero.
+    /// they are more, the oldest are dropped, but never the newest one. Each
+    /// counts 32 bytes more than its content. The peer learns this size as
+    /// the limit for a whole frame, so a datagram can be a few bytes less,
+    /// and at most what fits into a packet. The default is zero.
     ///
     /// Sending does not need it; there the configuration of the peer counts.
     pub datagram_receive_buffer: usize,

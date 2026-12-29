@@ -663,7 +663,7 @@ impl Connection {
     /// bytes (draft-ietf-quic-reliable-stream-reset). The peer can read these,
     /// then it learns of the reset. The stream may be
     /// [finished](Self::finish). [`StreamEvent::Finished`] follows once the
-    /// peer received all that.
+    /// peer received all that, but not if the size is zero or becomes zero.
     ///
     /// Another call can only lower the size; to zero, [`Self::reset`] does so
     /// too. The error code stays the first one, also if the peer asks to stop

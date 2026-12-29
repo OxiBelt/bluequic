@@ -9,8 +9,9 @@ use alloc::vec::Vec;
 
 use bluequic_core::{Side, TransportParameters};
 
-/// The format of [`stored`], to refuse what another version stored.
-const FORMAT: u8 = 1;
+/// The format of [`stored`], to refuse what another version stored. A version
+/// that writes 1 accepts parameters that it does not understand.
+const FORMAT: u8 = 2;
 
 /// The server's parameters in the form that goes into a ticket.
 ///
@@ -89,6 +90,7 @@ mod tests {
         assert!(permitted(&params, &ticket));
         assert!(!permitted(&params, &[]));
         assert!(!permitted(&params, &ticket[1..]));
+        assert!(!permitted(&params, &[&[1], &ticket[1..]].concat()));
         assert!(!permitted(&params, &ticket[..ticket.len() - 1]));
     }
 }
