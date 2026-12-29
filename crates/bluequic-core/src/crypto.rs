@@ -45,6 +45,29 @@
 //! keeps the transport parameters it sent with the ticket, and accepts only if
 //! [`TransportParameters::permits_zero_rtt_under`] holds for them.
 //!
+//! # Extended Key Update
+//!
+//! With the feature `extended-key-update`, a session may negotiate the
+//! Extended Key Update of draft-ietf-tls-extended-key-update-14, which
+//! draft-ietf-quic-extended-key-update-03 applies to QUIC. Its
+//! `uses_extended_key_update` tells the transport when the handshake
+//! completes. From then on, keys change only through an exchange of TLS
+//! messages:
+//!
+//! 1. The transport calls `start_extended_key_update` and sends the request
+//!    that [`Session::write_handshake`] returns, in 1-RTT packets.
+//! 2. The peer's session answers in [`Session::read_handshake`]. Its next
+//!    [`Session::write_handshake`] returns the response together with
+//!    `KeyChange::Extended`, for the keys of the next generation.
+//! 3. The session that asked reads the response, and its next
+//!    [`Session::write_handshake`] returns `KeyChange::Extended` too.
+//!
+//! The session does what the drafts assign to TLS: it negotiates, resolves
+//! requests that cross, refuses messages out of turn, derives the secrets and
+//! issues no tickets for resumption. The transport decides when an exchange
+//! may start, changes the keys, and refuses a peer that changes them without
+//! an exchange.
+//!
 //! [`TransportParameters::permits_zero_rtt_under`]: crate::TransportParameters::permits_zero_rtt_under
 
 use alloc::borrow::Cow;
@@ -231,6 +254,47 @@ pub trait Session: Any + Send {
         label: &[u8],
         context: Option<&[u8]>,
     ) -> Result<(), CryptoError>;
+
+    /// Whether both sides negotiated Extended Key Update
+    /// (draft-ietf-tls-extended-key-update-14 §3).
+    ///
+    /// The answer is final once the handshake is complete. A session that
+    /// says yes implements the methods below.
+    #[cfg(feature = "extended-key-update")]
+    fn uses_extended_key_update(&self) -> bool {
+        false
+    }
+
+    /// Starts an exchange for new keys: [`Self::write_handshake`] then returns
+    /// the request.
+    ///
+    /// The transport calls this only once the handshake is confirmed, and not
+    /// while an exchange it started goes on. If a request of the peer crosses
+    /// this one, the session decides which of them counts. It fails with
+    /// [`CryptoError::NotReady`] if TLS does not permit an exchange now.
+    #[cfg(feature = "extended-key-update")]
+    fn start_extended_key_update(&mut self) -> Result<(), CryptoError> {
+        Err(CryptoError::NotReady)
+    }
+
+    /// Fills `out` with keying material from the exporter secret of one key
+    /// generation (draft-ietf-tls-extended-key-update-14 §11).
+    ///
+    /// Generation 0 is that of the handshake. Its secret is not the one of
+    /// [`Self::export_keying_material`]. A session keeps the secrets of the
+    /// newest generation and of the one before it, and fails with
+    /// [`CryptoError::NotReady`] for any other.
+    #[cfg(feature = "extended-key-update")]
+    fn export_generation_keying_material(
+        &self,
+        generation: u64,
+        out: &mut [u8],
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<(), CryptoError> {
+        let _ = (generation, out, label, context);
+        Err(CryptoError::NotReady)
+    }
 }
 
 /// A cryptographically secure random source.

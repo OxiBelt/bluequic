@@ -25,6 +25,8 @@ use crate::types::{Dir, Side, StreamId};
 
 mod close;
 mod error;
+#[cfg(feature = "extended-key-update")]
+mod extended;
 mod handshake;
 mod migration;
 mod mtu;
@@ -58,6 +60,16 @@ pub enum Event {
     /// The server sent a token for a later connection, see
     /// [`ClientConfig::token`](crate::ClientConfig::token).
     NewToken(Vec<u8>),
+    /// An Extended Key Update is complete: this endpoint protects packets with
+    /// new keys, and keying material can be exported from `generation` (see
+    /// [`Session::export_generation_keying_material`]). The first one is
+    /// generation 1. An endpoint may learn of a generation before its peer
+    /// does.
+    #[cfg(feature = "extended-key-update")]
+    KeysUpdated {
+        /// How many exchanges there were.
+        generation: u64,
+    },
     /// The connection is lost. This is the last event. It does not come after
     /// [`Connection::close`].
     Lost(ConnectionError),
@@ -201,6 +213,8 @@ pub struct Connection {
 
     session: Box<dyn Session>,
     protection: PacketProtection,
+    #[cfg(feature = "extended-key-update")]
+    extended: extended::Exchanges,
     /// The level of the next bytes from the session.
     send_level: EncryptionLevel,
     is_complete: bool,
@@ -325,6 +339,8 @@ impl Connection {
             role,
             session: setup.session,
             protection: PacketProtection::new(side, setup.initial_keys),
+            #[cfg(feature = "extended-key-update")]
+            extended: extended::Exchanges::default(),
             send_level: EncryptionLevel::Initial,
             is_complete: false,
             is_confirmed: false,
@@ -439,7 +455,15 @@ impl Connection {
     /// Changes to new packet protection keys (RFC 9001 §6), and returns
     /// whether that is possible now. The connection does this itself when it
     /// has to.
+    ///
+    /// If both sides negotiated Extended Key Update, this starts an exchange
+    /// for new keys and returns whether it did. It does not while one goes on.
+    /// `Event::KeysUpdated` tells that the exchange is complete.
     pub fn update_keys(&mut self, now: Instant) -> bool {
+        #[cfg(feature = "extended-key-update")]
+        if self.uses_extended_key_update() {
+            return self.start_exchange(now).unwrap_or(false);
+        }
         let pto = self.pto();
         self.protection.update_keys(now, pto)
     }

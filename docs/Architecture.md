@@ -55,6 +55,7 @@ to the facade in the change that adds it to one of those crates;
 | `logging` (default) | `bluequic-tls` | Log messages of browntls |
 | `key-log` | `bluequic-tls` | Session secrets for diagnostics; not for production |
 | `zlib`, `brotli`, `zstd` | `bluequic-tls` | Certificate compression with titanium-press (`bluequic::tls::compress`) |
+| `extended-key-update` | `bluequic-core` | [Extended Key Update](#extended-key-update), where the TLS session negotiates it |
 | `testing` | `bluequic-core` only | The session without security; the facade does not offer it |
 
 `tls` is a default because QUIC cannot run without a cryptographic handshake
@@ -111,6 +112,30 @@ Whether a server accepts 0-RTT is a decision of its TLS session: the ticket
 keeps the transport parameters of the earlier connection, and
 `TransportParameters::permits_zero_rtt_under` compares them. A client session
 gives the remembered parameters and those of the current handshake separately.
+
+### Extended Key Update
+
+With the feature `extended-key-update`, the 1-RTT keys of a connection can come
+from a fresh key exchange, so that whoever learned the old keys does not know the
+new ones. The TLS drafts call it
+[Extended Key Update](https://datatracker.ietf.org/doc/draft-ietf-tls-extended-key-update/);
+[another draft](https://datatracker.ietf.org/doc/draft-ietf-quic-extended-key-update/)
+applies it to QUIC. If both sides negotiate it, it replaces the key update of
+RFC 9001 §6. It is a feature because the drafts may still change.
+
+The session negotiates it, exchanges the TLS messages and derives the secrets.
+The transport sends the messages, decides when an exchange may start, and
+changes the keys. `crypto` documents the order of the calls.
+
+| Subject | Decision |
+|---|---|
+| When a connection asks for new keys | When `Connection::update_keys` is called, when three quarters of the packets that the keys may protect are sent, and at `extended_key_update_interval`, which is off by default. |
+| When it may ask | As in RFC 9001 §6.5: three probe timeouts after the peer acknowledged the current keys. |
+| After a change of keys | Each side sends a PING, so that the other one uses and acknowledges the new keys although the application is silent. |
+| The peer asks too often | Its request waits until `extended_key_update_spacing`, one second by default, has passed since the last answer. |
+| The peer asks before it can know that this side has the current keys | KEY_UPDATE_ERROR |
+| The Key Phase bit changes without an exchange | KEY_UPDATE_ERROR if the packet authenticates with the keys of RFC 9001 §6.1. If not, the packet is dropped like any that fails authentication, although the draft asks for the error in every case: anyone on the path can change the bit, and could end connections so. |
+| `new_key_update` | The QUIC draft (-03) forbids this message. The TLS draft (-14) calls it `key_update_finish`. |
 
 ## The browntls session
 
@@ -325,6 +350,7 @@ contradiction.
 | Streams, flow control, connection IDs | Implemented |
 | Loss detection, NewReno, pacing, ECN validation, ACK generation | Implemented |
 | Packet protection state (`PacketProtection`) | Implemented |
+| Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session on a simulated network. browntls does not offer it yet, so connections with TLS do not negotiate it |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, MTU discovery, stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |

@@ -20,11 +20,19 @@ use crate::crypto::{
 };
 use crate::types::{Side, Version};
 
+#[cfg(feature = "extended-key-update")]
+mod extended;
 mod keys;
 mod session;
 
 use keys::{checksum, keys};
 pub use session::TestSession;
+
+/// The keys of an exchange with this result, for tests of the key phases.
+#[cfg(all(test, feature = "extended-key-update"))]
+pub(crate) fn test_keys(secret: [u8; TAG_LEN], side: Side) -> Box<dyn crate::crypto::KeyUpdate> {
+    Box::new(keys::Phases { secret, side })
+}
 
 /// The length of the nonce in front of a sealed address token.
 const NONCE_LEN: usize = 8;
@@ -40,6 +48,8 @@ pub struct TestCrypto {
     alpn_protocols: Vec<Vec<u8>>,
     zero_rtt: bool,
     ticket: Option<Vec<u8>>,
+    #[cfg(feature = "extended-key-update")]
+    extended_key_update: bool,
     seed: u64,
     drawn: AtomicU64,
 }
@@ -51,6 +61,8 @@ impl TestCrypto {
             alpn_protocols: Vec::new(),
             zero_rtt: false,
             ticket: None,
+            #[cfg(feature = "extended-key-update")]
+            extended_key_update: false,
             seed,
             drawn: AtomicU64::new(0),
         }
@@ -79,6 +91,15 @@ impl TestCrypto {
     #[must_use]
     pub fn with_ticket(mut self, ticket: &[u8]) -> Self {
         self.ticket = Some(ticket.to_vec());
+        self
+    }
+
+    /// Makes sessions negotiate Extended Key Update if the peer does too. A
+    /// server then sends no tickets.
+    #[cfg(feature = "extended-key-update")]
+    #[must_use]
+    pub fn with_extended_key_update(mut self) -> Self {
+        self.extended_key_update = true;
         self
     }
 

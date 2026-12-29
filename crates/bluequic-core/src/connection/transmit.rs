@@ -95,6 +95,10 @@ impl Connection {
         out: &mut Vec<u8>,
         max_datagrams: usize,
     ) -> Option<Transmit> {
+        #[cfg(feature = "extended-key-update")]
+        if self.start_due_exchange(now).is_err() {
+            return self.write_close(now, out);
+        }
         if let Some(transmit) = self.write_to_other_path(now, out) {
             return Some(transmit);
         }

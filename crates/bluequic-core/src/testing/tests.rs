@@ -10,6 +10,9 @@ use crate::crypto::{EncryptionLevel, KeyChange, KeyUpdate};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::transport_parameters::TransportParameters;
 
+#[cfg(feature = "extended-key-update")]
+mod extended;
+
 /// One end of a handshake, with what the transport would hold.
 struct Peer {
     session: Box<dyn Session>,
@@ -53,7 +56,7 @@ impl Peer {
                     self.one_rtt = Some((keys, next));
                 }
                 None if done => return flights,
-                None => {}
+                _ => {}
             }
         }
     }

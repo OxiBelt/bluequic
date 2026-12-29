@@ -149,10 +149,15 @@ impl fmt::Debug for PacketKeys {
 pub trait KeyUpdate: Send {
     /// The keys of the next phase. The first call returns those of the phase
     /// that follows the keys of [`KeyChange::OneRtt`].
+    ///
+    /// In [`KeyChange::Extended`] it returns the keys of the generation that
+    /// the exchange established, and later calls those that would follow
+    /// them under RFC 9001 §6.1.
     fn next_keys(&mut self) -> PacketKeys;
 }
 
 /// New keys from [`Session::write_handshake`](super::Session::write_handshake).
+#[non_exhaustive]
 pub enum KeyChange {
     /// The Handshake keys.
     Handshake(Keys),
@@ -167,6 +172,18 @@ pub enum KeyChange {
         /// The keys of later phases.
         next: Box<dyn KeyUpdate>,
     },
+    /// The 1-RTT keys that an Extended Key Update established
+    /// (draft-ietf-quic-extended-key-update-03 §5). The encryption level and
+    /// the header protection keys stay.
+    #[cfg(feature = "extended-key-update")]
+    Extended {
+        /// The keys of the new generation, from its traffic secrets.
+        next: Box<dyn KeyUpdate>,
+        /// Whether this side sent the request that was answered. It then uses
+        /// the keys at once. The other side waits until it opened a packet
+        /// with them.
+        initiated: bool,
+    },
 }
 
 impl fmt::Debug for KeyChange {
@@ -174,6 +191,8 @@ impl fmt::Debug for KeyChange {
         f.write_str(match self {
             Self::Handshake(_) => "Handshake(..)",
             Self::OneRtt { .. } => "OneRtt(..)",
+            #[cfg(feature = "extended-key-update")]
+            Self::Extended { .. } => "Extended(..)",
         })
     }
 }

@@ -36,6 +36,8 @@ impl Connection {
             self.path.deadline(),
             self.other.as_ref().and_then(|other| other.deadline()),
             self.paced_until,
+            #[cfg(feature = "extended-key-update")]
+            self.exchange_deadline(),
         ];
         others.into_iter().flatten().chain(acks).min()
     }
@@ -71,6 +73,11 @@ impl Connection {
         }
         self.protection.handle_timeout(now);
         self.on_keys_discarded(now);
+        #[cfg(feature = "extended-key-update")]
+        if self.handle_exchange_timeout(now).is_err() {
+            self.update_reset_tokens();
+            return;
+        }
 
         let context = self.timer_context();
         if is_due(self.recovery.poll_timeout(&self.path.state, &context)) {

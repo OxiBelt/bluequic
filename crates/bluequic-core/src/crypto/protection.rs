@@ -12,6 +12,8 @@ use crate::error::{TransportError, TransportErrorCode};
 use crate::time::Instant;
 use crate::types::Side;
 
+#[cfg(feature = "extended-key-update")]
+mod extended;
 mod phases;
 
 use phases::{KeyPhases, PhaseError};
@@ -292,7 +294,10 @@ impl PacketProtection {
 
     /// Installs keys the TLS session provided. A client's 0-RTT keys go when
     /// the 1-RTT keys come (RFC 9001 §4.9.3).
-    pub fn install_keys(&mut self, change: KeyChange) {
+    ///
+    /// An error closes the connection: the peer started an Extended Key Update
+    /// when it was not permitted.
+    pub fn install_keys(&mut self, change: KeyChange) -> Result<(), TransportError> {
         match change {
             KeyChange::Handshake(keys) => {
                 self.past_initial = true;
@@ -308,7 +313,10 @@ impl PacketProtection {
                     self.discard(EncryptionLevel::ZeroRtt);
                 }
             }
+            #[cfg(feature = "extended-key-update")]
+            KeyChange::Extended { next, initiated } => self.on_exchange(next, initiated)?,
         }
+        Ok(())
     }
 
     /// Notes that the TLS handshake is complete (RFC 9001 §4.1.1), which 1-RTT
@@ -382,7 +390,7 @@ impl PacketProtection {
     /// used again.
     ///
     /// A 1-RTT packet may start a key update on its own when the keys near
-    /// their usage limit. A client's first Handshake packet discards the
+    /// their usage limit, except where Extended Key Update is in use. A client's first Handshake packet discards the
     /// Initial keys (RFC 9001 §4.9.1).
     pub fn seal(
         &mut self,
@@ -639,7 +647,7 @@ impl PacketProtection {
     ///
     /// It does not before the handshake is confirmed, nor before three probe
     /// timeouts have passed since the peer acknowledged the previous update
-    /// (§6.5).
+    /// (§6.5), nor where Extended Key Update is in use.
     pub fn update_keys(&mut self, now: Instant, pto: Duration) -> bool {
         match &mut self.one_rtt {
             Some(keys) if self.confirmed && keys.phases.may_update(now, pto) => {

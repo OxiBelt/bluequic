@@ -4,6 +4,11 @@
 //! side starts the update. The keys of the next generation always exist
 //! before a packet can ask for them, so that opening a packet takes the same
 //! steps whatever its Key Phase bit says (§6.3, §9.5).
+//!
+//! That holds with Extended Key Update too, although the keys of the next
+//! generation then come from an exchange: until there was one, the next keys
+//! are those of a key update that is not permitted, and only serve to
+//! recognise it.
 
 use alloc::boxed::Box;
 use core::fmt;
@@ -12,6 +17,9 @@ use core::time::Duration;
 use super::SealError;
 use crate::crypto::{KeyUpdate, PacketKey, PacketKeys, TAG_LEN};
 use crate::time::Instant;
+
+#[cfg(feature = "extended-key-update")]
+mod extended;
 
 /// Packets kept back from the confidentiality limit so that the connection
 /// can still be closed with AEAD_LIMIT_REACHED (RFC 9001 §6.6).
@@ -80,6 +88,16 @@ enum Choice {
     Next,
 }
 
+/// Where the keys after [`KeyPhases::next`] come from.
+enum Source {
+    /// From the secrets of the current ones (RFC 9001 §6.1).
+    Derived(Box<dyn KeyUpdate>),
+    /// From exchanges of the TLS sessions. `after` is what follows the next
+    /// keys. Without it, the next keys must not be used.
+    #[cfg(feature = "extended-key-update")]
+    Exchanged { after: Option<PacketKeys> },
+}
+
 /// The 1-RTT packet protection of a connection.
 pub(super) struct KeyPhases {
     /// How many key updates happened; its low bit is the Key Phase bit.
@@ -91,7 +109,7 @@ pub(super) struct KeyPhases {
     /// When `previous` goes. Unset until the peer used the current keys.
     previous_expires: Option<Instant>,
     next: PacketKeys,
-    source: Box<dyn KeyUpdate>,
+    source: Source,
     /// When the peer first acknowledged a packet of this generation.
     acknowledged: Option<Instant>,
 }
@@ -110,7 +128,7 @@ impl KeyPhases {
             previous: None,
             previous_expires: None,
             next: source.next_keys(),
-            source,
+            source: Source::Derived(source),
             acknowledged: None,
         }
     }
@@ -130,16 +148,34 @@ impl KeyPhases {
     /// Whether a key update may start at `now`. After an earlier one this also
     /// leaves the peer three PTOs to drop its old keys (RFC 9001 §6.5).
     pub(super) fn may_update(&self, now: Instant, pto: Duration) -> bool {
+        self.derives_keys() && self.is_settled(now, pto)
+    }
+
+    fn is_settled(&self, now: Instant, pto: Duration) -> bool {
         self.generation == 0
             || self
                 .acknowledged
                 .is_some_and(|at| now >= at + pto.saturating_mul(3))
     }
 
+    /// Whether this side can change the keys without the TLS session.
+    fn derives_keys(&self) -> bool {
+        matches!(self.source, Source::Derived(_))
+    }
+
     /// Moves both directions to the next generation. The old receiving keys
     /// stay until the peer follows, and three PTOs longer.
+    ///
+    /// Does nothing if the next keys must not be used.
     pub(super) fn update(&mut self) {
-        let upcoming = self.source.next_keys();
+        let upcoming = match &mut self.source {
+            Source::Derived(source) => source.next_keys(),
+            #[cfg(feature = "extended-key-update")]
+            Source::Exchanged { after } => match after.take() {
+                Some(after) => after,
+                None => return,
+            },
+        };
         let keys = core::mem::replace(&mut self.next, upcoming);
         self.sending = Sending::new(keys.local);
         let old = core::mem::replace(&mut self.receiving, Receiving::new(keys.remote));
@@ -152,10 +188,16 @@ impl KeyPhases {
     /// Starts a key update when the current keys near their confidentiality
     /// limit and the peer is ready for one (RFC 9001 §6.6).
     pub(super) fn update_for_limit(&mut self) {
-        let limit = self.sending.key.confidentiality_limit();
-        if self.sending.packets >= limit - limit / 4 && self.peer_has_keys() {
+        if self.derives_keys() && self.nears_limit() && self.peer_has_keys() {
             self.update();
         }
+    }
+
+    /// Whether the current keys should be replaced before they reach their
+    /// confidentiality limit.
+    fn nears_limit(&self) -> bool {
+        let limit = self.sending.key.confidentiality_limit();
+        self.sending.packets >= limit - limit / 4
     }
 
     /// Whether few packets are left under the current keys and no key update
@@ -163,7 +205,7 @@ impl KeyPhases {
     pub(super) fn is_limit_near(&self, confirmed: bool) -> bool {
         let limit = self.sending.key.confidentiality_limit();
         self.sending.packets >= limit.saturating_sub(CLOSE_RESERVE)
-            && !(confirmed && self.peer_has_keys())
+            && !(confirmed && self.derives_keys() && self.peer_has_keys())
     }
 
     /// Pretends that the current keys sealed this many packets.
@@ -241,6 +283,10 @@ impl KeyPhases {
             Choice::Next => {
                 if self.receiving.highest.is_some_and(|highest| pn < highest) {
                     return Err(PhaseError::KeyUpdate(OLD_KEYS));
+                }
+                #[cfg(feature = "extended-key-update")]
+                if !self.may_follow() {
+                    return Err(PhaseError::KeyUpdate(extended::WITHOUT_EXCHANGE));
                 }
                 // RFC 9001 §6.2: a second update, although nothing was sent
                 // under the keys of the first that could acknowledge it.

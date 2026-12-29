@@ -109,6 +109,10 @@ impl Connection {
         if self.is_waiting_to_start() {
             return Ok(());
         }
+        #[cfg(feature = "extended-key-update")]
+        if level == EncryptionLevel::OneRtt && self.holds_requests(now) {
+            return Ok(());
+        }
         let assembler = &mut self.spaces[Space::from(level) as usize].crypto_in;
         let mut data = alloc::vec![0; assembler.readable()];
         if data.is_empty() {
@@ -134,8 +138,15 @@ impl Connection {
                 self.send_level = match change {
                     KeyChange::Handshake(_) => EncryptionLevel::Handshake,
                     KeyChange::OneRtt { .. } => EncryptionLevel::OneRtt,
+                    #[cfg(feature = "extended-key-update")]
+                    KeyChange::Extended { initiated, .. } => {
+                        self.on_exchange(now, initiated);
+                        EncryptionLevel::OneRtt
+                    }
                 };
-                self.protection.install_keys(change);
+                self.protection.install_keys(change)?;
+                #[cfg(feature = "extended-key-update")]
+                self.note_key_generation(now);
                 self.on_keys_discarded(now);
             }
             if is_done {
@@ -220,6 +231,10 @@ impl Connection {
     fn on_complete(&mut self, now: Instant) -> Result<(), TransportError> {
         self.is_complete = true;
         self.protection.on_handshake_complete();
+        #[cfg(feature = "extended-key-update")]
+        if self.session.uses_extended_key_update() {
+            self.protection.require_extended_key_update();
+        }
         if self.side.is_client() {
             self.read_peer_parameters()?;
         }
@@ -274,6 +289,8 @@ impl Connection {
         }
         self.is_confirmed = true;
         self.protection.on_handshake_confirmed();
+        #[cfg(feature = "extended-key-update")]
+        self.extended.start_interval(now);
         self.on_keys_discarded(now);
         self.events.push_back(Event::HandshakeConfirmed);
         if self.side.is_client() {

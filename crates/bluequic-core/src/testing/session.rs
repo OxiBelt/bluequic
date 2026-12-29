@@ -10,6 +10,9 @@
 //! | Finished | client | Handshake | empty |
 //! | Ticket | server | 1-RTT | ticket |
 //!
+//! With Extended Key Update, Hello and Parameters end with one more byte, and
+//! the messages of `extended` follow at 1-RTT.
+//!
 //! A client that offers 0-RTT sends the ticket of an earlier connection. The
 //! ticket is the server's transport parameters of then, after a byte that
 //! tells an empty list from no ticket.
@@ -20,6 +23,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+#[cfg(feature = "extended-key-update")]
+use super::extended;
 use super::keys::{Phases, checksum, keys};
 use super::{TICKET_MARK, TestCrypto};
 use crate::crypto::{CryptoError, DirectionalKeys, EncryptionLevel, KeyChange, Session, TAG_LEN};
@@ -32,9 +37,11 @@ const ACCEPT: u8 = 2;
 const PARAMETERS: u8 = 3;
 const FINISHED: u8 = 4;
 const TICKET: u8 = 5;
+#[cfg(feature = "extended-key-update")]
+pub(super) const EXTENDED_KEY_UPDATE: u8 = 6;
 
 /// The TLS alerts the handshake raises (RFC 9846 §6).
-const UNEXPECTED_MESSAGE: u8 = 10;
+pub(super) const UNEXPECTED_MESSAGE: u8 = 10;
 const DECODE_ERROR: u8 = 50;
 const NO_APPLICATION_PROTOCOL: u8 = 120;
 
@@ -42,6 +49,20 @@ const NO_APPLICATION_PROTOCOL: u8 = 120;
 struct Flight {
     bytes: Vec<u8>,
     next_level: Option<EncryptionLevel>,
+    /// The keys of an Extended Key Update that follow it instead.
+    #[cfg(feature = "extended-key-update")]
+    exchanged: Option<extended::NewKeys>,
+}
+
+impl Flight {
+    fn new(bytes: Vec<u8>, next_level: Option<EncryptionLevel>) -> Self {
+        Self {
+            bytes,
+            next_level,
+            #[cfg(feature = "extended-key-update")]
+            exchanged: None,
+        }
+    }
 }
 
 /// A session of [`TestCrypto`](super::TestCrypto).
@@ -69,6 +90,8 @@ pub struct TestSession {
     /// On a client, the ticket it resumes with.
     ticket: Option<Vec<u8>>,
     received_ticket: Option<Vec<u8>>,
+    #[cfg(feature = "extended-key-update")]
+    extended: extended::Exchanges,
 }
 
 impl TestSession {
@@ -95,6 +118,8 @@ impl TestSession {
             zero_rtt_keys: None,
             ticket: config.ticket.clone().filter(|_| side.is_client()),
             received_ticket: None,
+            #[cfg(feature = "extended-key-update")]
+            extended: extended::Exchanges::new(config.extended_key_update, config.seed),
         };
         if side.is_client() {
             let mut body = Vec::new();
@@ -106,6 +131,8 @@ impl TestSession {
             put_field(&mut body, &protocols);
             put_field(&mut body, &session.transport_parameters);
             put_field(&mut body, session.ticket.as_deref().unwrap_or_default());
+            #[cfg(feature = "extended-key-update")]
+            session.extended.put_flag(&mut body);
             session.secret = checksum(&[&body]);
             session.send(HELLO, &body, None);
             session.expected = Some(ACCEPT);
@@ -164,7 +191,28 @@ impl TestSession {
         let mut bytes = Vec::with_capacity(body.len() + 3);
         bytes.push(message);
         put_field(&mut bytes, body);
-        self.to_send.push_back(Flight { bytes, next_level });
+        self.to_send.push_back(Flight::new(bytes, next_level));
+    }
+
+    #[cfg(feature = "extended-key-update")]
+    fn on_extended_key_update(&mut self, body: &[u8]) -> Result<(), TransportError> {
+        if let Some(answer) = self.extended.read(self.side, body)? {
+            self.send_extended_key_update(answer);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "extended-key-update")]
+    fn send_extended_key_update(&mut self, answer: extended::Answer) {
+        let mut bytes = Vec::new();
+        if !answer.body.is_empty() {
+            bytes.push(EXTENDED_KEY_UPDATE);
+            put_field(&mut bytes, &answer.body);
+        }
+        self.to_send.push_back(Flight {
+            exchanged: answer.keys,
+            ..Flight::new(bytes, None)
+        });
     }
 
     fn process(&mut self) -> Result<(), TransportError> {
@@ -172,6 +220,12 @@ impl TestSession {
             let Some(message) = Message::split_off(&mut self.received) else {
                 break;
             };
+            // It may follow another one, unlike the messages below.
+            #[cfg(feature = "extended-key-update")]
+            if message.kind == EXTENDED_KEY_UPDATE && self.expected.is_none() {
+                self.on_extended_key_update(&message.body)?;
+                continue;
+            }
             // A client takes tickets once the handshake is complete.
             let expected = self.expected.or(self.side.is_client().then_some(TICKET));
             if expected != Some(message.kind) {
@@ -205,6 +259,8 @@ impl TestSession {
                     let secret = self.level_secret(b"0-rtt");
                     self.zero_rtt_keys = Some(keys(secret, self.side).remote);
                 }
+                #[cfg(feature = "extended-key-update")]
+                self.extended.negotiate(&mut body);
 
                 self.send(ACCEPT, &[], Some(EncryptionLevel::Handshake));
                 let mut answer = Vec::new();
@@ -214,14 +270,16 @@ impl TestSession {
                 );
                 put_field(&mut answer, &self.transport_parameters);
                 put_field(&mut answer, &[accepted.into()]);
+                #[cfg(feature = "extended-key-update")]
+                if self.extended.is_negotiated() {
+                    self.extended.put_flag(&mut answer);
+                }
                 self.send(PARAMETERS, &answer, Some(EncryptionLevel::OneRtt));
                 self.expected = Some(FINISHED);
             }
             ACCEPT => {
-                self.to_send.push_back(Flight {
-                    bytes: Vec::new(),
-                    next_level: Some(EncryptionLevel::Handshake),
-                });
+                let next_level = Some(EncryptionLevel::Handshake);
+                self.to_send.push_back(Flight::new(Vec::new(), next_level));
                 self.expected = Some(PARAMETERS);
             }
             PARAMETERS => {
@@ -229,6 +287,8 @@ impl TestSession {
                 self.alpn_protocol = (!protocol.is_empty()).then(|| protocol.to_vec());
                 self.peer_transport_parameters = Some(take_field(&mut body)?.to_vec());
                 self.zero_rtt_accepted = Some(take_field(&mut body)? == [1]);
+                #[cfg(feature = "extended-key-update")]
+                self.extended.negotiate(&mut body);
                 self.send(FINISHED, &[], Some(EncryptionLevel::OneRtt));
                 self.expected = None;
             }
@@ -236,7 +296,11 @@ impl TestSession {
             // `process` lets through only what is expected.
             _ => {
                 self.expected = None;
-                if let Some(ticket) = self.new_ticket().filter(|_| self.accepts_zero_rtt) {
+                let sends_ticket = self.accepts_zero_rtt;
+                // draft-ietf-tls-extended-key-update-14 §8.
+                #[cfg(feature = "extended-key-update")]
+                let sends_ticket = sends_ticket && !self.extended.is_negotiated();
+                if let Some(ticket) = self.new_ticket().filter(|_| sends_ticket) {
                     let mut body = Vec::new();
                     put_field(&mut body, &ticket);
                     self.send(TICKET, &body, None);
@@ -301,6 +365,10 @@ impl Session for TestSession {
         self.process()?;
         while let Some(flight) = self.to_send.pop_front() {
             out.extend_from_slice(&flight.bytes);
+            #[cfg(feature = "extended-key-update")]
+            if let Some(keys) = flight.exchanged {
+                return Ok(Some(keys.into_change(self.side)));
+            }
             match flight.next_level {
                 Some(EncryptionLevel::Handshake) => {
                     let secret = self.level_secret(b"handshake");
@@ -359,18 +427,47 @@ impl Session for TestSession {
         if self.is_handshaking() {
             return Err(CryptoError::NotReady);
         }
-        let context = context.unwrap_or_default();
-        for (index, chunk) in (0u64..).zip(out.chunks_mut(TAG_LEN)) {
-            let block = checksum(&[
-                b"export",
-                &self.secret,
-                label,
-                context,
-                &index.to_be_bytes(),
-            ]);
-            chunk.copy_from_slice(&block[..chunk.len()]);
-        }
+        export(&self.secret, out, label, context);
         Ok(())
+    }
+
+    #[cfg(feature = "extended-key-update")]
+    fn uses_extended_key_update(&self) -> bool {
+        self.extended.is_negotiated()
+    }
+
+    #[cfg(feature = "extended-key-update")]
+    fn start_extended_key_update(&mut self) -> Result<(), CryptoError> {
+        if self.is_handshaking() {
+            return Err(CryptoError::NotReady);
+        }
+        let request = self.extended.request(self.side)?;
+        self.send_extended_key_update(request);
+        Ok(())
+    }
+
+    #[cfg(feature = "extended-key-update")]
+    fn export_generation_keying_material(
+        &self,
+        generation: u64,
+        out: &mut [u8],
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<(), CryptoError> {
+        if self.is_handshaking() {
+            return Err(CryptoError::NotReady);
+        }
+        let secret = self.extended.exporter_secret(&self.secret, generation)?;
+        export(&secret, out, label, context);
+        Ok(())
+    }
+}
+
+fn export(secret: &[u8], out: &mut [u8], label: &[u8], context: Option<&[u8]>) {
+    let context = context.unwrap_or_default();
+    for (index, chunk) in (0u64..).zip(out.chunks_mut(TAG_LEN)) {
+        let block = checksum(&[b"export", secret, label, context, &index.to_be_bytes()]);
+        chunk.copy_from_slice(&block[..chunk.len()]);
     }
 }
 
@@ -416,10 +513,10 @@ fn take_field<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], TransportError> {
     Ok(field)
 }
 
-fn malformed() -> TransportError {
+pub(super) fn malformed() -> TransportError {
     alert(DECODE_ERROR, "malformed test message")
 }
 
-fn alert(alert: u8, reason: &'static str) -> TransportError {
+pub(super) fn alert(alert: u8, reason: &'static str) -> TransportError {
     TransportError::new(TransportErrorCode::crypto(alert), reason)
 }

@@ -94,6 +94,22 @@ pub struct TransportConfig {
     /// Whether to mark packets for explicit congestion notification while the
     /// path supports it. The default is `true`.
     pub ecn: bool,
+    /// If set, a connection that negotiated Extended Key Update starts an
+    /// exchange for new keys once the current ones are this old. An exchange
+    /// counts as activity: with less than the idle timeout, the connection
+    /// does not time out while the peer is there.
+    ///
+    /// By default a connection starts one only when its keys near their usage
+    /// limit, or when [`Connection::update_keys`] asks for it.
+    ///
+    /// [`Connection::update_keys`]: crate::Connection::update_keys
+    #[cfg(feature = "extended-key-update")]
+    pub extended_key_update_interval: Option<Duration>,
+    /// How much time has to pass between two exchanges that the peer starts.
+    /// This bounds the computations it can ask for; an earlier request waits.
+    /// The default is one second.
+    #[cfg(feature = "extended-key-update")]
+    pub extended_key_update_spacing: Duration,
 }
 
 impl Default for TransportConfig {
@@ -109,6 +125,10 @@ impl Default for TransportConfig {
             initial_rtt: None,
             mtu_discovery: Some(1452),
             ecn: true,
+            #[cfg(feature = "extended-key-update")]
+            extended_key_update_interval: None,
+            #[cfg(feature = "extended-key-update")]
+            extended_key_update_spacing: Duration::from_secs(1),
         }
     }
 }
