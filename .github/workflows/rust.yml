@@ -60,6 +60,7 @@ jobs:
         run: |
           cargo build -p bluequic-core -p bluequic-tls --no-default-features --target x86_64-unknown-none --locked
           cargo build -p bluequic-tls --no-default-features --features extended-key-update --target x86_64-unknown-none --locked
+          cargo build -p bluequic-core --no-default-features --features ack-frequency,receive-timestamps --target x86_64-unknown-none --locked
       - name: Documentation
         env:
           RUSTDOCFLAGS: -D warnings

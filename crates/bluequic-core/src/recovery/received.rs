@@ -12,8 +12,8 @@ use crate::time::Instant;
 /// How many ranges are remembered. More of them make long ACK frames, and
 /// packets that old will be sent again anyway.
 const MAX_RANGES: usize = 64;
-/// With this many new ranges, an ACK frame reports them before any can be
-/// forgotten.
+/// With this many new ranges, an ACK frame is due at once, so that hardly any
+/// is forgotten before it was reported.
 const MAX_NEW_RANGES: usize = MAX_RANGES / 2;
 
 /// When to acknowledge 1-RTT packets. The default is that of RFC 9000 §13.2;
@@ -493,7 +493,7 @@ mod tests {
 
     /// RFC 9000 §13.2.1: every packet is acknowledged at least once.
     #[test]
-    fn ranges_are_reported_before_they_are_forgotten() {
+    fn new_ranges_are_reported_before_they_are_forgotten() {
         let policy = only_reordering(0);
         let mut received = ReceivedPackets::default();
         let mut reported = RangeSet::new();

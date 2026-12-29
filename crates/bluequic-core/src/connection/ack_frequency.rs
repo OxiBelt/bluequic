@@ -9,7 +9,7 @@ use super::Connection;
 use crate::ack_frequency::{AckFrequencyConfig, AckRequest, Conditions, min_ack_delay};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{AckFrequency, Frame, SentFrame, ty};
-use crate::recovery::{Outcome, Space};
+use crate::recovery::{Outcome, PACKET_THRESHOLD, Space};
 use crate::time::Instant;
 
 /// How much reordering loss detection may get used to. Beyond that, the time
@@ -24,6 +24,10 @@ impl Connection {
     /// The peer learns of it with the next data that this endpoint sends.
     pub fn set_ack_frequency(&mut self, config: Option<AckFrequencyConfig>) {
         if self.config.ack_frequency != config {
+            if config.is_none() {
+                // The peer reports reordering at once again.
+                self.path.state.packet_threshold = PACKET_THRESHOLD;
+            }
             Arc::make_mut(&mut self.config).ack_frequency = config;
             self.ack_frequency.set_outdated();
         }

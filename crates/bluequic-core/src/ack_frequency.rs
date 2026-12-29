@@ -10,6 +10,9 @@ use crate::time::Instant;
 
 /// The smallest invalid Requested Max Ack Delay (§4), in microseconds.
 const MAX_ACK_DELAY_LIMIT: u64 = (1 << 14) * 1000;
+/// How many requests without an acknowledgment are told apart. There are more
+/// than two only if packets with them keep getting lost.
+const MAX_IN_FLIGHT: usize = 8;
 
 /// What to ask of the acknowledgments of a peer that supports the ACK
 /// Frequency extension, see
@@ -133,7 +136,7 @@ pub(crate) struct AckFrequencyState {
     pub(crate) generation: u64,
     /// The delays in requests that the peer may or may not have. Those of lost
     /// packets stay until a later one is acknowledged, because the peer may
-    /// have got them.
+    /// have got them. Beyond [`MAX_IN_FLIGHT`], the oldest are merged.
     in_flight: Vec<(u64, Duration)>,
     /// The peer's `max_ack_delay` if it was changed.
     granted: Option<Duration>,
@@ -207,6 +210,11 @@ impl AckFrequencyState {
     pub(crate) fn on_sent(&mut self, now: Instant, wanted: AckRequest) {
         self.in_flight
             .push((self.next_sequence, wanted.max_ack_delay));
+        if self.in_flight.len() > MAX_IN_FLIGHT {
+            // The longer delay is the safe one, whichever the peer has.
+            let (_, oldest) = self.in_flight.remove(0);
+            self.in_flight[0].1 = self.in_flight[0].1.max(oldest);
+        }
         self.next_sequence += 1;
         self.last = Some((wanted, now));
         self.is_outdated = false;
@@ -214,7 +222,8 @@ impl AckFrequencyState {
 
     /// The peer has a request.
     pub(crate) fn on_ack(&mut self, sequence: u64) {
-        // Without an entry, a later request was acknowledged before.
+        // Without an entry, a later request was acknowledged before, or this
+        // one was merged into a later one.
         let index = self.in_flight.iter().position(|(s, _)| *s == sequence);
         if let Some(index) = index {
             self.granted = Some(self.in_flight[index].1);
@@ -388,6 +397,24 @@ mod tests {
         state.on_ack(1);
         state.on_loss(1);
         assert_eq!(state.next_frame(at(2), &wanted, rtt), None);
+    }
+
+    /// A peer that acknowledges everything but the requests makes them come
+    /// again and again.
+    #[test]
+    fn requests_that_keep_getting_lost_take_no_more_memory() {
+        let mut state = AckFrequencyState::default();
+        for sequence in 0..1000 {
+            let delay = if sequence == 3 { 90 } else { 10 };
+            state.on_sent(at(0), AckRequest::default_of(ms(delay)));
+            state.on_loss(sequence);
+            assert!(state.is_outdated && state.in_flight.len() <= MAX_IN_FLIGHT);
+        }
+        // The peer may still have got the one with the longest delay.
+        state.on_ack(3);
+        assert_eq!(state.max_ack_delay(ms(25)), ms(90));
+        state.on_ack(999);
+        assert_eq!(state.max_ack_delay(ms(25)), ms(10));
     }
 
     /// §7: until the peer has a request, it may do either.

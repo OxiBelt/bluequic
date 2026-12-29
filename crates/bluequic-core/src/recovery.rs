@@ -138,11 +138,10 @@ pub(crate) type Fingerprint = [u8; 8];
 struct LostPacket {
     /// Since when it counts as lost.
     since: Instant,
-    size: u16,
-    /// The path on which its loss was a sign of congestion, and the answer of
-    /// the congestion controller.
-    event: Option<(u64, u64)>,
-    frames: Vec<SentFrame>,
+    /// The answer of the congestion controller, if the loss was a sign of
+    /// congestion on the packet's path.
+    event: Option<u64>,
+    packet: SentPacket,
 }
 
 /// The sent packets of one space.
@@ -187,7 +186,8 @@ pub(crate) struct Outcome {
     pub(crate) lost: Vec<SentFrame>,
     /// Whether the frame acknowledged a packet for the first time.
     pub(crate) is_new: bool,
-    /// By how many packet numbers one came late that had been declared lost.
+    /// By how many packet numbers one came late, at most, that had been sent on
+    /// this path and declared lost.
     #[cfg(feature = "ack-frequency")]
     pub(crate) late_by: Option<u64>,
     /// The sizes of MTU probes that arrived and that were lost.
@@ -346,23 +346,21 @@ impl Recovery {
             }
             // Packets that were declared lost, but only came late.
             let late: Vec<_> = sent.lost.range(range.clone()).map(|(n, _)| *n).collect();
-            #[cfg(feature = "ack-frequency")]
-            if let Some(number) = late.first() {
-                outcome.late_by = outcome
-                    .late_by
-                    .max(Some(ack.largest.saturating_sub(*number)));
-            }
             for number in late {
-                let Some(packet) = sent.lost.remove(&number) else {
+                let Some(LostPacket { packet, event, .. }) = sent.lost.remove(&number) else {
                     continue;
                 };
-                outcome.acked.extend(packet.frames);
-                if let Some((generation, event)) = packet.event
-                    && generation == path.generation
-                {
-                    let size = packet.size.into();
-                    path.congestion.on_late(now, size, event);
+                #[cfg(feature = "ack-frequency")]
+                if packet.path == path.generation {
+                    let late_by = ack.largest.saturating_sub(number);
+                    outcome.late_by = outcome.late_by.max(Some(late_by));
                 }
+                if let Some(event) = event
+                    && packet.path == path.generation
+                {
+                    path.congestion.on_late(now, packet.size.into(), event);
+                }
+                outcome.acked.extend(packet.frames);
             }
             sent.acked
                 .insert(first.max(*range.start())..range.end() + 1);
@@ -471,19 +469,18 @@ impl Recovery {
                 }
             }
             outcome.lost.extend(packet.frames.iter().cloned());
-            let packet = LostPacket {
+            let lost = LostPacket {
                 since: now,
-                size: packet.size,
                 event: None,
-                frames: packet.frames,
+                packet,
             };
-            sent.lost.insert(number, packet);
+            sent.lost.insert(number, lost);
         }
         if !signs.is_empty() {
             let event = path.congestion.on_lost(now, &packets, &path.rtt);
             for number in signs {
-                if let Some(packet) = sent.lost.get_mut(&number) {
-                    packet.event = Some((path.generation, event));
+                if let Some(lost) = sent.lost.get_mut(&number) {
+                    lost.event = Some(event);
                 }
             }
         }
@@ -494,7 +491,7 @@ impl Recovery {
 
         // A probe timeout is long enough to wait for a late acknowledgment.
         let keep = path.rtt.pto_base();
-        sent.lost.retain(|_, packet| packet.since + keep > now);
+        sent.lost.retain(|_, lost| lost.since + keep > now);
         let first = sent.packets.first_key_value();
         let first = first.map_or(sent.next_number, |(number, _)| *number);
         sent.acked.remove(0..first);

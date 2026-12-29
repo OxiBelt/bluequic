@@ -142,6 +142,27 @@ fn a_late_acknowledgment_still_counts_for_the_frames() {
     assert!(outcome.acked.is_empty() && !outcome.is_new);
 }
 
+/// The reordering of an earlier path says nothing about this one.
+#[cfg(feature = "ack-frequency")]
+#[test]
+fn late_packets_count_for_their_path_only() {
+    for (moves, late_by) in [(false, Some(4)), (true, None)] {
+        let mut f = Fixture::new(CONFIRMED);
+        for _ in 0..5 {
+            f.send(Space::Data, 0);
+        }
+        let outcome = f.ack(Space::Data, &[4..=4], 50).unwrap();
+        assert_eq!(
+            (numbers(&outcome.lost), outcome.late_by),
+            (vec![0, 1], None)
+        );
+        f.path.generation += u64::from(moves);
+        let outcome = f.ack(Space::Data, &[4..=4, 0..=1], 51).unwrap();
+        assert_eq!(numbers(&outcome.acked), [0, 1]);
+        assert_eq!(outcome.late_by, late_by);
+    }
+}
+
 #[test]
 fn acknowledging_what_was_not_sent_is_a_violation() {
     let mut f = Fixture::new(CONFIRMED);

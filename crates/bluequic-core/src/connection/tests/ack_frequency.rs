@@ -49,7 +49,10 @@ fn a_peer_acknowledges_as_often_as_asked() {
     assert!(delay >= ms(19) && delay < ms(25), "{delay:?}");
 
     // Back to the beginning.
+    network.client.conn().path.state.packet_threshold = 9;
     network.client.conn().set_ack_frequency(None);
+    let threshold = network.client.conn().path.state.packet_threshold;
+    assert_eq!(threshold, PACKET_THRESHOLD);
     let again = upload(&mut network, 1_000_000);
     let differs = again.abs_diff(usual_again) * 5 > usual_again;
     assert!(!differs, "{again} {usual_again}");
