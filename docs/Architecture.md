@@ -325,8 +325,10 @@ implement it. `UdpSocket` implements it for Tokio's socket.
 | | Linux | Other systems |
 |---|---|---|
 | ECN field (RFC 9000 §13.4) | Read and set for each datagram | Not available: received datagrams report none, sent ones are Not-ECT |
+| DSCP | What the application gave the socket before the endpoint took it (RFC 3168 §5) | Left to the system |
 | Local address of a datagram | Read and set | Not available |
 | Don't Fragment (RFC 9000 §14) | Set | Not set; `may_fragment` tells the transport not to probe the path MTU |
+| Datagram larger than the network device takes | Reported as `DatagramTooLarge` | An ordinary error |
 | Segmentation offload | Both directions; sending falls back to single datagrams where the device refuses it | None |
 
 CI runs on Linux only. Three rules hold for every implementation:

@@ -31,6 +31,10 @@ const BUDGET: usize = 64;
 /// the other connections of the socket.
 const MAX_BATCH: usize = 16;
 
+/// The most bytes per send operation: together, the datagrams must fit into
+/// one UDP payload, of IPv4 at that.
+const MAX_BATCH_LEN: usize = 65_507;
+
 /// The shortest time between two looks at the timers. The transport may have
 /// a deadline in the past while the socket takes nothing, and the task must
 /// not spin on it. Tokio's timers are no finer.
@@ -234,7 +238,8 @@ impl ConnectionDriver {
                     let state = &mut *self.shared.lock();
                     let socket = self.sockets.get(state.transport.local_socket());
                     let batch = socket.map_or(1, |socket| socket.max_segments());
-                    let batch = batch.clamp(1, MAX_BATCH);
+                    let size = usize::from(state.transport.max_datagram_size());
+                    let batch = batch.min(MAX_BATCH_LEN / size.max(1)).clamp(1, MAX_BATCH);
                     let now = self.clock.now();
                     let transmit = state.transport.poll_transmit(now, &mut self.buf, batch);
                     self.shared.process_events(state);

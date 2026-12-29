@@ -9,18 +9,20 @@ use bluequic_core::{EcnCodepoint, Transmit};
 use nix::errno::Errno;
 use nix::libc;
 use nix::sys::socket::{
-    ControlMessage, ControlMessageOwned, MsgFlags, SockaddrStorage, recvmsg, sendmsg, setsockopt,
-    sockopt,
+    ControlMessage, ControlMessageOwned, MsgFlags, SockaddrStorage, getsockopt, recvmsg, sendmsg,
+    setsockopt, sockopt,
 };
 use rustix::net::sockopt::{
     Ipv4PathMtuDiscovery, Ipv6PathMtuDiscovery, set_ip_mtu_discover, set_ipv6_mtu_discover,
 };
 use tokio::net::UdpSocket;
 
-use super::{Received, canonical};
+use super::{DatagramTooLarge, Received, canonical};
 
 /// `UDP_MAX_SEGMENTS` of the first kernels with segmentation offload.
 const MAX_SEGMENTS: usize = 64;
+/// The most bytes the kernel takes at once, of an IPv4 packet at that.
+const MAX_BATCH_LEN: usize = 65_507;
 
 /// Room for every control message requested in [`State::new`], for both
 /// address families, and for aligning the start.
@@ -33,6 +35,38 @@ pub(super) struct State {
     /// still refuse it for a network device without checksum offload.
     gso: AtomicBool,
     may_fragment: bool,
+    classes: Classes,
+}
+
+/// The TOS byte and the traffic class that the application gave the socket.
+/// Each datagram keeps their upper six bits (RFC 3168 §5), which the control
+/// message for the ECN field would replace.
+#[derive(Clone, Copy, Debug, Default)]
+struct Classes {
+    ipv4: u8,
+    ipv6: u8,
+}
+
+impl Classes {
+    fn of(io: &UdpSocket, ipv6: bool) -> Self {
+        // Only the low byte has a meaning.
+        let byte = |value: nix::Result<i32>| value.map_or(0, |value| (value & 0xff) as u8);
+        Self {
+            ipv4: byte(getsockopt(io, sockopt::Ipv4Tos)),
+            ipv6: if ipv6 {
+                byte(getsockopt(io, sockopt::Ipv6TClass))
+            } else {
+                0
+            },
+        }
+    }
+
+    /// The byte for a datagram, or `None` if the socket's own will do.
+    fn with_ecn(self, ipv4: bool, ecn: Option<EcnCodepoint>) -> Option<u8> {
+        let own = if ipv4 { self.ipv4 } else { self.ipv6 };
+        let class = (own & !0b11) | ecn.map_or(0, EcnCodepoint::bits);
+        (class != own).then_some(class)
+    }
 }
 
 impl State {
@@ -56,10 +90,11 @@ impl State {
         }
         // Optional: without it, datagrams arrive one at a time.
         let _ = setsockopt(io, sockopt::UdpGroSegment, &true);
-        let gso = nix::sys::socket::getsockopt(io, sockopt::UdpGsoSegment).is_ok();
+        let gso = getsockopt(io, sockopt::UdpGsoSegment).is_ok();
         Ok(Self {
             gso: AtomicBool::new(gso),
             may_fragment: fragment,
+            classes: Classes::of(io, ipv6),
         })
     }
 
@@ -72,7 +107,7 @@ impl State {
         segment: usize,
     ) -> io::Result<()> {
         self.send_segments(contents, segment, |contents, segment| {
-            send_one(io, transmit, contents, segment)
+            send_one(io, transmit, self.classes, contents, segment)
         })
     }
 
@@ -83,8 +118,9 @@ impl State {
         mut send: impl FnMut(&[u8], Option<u16>) -> nix::Result<()>,
     ) -> io::Result<()> {
         // The kernel refuses larger batches, which says nothing about the
-        // offload itself.
-        for batch in contents.chunks(segment.saturating_mul(MAX_SEGMENTS)) {
+        // offload itself or the size of the datagrams.
+        let segments = (MAX_BATCH_LEN / segment).clamp(1, MAX_SEGMENTS);
+        for batch in contents.chunks(segment.saturating_mul(segments)) {
             let mut offload_failed = false;
             if batch.len() > segment
                 && self.gso.load(Ordering::Relaxed)
@@ -93,11 +129,11 @@ impl State {
                 match send(batch, Some(size)) {
                     Ok(()) => continue,
                     Err(Errno::EIO | Errno::EINVAL) => offload_failed = true,
-                    Err(err) => return Err(err.into()),
+                    Err(err) => return Err(send_error(err)),
                 }
             }
             for datagram in batch.chunks(segment) {
-                send(datagram, None)?;
+                send(datagram, None).map_err(send_error)?;
             }
             if offload_failed {
                 // The same datagrams went out one by one, so the offload was
@@ -175,23 +211,31 @@ impl State {
     }
 }
 
+/// With the Don't Fragment bit set and the path MTU of the kernel ignored, only
+/// the network device limits the size.
+fn send_error(err: Errno) -> io::Error {
+    match err {
+        Errno::EMSGSIZE => DatagramTooLarge.into(),
+        err => err.into(),
+    }
+}
+
 fn send_one(
     io: &UdpSocket,
     transmit: &Transmit,
+    classes: Classes,
     contents: &[u8],
     segment: Option<u16>,
 ) -> nix::Result<()> {
     // IPv4 traffic takes the IPv4 control messages on an IPv6 socket too.
     let ipv4 = transmit.destination.ip().to_canonical().is_ipv4();
-    let ecn = transmit.ecn.map_or(0, EcnCodepoint::bits);
-    let class = i32::from(ecn);
+    let class = classes.with_ecn(ipv4, transmit.ecn);
+    let wide_class = class.map(i32::from);
     let mut control = Vec::with_capacity(3);
-    if transmit.ecn.is_some() {
-        control.push(if ipv4 {
-            ControlMessage::Ipv4Tos(&ecn)
-        } else {
-            ControlMessage::Ipv6TClass(&class)
-        });
+    match (&class, &wide_class) {
+        (Some(class), _) if ipv4 => control.push(ControlMessage::Ipv4Tos(class)),
+        (_, Some(class)) => control.push(ControlMessage::Ipv6TClass(class)),
+        _ => {}
     }
     let v4_info;
     let v6_info;
@@ -252,6 +296,7 @@ mod tests {
         State {
             gso: AtomicBool::new(true),
             may_fragment: false,
+            classes: Classes::default(),
         }
     }
 
@@ -309,5 +354,43 @@ mod tests {
         result.unwrap();
         assert_eq!(sent, [(640, Some(10)), (640, Some(10)), (20, Some(10))]);
         assert_eq!(state.max_segments(), MAX_SEGMENTS);
+        // Together they must fit into one packet.
+        let (result, sent) = attempts(&state, 72_000, 9_000, |_| Ok(()));
+        result.unwrap();
+        assert_eq!(sent, [(63_000, Some(9_000)), (9_000, None)]);
+    }
+
+    #[test]
+    fn only_a_refused_size_counts_as_too_large() {
+        let state = state();
+        // Kernels differ in what they answer to a batch.
+        for batch in [Errno::EMSGSIZE, Errno::EINVAL] {
+            let (result, _) = attempts(&state, 25, 10, |size| {
+                Err(if size.is_some() {
+                    batch
+                } else {
+                    Errno::EMSGSIZE
+                })
+            });
+            assert!(DatagramTooLarge::is(&result.unwrap_err()));
+        }
+        assert_eq!(state.max_segments(), MAX_SEGMENTS);
+        let (result, _) = attempts(&state, 25, 10, |_| Err(Errno::ENOBUFS));
+        assert!(!DatagramTooLarge::is(&result.unwrap_err()));
+    }
+
+    #[test]
+    fn ecn_field_leaves_the_rest_of_the_byte_alone() {
+        let ect0 = Some(EcnCodepoint::Ect0);
+        let classes = Classes {
+            ipv4: 0xb8,
+            ipv6: 0x03,
+        };
+        assert_eq!(classes.with_ecn(true, None), None);
+        assert_eq!(classes.with_ecn(true, ect0), Some(0xba));
+        // What the socket says of ECN is not the transport's.
+        assert_eq!(classes.with_ecn(false, None), Some(0));
+        assert_eq!(classes.with_ecn(false, ect0), Some(0b10));
+        assert_eq!(Classes::default().with_ecn(false, None), None);
     }
 }
