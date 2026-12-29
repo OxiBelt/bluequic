@@ -971,3 +971,29 @@ async fn a_stop_before_the_server_starts_http3_is_not_lost() {
     assert_eq!(error, Err(stopped.clone()));
     assert_eq!(answer.delivered().await, Err(stopped));
 }
+
+/// The server never saw the request, so it does not stop the stream itself.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_the_server_will_not_process_ends() {
+    let pair = Pair::new();
+    let (client, server) = pair.connect(client_config()).await;
+    let client = Client::new(client, Config::default()).unwrap();
+    let (mut sender, mut receiver) = client.send_request(&get("/")).await.unwrap();
+    // More than flow control permits, as nobody reads.
+    let sending = tokio::spawn(async move {
+        let error = sender.send_data(&vec![0; 20_000_000]).await.unwrap_err();
+        (error, sender.delivered().await)
+    });
+    sleep(SOON * 5).await;
+    assert!(!sending.is_finished());
+    // A control stream with SETTINGS, and GOAWAY from the first request on.
+    let mut control = server.open_uni().await.unwrap();
+    control.write_all(&[0, 4, 0, 7, 1, 0]).await.unwrap();
+    let (error, delivered) = timeout(SOON * 5, sending).await.unwrap().unwrap();
+    let rejected = SendError::Stopped(ErrorCode::REQUEST_REJECTED);
+    assert_eq!(error, rejected);
+    assert_eq!(delivered, Err(rejected));
+    let error = receiver.recv_response().await.unwrap_err();
+    assert_eq!(error, ReceiveError::Rejected);
+    timeout(SOON * 5, client.shutdown()).await.unwrap();
+}
