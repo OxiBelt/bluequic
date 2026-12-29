@@ -1,0 +1,22 @@
+[package]
+name = "bluequic-http3"
+description = "Sans-IO HTTP/3 for bluequic, with QPACK and extensible priorities"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["std"]
+std = ["alloc", "bluequic-core/std"]
+# The crate always uses `alloc`; the feature gates nothing, as in
+# `bluequic-core`.
+alloc = ["bluequic-core/alloc"]
+
+[dependencies]
+bluequic-core = { workspace = true }
+
+[lints]
+workspace = true

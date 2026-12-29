@@ -11,6 +11,13 @@ fn the_root_is_the_core_crate() {
     assert_eq!(id.map(|id| id.len()), Ok(2));
 }
 
+#[cfg(feature = "http3")]
+#[test]
+fn http3_names_the_same_core() {
+    let side: bluequic::Side = bluequic::http3::bluequic_core::Side::Client;
+    assert!(side.is_client());
+}
+
 #[cfg(feature = "tls")]
 #[test]
 fn tls_names_the_same_core() {

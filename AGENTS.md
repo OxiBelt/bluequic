@@ -9,6 +9,7 @@ design and lists what is implemented. Current layout:
 - `crates/bluequic-core/`: the Sans-IO transport (`no_std` with `alloc`) and the
   `crypto` traits that TLS plugs into. It has no dependencies.
 - `crates/bluequic-tls/`: the browntls session behind those traits, Sans-IO.
+- `crates/bluequic-http3/`: HTTP/3, QPACK and priorities, Sans-IO.
 - `crates/bluequic-tokio/`: Tokio endpoints; its `tls` module is the TLS I/O.
 - `crates/bluequic/`: the facade applications depend on; it holds no code.
 - `crates/bluequic-e2e/`: the client and server of the Docker end-to-end tests.

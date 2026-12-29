@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/bluequic-core",
   "crates/bluequic-tls",
+  "crates/bluequic-http3",
   "crates/bluequic-tokio",
   "crates/bluequic",
   "crates/bluequic-e2e",
@@ -18,6 +19,7 @@ publish = false
 
 [workspace.dependencies]
 bluequic-core = { path = "crates/bluequic-core", version = "=0.1.0-dev", default-features = false }
+bluequic-http3 = { path = "crates/bluequic-http3", version = "=0.1.0-dev", default-features = false }
 bluequic-tls = { path = "crates/bluequic-tls", version = "=0.1.0-dev", default-features = false }
 bluequic-tokio = { path = "crates/bluequic-tokio", version = "=0.1.0-dev", default-features = false }
 browntls = { version = "0.3.0", default-features = false }
