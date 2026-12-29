@@ -266,7 +266,8 @@ impl PacketProtection {
     }
 
     /// Replaces the Initial keys: a client's after a Retry, which changes the
-    /// connection ID they derive from (RFC 9001 §5.2).
+    /// connection ID they derive from (RFC 9001 §5.2). Those of
+    /// [`Self::add_initial_keys`] derive from it too and go.
     ///
     /// Does nothing once the Handshake keys exist, when a Retry is no longer
     /// valid (RFC 9000 §17.2.5.2).
@@ -279,7 +280,8 @@ impl PacketProtection {
 
     /// Adds the Initial keys of another version of QUIC, which open packets
     /// through [`Self::unprotect_other_initial_header`]. They replace others
-    /// that were added before, and go with the Initial keys.
+    /// that were added before, and go with the Initial keys: without these,
+    /// nothing is added.
     pub fn add_initial_keys(&mut self, keys: Keys) {
         if self.initial.is_some() {
             self.other_initial = Some(LevelKeys::new(keys));

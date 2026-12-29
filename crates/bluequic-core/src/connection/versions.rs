@@ -182,34 +182,23 @@ pub(crate) fn client_setup(
 
 /// The version in which a server goes on with a client that started in
 /// `original` (RFC 9368 §2.3).
-fn choose(
-    config: &ServerConfig,
-    original: Version,
-    client: &TransportParameters,
-) -> Result<Version, TransportError> {
-    let Some(offer) = &client.version_information else {
-        return Ok(original);
+///
+/// Whatever is wrong with the client's parameters leaves the version as it is:
+/// with Encrypted Client Hello these need not be the real ones, which
+/// [`Connection::check_versions`] sees.
+pub(super) fn choose(config: &ServerConfig, original: Version, client: &[u8]) -> Version {
+    let client = TransportParameters::decode(Side::Client, client);
+    let offer = client.ok().and_then(|client| client.version_information);
+    let Some(offer) = offer.filter(|offer| offer.chosen == original) else {
+        return original;
     };
-    check_original(offer, original)?;
     let mut acceptable = config.versions.acceptable.iter().copied();
     let chosen = acceptable.find(|version| {
         offer.available.contains(version)
             && config.accepts(*version)
             && original.is_compatible_with(*version)
     });
-    // The original version is acceptable, and the client offers it.
-    Ok(chosen.unwrap_or(original))
-}
-
-/// Checks that a client's packets had the version that it chose (RFC 9368 §4).
-fn check_original(offer: &VersionInformation, original: Version) -> Result<(), TransportError> {
-    if offer.chosen == original {
-        Ok(())
-    } else {
-        Err(negotiation_error(
-            "the chosen version is not the one in use",
-        ))
-    }
+    chosen.unwrap_or(original)
 }
 
 impl Connection {
@@ -226,8 +215,7 @@ impl Connection {
         let Some(client) = self.session.undecided_client_parameters() else {
             return Ok(());
         };
-        let client = TransportParameters::decode(Side::Client, client)?;
-        let version = choose(config, self.versions.original, &client)?;
+        let version = choose(config, self.versions.original, client);
         if version != self.versions.current {
             let keys = (config.crypto).initial_keys(version, &self.original_dst_id, Side::Server);
             let keys = keys.map_err(|_| internal_error("no Initial keys"))?;
@@ -310,7 +298,12 @@ impl Connection {
             };
         };
         if self.side.is_server() {
-            check_original(info, versions.original)?;
+            // The client's packets had the version that it chose.
+            if info.chosen != versions.original {
+                return Err(negotiation_error(
+                    "the chosen version is not the one in use",
+                ));
+            }
             if has_changed && !info.available.contains(&versions.current) {
                 return Err(negotiation_error(
                     "the client did not offer the version in use",

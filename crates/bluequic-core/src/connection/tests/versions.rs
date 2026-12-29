@@ -1,5 +1,6 @@
 //! Versions of QUIC (RFC 9368, RFC 9369).
 
+use super::super::versions::choose;
 use super::*;
 use crate::config::ServerVersions;
 use crate::crypto::CryptoError;
@@ -306,7 +307,7 @@ fn losses_do_not_disturb_a_change_of_version() {
 
 /// RFC 9369 §4.1: once the client has CRYPTO data, the version stays.
 #[test]
-fn a_client_drops_other_versions_once_it_knows_its_own() {
+fn the_version_of_long_headers_is_settled() {
     for (preferred, expected) in [([V2, V1], V2), ([V1, V2], V1)] {
         let mut network = Network::new(server(&preferred));
         network.connect(client(&[V1, V2]));
@@ -324,6 +325,16 @@ fn a_client_drops_other_versions_once_it_knows_its_own() {
                     version == expected
                 );
             }
+        }
+        // The server decided at once. Until the client knows, its Initial
+        // packets have the first version, and 0-RTT packets always do.
+        let versions = &network.server.conn().versions;
+        for version in [V1, V2] {
+            let accepts = |ty| versions.accepts(Side::Server, ty, version);
+            let is_known = version == V1 || version == expected;
+            assert_eq!(accepts(LongType::Initial), is_known);
+            assert_eq!(accepts(LongType::Handshake), version == expected);
+            assert_eq!(accepts(LongType::ZeroRtt), version == V1);
         }
     }
 }
@@ -580,4 +591,51 @@ fn a_change_needs_a_version_that_tls_has() {
     network.run(ms(200));
     assert_eq!(network.client.conn().version(), V1);
     exchange(&mut network);
+}
+
+/// The first look at the client's parameters only decides on the version. What
+/// is wrong with them is for the check of the real ones to find.
+#[test]
+fn doubtful_parameters_do_not_change_the_version() {
+    let mut params = TransportParameters {
+        version_information: Some(VersionInformation {
+            chosen: V1,
+            available: vec![V1, V2],
+        }),
+        ..TransportParameters::default()
+    };
+    let config = server(&[V2, V1]);
+    let encoded = params.encode(Side::Client).unwrap();
+    assert_eq!(choose(&config, V1, &encoded), V2);
+    assert_eq!(choose(&config, V2, &encoded), V2);
+    assert_eq!(choose(&config, V1, &encoded[1..]), V1);
+    assert_eq!(choose(&server(&[V1, V2]), V1, &encoded), V1);
+    params.version_information = None;
+    let encoded = params.encode(Side::Client).unwrap();
+    assert_eq!(choose(&config, V1, &encoded), V1);
+}
+
+/// TLS may offer 0-RTT with a ticket of the second version, but none comes.
+#[test]
+fn a_second_attempt_sends_no_early_data() {
+    let mut config = server(&[V1]);
+    config.crypto = Arc::new(TestCrypto::new(20).with_zero_rtt());
+    let mut network = Network::new(config.clone());
+    network.connect(client(&[V1]));
+    network.run(ms(200));
+    let ticket = session_ticket(&mut network);
+    for decision in [Decision::Accept, Decision::Retry] {
+        let mut of_client = client(&[V2, V1]);
+        of_client.crypto = Arc::new(TestCrypto::new(30).with_ticket(&ticket));
+        let mut network = Network::new(config.clone());
+        network.server.decision = decision;
+        network.connect(of_client);
+        network.run_with(ms(200), &mut |packet| {
+            let mut packets = packets_in(&packet.data).into_iter();
+            assert!(packets.all(|(ty, _)| ty != Some(LongType::ZeroRtt)));
+            true
+        });
+        assert!(!network.client.events.contains(&Event::ZeroRttRejected));
+        exchange(&mut network);
+    }
 }

@@ -376,7 +376,9 @@ impl Connection {
                 server_name,
                 is_second_attempt,
             } => {
-                // The application has heard already that there is none.
+                // The application has heard already that there is none. TLS may
+                // still offer it if it has a ticket of this version, but no data
+                // comes, which is as good as if there was none to send.
                 may_offer_zero_rtt = !is_second_attempt;
                 let transport = config.transport.clone();
                 let role = Role::Client {
