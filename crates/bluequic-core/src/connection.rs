@@ -742,6 +742,11 @@ impl Connection {
 
     /// Reads from a stream. `Ok(0)` for a buffer with room is the end.
     ///
+    /// With an empty buffer it only returns whether the peer reset the stream.
+    /// If not, [`StreamEvent::Readable`] tells when it does, even if data waits
+    /// to be read. This is for a reader that cannot take more data now. A reset
+    /// that promises data ([`Self::reset_at`]) counts once that was read.
+    ///
     /// Data that arrived before a connection was lost can still be read.
     pub fn read(&mut self, id: StreamId, out: &mut [u8]) -> Result<usize, ReadError> {
         self.streams.read(id, out)

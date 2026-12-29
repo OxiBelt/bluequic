@@ -368,3 +368,27 @@ fn promises_survive_loss_and_reordering() {
         assert_eq!(server.data_released, server.data_received, "{round}");
     }
 }
+
+/// A reader that takes no data hears only of a reset without data before it.
+#[test]
+fn an_empty_read_waits_until_the_reset_takes_effect() {
+    let (mut client, mut server) = pair();
+    let id = client.open(Dir::Uni).unwrap();
+    client.write(id, &[1; 200]).unwrap();
+    flush(&mut client, &mut server);
+    assert_eq!(server.read(id, &mut [0; 100]), Ok(100));
+    assert_eq!(server.read(id, &mut []), Ok(0));
+    events(&mut server);
+
+    // The application can still read what this one promises.
+    let frame = reset(id, CODE, 200, 150);
+    server.on_frame(&frame).unwrap();
+    server.on_frame(&frame).unwrap();
+    assert_eq!(events(&mut server), []);
+    assert_eq!(server.read(id, &mut []), Ok(0));
+
+    let frame = reset(id, CODE, 200, 100);
+    server.on_frame(&frame).unwrap();
+    assert_eq!(events(&mut server), [StreamEvent::Readable { id }]);
+    assert_eq!(server.read(id, &mut []), Err(ReadError::Reset(CODE)));
+}
