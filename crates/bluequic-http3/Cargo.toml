@@ -18,5 +18,9 @@ alloc = ["bluequic-core/alloc"]
 [dependencies]
 bluequic-core = { workspace = true }
 
+[dev-dependencies]
+# Real transports, with a TLS session that has no security.
+bluequic-core = { workspace = true, features = ["std", "testing"] }
+
 [lints]
 workspace = true

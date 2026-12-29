@@ -500,6 +500,13 @@ transport on.
 - **Errors.** A connection error is the event `Failed`, the last one, with the
   code to close the QUIC connection with. The I/O layer closes it, because
   closing needs the time. Stream errors are return values.
+- **Limits.** A HEADERS frame is refused by its length before it is stored, and
+  buffers grow with what arrives, not with what a frame announces. A control
+  frame above 16 KiB, or a peer that lets more than 64 KiB of QPACK decoder
+  instructions wait, ends the connection.
+- **Shutdown.** `announce_shutdown` tells the client to stop, `shutdown` refuses
+  what arrives from then on. A client learns which of its requests the server
+  did not process, and can send them on another connection.
 - **Messages.** `Request`, `Response` and `Fields` hold only what may be sent.
   The rules of RFC 9114 §4 apply to both directions, so a malformed message
   neither leaves nor arrives. The content is not checked beyond its length.
@@ -576,4 +583,4 @@ contradiction.
 | Certificate status lookups (`ocsp`) | Implemented; tested in [Docker](../tests/e2e/README.md) against the OCSP responders of OpenSSL and cfssl |
 | TLS failures and session data in `bluequic-tokio` | Implemented |
 | Choosing a server's TLS configuration by ClientHello | Implemented; with Encrypted Client Hello the choice sees the outer ClientHello |
-| HTTP/3 | Message types, settings, QPACK and the interface to the transport; no state machine yet |
+| HTTP/3: requests, responses, QPACK, graceful shutdown | State machine implemented; tested over a transport in memory and over `bluequic-core` on a simulated network. No server push, no priorities and no I/O yet |

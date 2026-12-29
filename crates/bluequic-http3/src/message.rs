@@ -9,6 +9,12 @@ use crate::fields::{Fields, InvalidField, is_token_byte};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvalidMessage(&'static str);
 
+impl InvalidMessage {
+    pub(crate) const fn new(reason: &'static str) -> Self {
+        Self(reason)
+    }
+}
+
 impl fmt::Display for InvalidMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)

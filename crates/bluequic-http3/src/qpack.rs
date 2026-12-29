@@ -13,9 +13,7 @@ mod prefix;
 mod static_table;
 mod table;
 
-#[allow(unused_imports, reason = "the state machine is not there yet")]
 pub(crate) use decoder::{Decoded, Decoder};
-#[allow(unused_imports, reason = "the state machine is not there yet")]
 pub(crate) use encoder::Encoder;
 
 #[cfg(test)]

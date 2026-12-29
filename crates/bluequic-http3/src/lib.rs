@@ -12,6 +12,7 @@
 //!
 //! # Layout
 //!
+//! * [`Connection`]: the state machine. Its documentation has the order of use.
 //! * [`Transport`]: what HTTP/3 needs of a QUIC connection.
 //! * [`Config`] and [`Settings`]: the limits of this side, and what the peer
 //!   declared.
@@ -23,10 +24,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
-#![allow(
-    dead_code,
-    reason = "the state machine that uses the rest is not there yet"
-)]
 
 extern crate alloc;
 #[cfg(any(feature = "std", test))]
@@ -34,9 +31,11 @@ extern crate std;
 
 mod codec;
 mod config;
+mod connection;
 mod error;
 mod event;
 mod fields;
+mod frame;
 mod message;
 mod priority;
 mod qpack;
@@ -46,6 +45,7 @@ mod transport;
 pub use bluequic_core;
 
 pub use crate::config::Config;
+pub use crate::connection::Connection;
 pub use crate::error::{Error, ErrorCode, ReceiveError, SendError};
 pub use crate::event::{Event, PushId, Received};
 pub use crate::fields::{Field, Fields, InvalidField};
