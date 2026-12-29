@@ -56,6 +56,32 @@ fn frame(frame: &Frame<'_>) -> Vec<u8> {
     out
 }
 
+/// RFC 9221 §3: the limit counts the whole frame.
+#[test]
+fn datagrams_above_the_limit_close_the_connection() {
+    let mut config = server_config();
+    config.transport = transport(|config| config.datagram_receive_buffer = 10);
+    for (size, is_refused) in [(10, false), (11, true)] {
+        for ty in [0x30, 0x31] {
+            let mut payload = vec![ty];
+            if ty == 0x31 {
+                payload.push(size as u8 - 2);
+            }
+            payload.resize(size, 0);
+            let mut network = Network::connected(config.clone(), client_config());
+            inject(&mut network, true, EncryptionLevel::OneRtt, &payload);
+            let code = match network.server.conn().poll() {
+                Some(Event::Lost(ConnectionError::Transport(error))) => Some(error.code),
+                event => {
+                    assert_eq!(event, Some(Event::DatagramsReadable));
+                    None
+                }
+            };
+            assert_eq!(code, is_refused.then_some(Code::PROTOCOL_VIOLATION));
+        }
+    }
+}
+
 #[test]
 fn invalid_frames_close_the_connection() {
     let id = ConnectionId::new(&[5; 8]).unwrap();
@@ -145,15 +171,20 @@ fn frames_at_the_wrong_level_close_the_connection() {
 #[test]
 fn any_frames_are_survived() {
     let mut rng = loss::Rng::new(77);
+    let extended = transport(|config| config.datagram_receive_buffer = 5000);
+    let (mut server, mut client) = (server_config(), client_config());
+    server.transport = extended.clone();
+    client.transport = extended;
+    let types: Vec<u8> = (0..0x1f).chain([0x24, 0x30, 0x31]).collect();
     for round in 0..400 {
-        let mut network = Network::connected(server_config(), client_config());
+        let mut network = Network::connected(server.clone(), client.clone());
         let id = network.client.conn().open(Dir::Bidi).unwrap();
         network.client.send(id, pattern(3000));
         let to_server = rng.below(2) == 0;
         for _ in 0..1 + rng.below(20) {
             let mut payload = Vec::new();
             for _ in 0..1 + rng.below(6) {
-                payload.push(rng.below(0x1f) as u8);
+                payload.push(types[rng.below(types.len() as u64) as usize]);
                 for _ in 0..rng.below(12) {
                     let small = rng.below(3) > 0;
                     payload.push(rng.below(if small { 12 } else { 256 }) as u8);

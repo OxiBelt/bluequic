@@ -14,6 +14,7 @@ use crate::codec::VarInt;
 use crate::config::{EndpointConfig, ServerConfig, TransportConfig};
 use crate::crypto::{ClientCrypto, EncryptionLevel, Keys, PacketProtection, Session};
 use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
+use crate::datagrams::Datagrams;
 use crate::error::{TransportError, TransportErrorCode};
 #[cfg(not(feature = "ack-frequency"))]
 use crate::recovery::PACKET_THRESHOLD;
@@ -296,6 +297,10 @@ pub struct Connection {
     tokens_pending: u32,
     ping_pending: bool,
 
+    datagrams: Datagrams,
+    /// The largest DATAGRAM frame that the peer receives, zero for none.
+    max_datagram_frame: u64,
+
     state: State,
     /// When the peer was last heard of, or the first ack-eliciting packet
     /// after that was sent (RFC 9000 §10.1).
@@ -366,6 +371,7 @@ impl Connection {
             remote: setup.remote,
             local: setup.local,
         };
+        let datagrams = Datagrams::new(config.datagram_send_buffer, config.datagram_receive_buffer);
         let mut connection = Self {
             side,
             path: Path::new(&config, addresses, 0, 0, is_validated),
@@ -407,6 +413,8 @@ impl Connection {
             handshake_done_pending: false,
             tokens_pending: 0,
             ping_pending: false,
+            datagrams,
+            max_datagram_frame: 0,
             state: State::Active,
             active_at: now,
             sent_since_active: false,

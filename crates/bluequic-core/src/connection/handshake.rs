@@ -3,6 +3,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use super::datagrams::max_frame_size;
 use super::{
     ACTIVE_ID_LIMIT, Connection, ConnectionError, Event, Role, SpaceState, ZeroRtt, stream_config,
 };
@@ -45,6 +46,7 @@ pub(crate) fn local_parameters(
         initial_max_streams_uni: max_streams(config.max_concurrent_uni_streams),
         active_connection_id_limit: ACTIVE_ID_LIMIT as u64,
         initial_source_connection_id: Some(local_id),
+        max_datagram_frame_size: max_frame_size(config),
         version_information: Some(VersionInformation {
             chosen: Version::V1,
             available: alloc::vec![Version::V1],
@@ -82,6 +84,7 @@ impl Connection {
         if let Some(keys) = self.session.zero_rtt_keys() {
             self.protection.install_zero_rtt_keys(keys);
             self.streams.set_peer_limits(&remembered);
+            self.max_datagram_frame = remembered.max_datagram_frame_size;
             self.zero_rtt = ZeroRtt::Offered(Box::new(remembered));
         }
         Ok(())
@@ -218,9 +221,15 @@ impl Connection {
         self.peer = peer;
         self.has_peer_parameters = true;
         if self.side.is_server() {
-            self.streams.set_peer_limits(&self.peer);
+            self.apply_peer_limits();
         }
         Ok(())
+    }
+
+    /// Lets the application send what the peer permits.
+    fn apply_peer_limits(&mut self) {
+        self.streams.set_peer_limits(&self.peer);
+        self.max_datagram_frame = self.peer.max_datagram_frame_size;
     }
 
     /// Checks that nobody changed the connection IDs of the handshake (RFC
@@ -258,7 +267,7 @@ impl Connection {
         }
         if self.side.is_client() {
             self.finish_zero_rtt()?;
-            self.streams.set_peer_limits(&self.peer);
+            self.apply_peer_limits();
         }
         self.events.push_back(Event::Connected);
         self.request_ids();
@@ -290,6 +299,7 @@ impl Connection {
         self.recovery.discard_zero_rtt(&mut self.path.state);
         self.streams = Streams::new(self.side, stream_config(&self.config));
         self.events.push_back(Event::ZeroRttRejected);
+        self.drop_unsent_datagrams();
         Ok(())
     }
 

@@ -38,7 +38,9 @@ type Packet = (Vec<u8>, Vec<SentFrame>);
 
 fn packet(from: &mut Streams, limit: usize) -> Packet {
     let (mut out, mut sent) = (Vec::new(), Vec::new());
-    from.write_frames(&mut out, limit, &mut sent);
+    if from.write_control_frames(&mut out, limit, &mut sent) {
+        from.write_data(&mut out, limit, None, &mut sent);
+    }
     assert!(out.len() <= limit);
     (out, sent)
 }

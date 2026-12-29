@@ -2,9 +2,27 @@
 
 use alloc::vec::Vec;
 
-use super::Connection;
-use crate::datagrams::SendDatagramError;
+use super::{Connection, Event};
+use crate::cid::MAX_CID_LEN;
+use crate::config::TransportConfig;
+use crate::crypto::{EncryptionLevel, TAG_LEN};
+use crate::datagrams::{self, SendDatagramError};
 use crate::error::{TransportError, TransportErrorCode};
+use crate::frame::SentFrame;
+
+/// RFC 9221 §3 recommends this value: any frame that fits into a packet.
+const MAX_FRAME: u64 = 65535;
+/// The longest packet number.
+const MAX_NUMBER_LEN: usize = 4;
+/// Less than this remains for an ACK frame next to a datagram: too little to
+/// be worth cutting the acknowledgment.
+const ACK_ROOM: usize = 64;
+
+/// The largest DATAGRAM frame that this endpoint receives, zero for none.
+pub(super) fn max_frame_size(config: &TransportConfig) -> u64 {
+    let buffer = u64::try_from(config.datagram_receive_buffer).unwrap_or(u64::MAX);
+    buffer.min(MAX_FRAME)
+}
 
 /// Datagrams, which are sent once and may be lost, reordered or dropped by the
 /// receiver. Congestion control delays them like other data. Whether the peer
@@ -19,26 +37,108 @@ impl Connection {
     /// One that no longer fits when its turn comes, because the path carries
     /// less than before, is dropped.
     pub fn send_datagram(&mut self, data: &[u8], priority: i32) -> Result<(), SendDatagramError> {
-        let _ = (data, priority);
         if self.is_closed() {
             return Err(SendDatagramError::Closed);
         }
-        Err(SendDatagramError::Unsupported)
+        let max = self.max_datagram_payload();
+        if data.len() > max.ok_or(SendDatagramError::Unsupported)? {
+            return Err(SendDatagramError::TooLarge);
+        }
+        self.datagrams.push(data, priority)
     }
 
     /// The next datagram that arrived. After `None`, an
-    /// [`Event::DatagramsReadable`](super::Event::DatagramsReadable) follows
-    /// once there is another one.
+    /// [`Event::DatagramsReadable`] follows once there is another one.
     ///
     /// Those that arrived before the connection ended can still be read.
     pub fn read_datagram(&mut self) -> Option<Vec<u8>> {
-        None
+        self.datagrams.read()
     }
 
     /// The largest datagram that [`Self::send_datagram`] takes now, or `None`
     /// if the peer receives none. It changes with the path.
     pub fn max_datagram_payload(&self) -> Option<usize> {
-        None
+        datagrams::largest_payload(self.max_sent_frame())
+    }
+
+    /// The largest DATAGRAM frame that can be sent on the path in use.
+    fn max_sent_frame(&self) -> usize {
+        let peer = usize::try_from(self.max_datagram_frame).unwrap_or(usize::MAX);
+        peer.min(self.datagram_frame_room(self.path.mtu.current().into()))
+    }
+
+    /// The largest frame in a packet that has a UDP datagram of `size` bytes
+    /// for itself, whatever its packet number.
+    fn datagram_frame_room(&self, size: usize) -> usize {
+        let remote_id = self.remote_ids.get(self.path.remote_id);
+        let id_len = remote_id.map_or(MAX_CID_LEN, |remote| remote.id.len());
+        let mut header = 1 + id_len + MAX_NUMBER_LEN;
+        if self.protection.can_seal(EncryptionLevel::ZeroRtt)
+            && !self.protection.can_seal(EncryptionLevel::OneRtt)
+        {
+            // A long header also has a version, the lengths of both connection
+            // IDs, the one of this endpoint, and its length (RFC 9000 §17.2.3).
+            header += 4 + 2 + self.handshake_id.len() + 2;
+        }
+        size.saturating_sub(header + TAG_LEN)
+    }
+
+    /// Whether the next datagram needs `room` for itself, so that an
+    /// acknowledgment that is not due should wait.
+    pub(super) fn next_datagram_fills(&self, room: usize) -> bool {
+        let next = self.datagrams.next();
+        next.is_some_and(|(_, frame)| (room.saturating_sub(ACK_ROOM)..=room).contains(&frame))
+    }
+
+    /// Fills a packet with datagrams and what streams have to send, up to a
+    /// length of `limit`. `whole` is the room for the whole payload if there is
+    /// nothing but an acknowledgment in it.
+    pub(super) fn write_application_data(
+        &mut self,
+        out: &mut Vec<u8>,
+        limit: usize,
+        whole: Option<usize>,
+        frames: &mut Vec<SentFrame>,
+    ) {
+        let start = out.len();
+        if !self.streams.write_control_frames(out, limit, frames) {
+            return;
+        }
+        let max = self.max_sent_frame();
+        while let Some((priority, size)) = self.datagrams.next() {
+            if size > max {
+                // The path carries less than when it was queued.
+                self.datagrams.pop();
+                continue;
+            }
+            self.streams.write_data(out, limit, Some(priority), frames);
+            if out.len() + size > limit {
+                if out.len() == start && whole.is_some_and(|whole| size <= whole) {
+                    // It gets the next packet for itself. Otherwise data of
+                    // streams could take its place again and again.
+                    self.wake_datagram_sender();
+                    return;
+                }
+                break;
+            }
+            if let Some(data) = self.datagrams.pop() {
+                datagrams::write(&data, out);
+            }
+        }
+        self.wake_datagram_sender();
+        self.streams.write_data(out, limit, None, frames);
+    }
+
+    fn wake_datagram_sender(&mut self) {
+        if self.datagrams.wake_sender() {
+            self.events.push_back(Event::DatagramsWritable);
+        }
+    }
+
+    /// Forgets the datagrams of 0-RTT that the server refused.
+    pub(super) fn drop_unsent_datagrams(&mut self) {
+        self.datagrams.clear_outgoing();
+        self.wake_datagram_sender();
     }
 
     /// Processes a DATAGRAM frame of `frame_size` bytes.
@@ -47,10 +147,16 @@ impl Connection {
         data: &[u8],
         frame_size: usize,
     ) -> Result<(), TransportError> {
-        let _ = (data, frame_size);
-        Err(TransportError::new(
-            TransportErrorCode::PROTOCOL_VIOLATION,
-            "datagram that this endpoint does not receive",
-        ))
+        let max = max_frame_size(&self.config);
+        if max == 0 || frame_size as u64 > max {
+            return Err(TransportError::new(
+                TransportErrorCode::PROTOCOL_VIOLATION,
+                "datagram that this endpoint does not receive",
+            ));
+        }
+        if self.datagrams.receive(data) {
+            self.events.push_back(Event::DatagramsReadable);
+        }
+        Ok(())
     }
 }
