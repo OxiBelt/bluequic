@@ -19,7 +19,7 @@ pub(crate) use write::{LongHeader, ShortHeader, write_retry, write_version_negot
 const LONG_FORM: u8 = 0x80;
 /// Set in the first byte of every packet of versions 1 and 2 except Version
 /// Negotiation (RFC 9000 §17.2).
-const FIXED_BIT: u8 = 0x40;
+pub(crate) const FIXED_BIT: u8 = 0x40;
 /// The spin bit of a short header (RFC 9000 §17.4), which has no protection.
 pub(crate) const SPIN_BIT: u8 = 0x20;
 

@@ -337,7 +337,12 @@ impl Endpoint {
         out: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
         let server = self.server.clone()?;
-        let packet = Packet::parse(&datagram.data, self.config.connection_id_len).ok()?;
+        let packet = Packet::parse(
+            &datagram.data,
+            self.config.connection_id_len,
+            server.transport.grease_quic_bit,
+        )
+        .ok()?;
         let PacketKind::Long {
             version,
             ty: LongType::Initial,

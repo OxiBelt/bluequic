@@ -25,6 +25,7 @@ mod loss;
 mod migration;
 mod network;
 mod partial;
+mod quic_bit;
 #[cfg(feature = "receive-timestamps")]
 mod receive_timestamps;
 mod versions;

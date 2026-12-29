@@ -41,6 +41,7 @@ fn all() -> TransportParameters {
         receive_timestamps_exponent: 20,
         max_datagram_frame_size: 65535,
         reset_stream_at: true,
+        grease_quic_bit: true,
     }
 }
 
@@ -375,4 +376,19 @@ fn the_timestamp_exponent_matters_only_with_timestamps() {
     let mut params = all();
     params.receive_timestamps_exponent = 21;
     assert!(params.encode(Side::Server).is_err());
+}
+
+/// RFC 9287 §3.
+#[test]
+fn the_quic_bit_parameter_is_empty_and_comes_once() {
+    let params = TransportParameters {
+        grease_quic_bit: true,
+        ..Default::default()
+    };
+    let encoded = params.encode(Side::Client).unwrap();
+    assert_eq!(encoded, [0x6a, 0xb2, 0]);
+    assert_eq!(decode(Side::Client, &encoded), Ok(params.clone()));
+    assert_eq!(decode(Side::Client, &[0x6a, 0xb2, 1, 0]), INVALID);
+    assert_eq!(decode(Side::Client, &encoded.repeat(2)), INVALID);
+    assert!(!params.remembered_for_zero_rtt().grease_quic_bit);
 }

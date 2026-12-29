@@ -1,5 +1,5 @@
-//! Transport parameters (RFC 9000 §18, RFC 9368 §3, RFC 9221 §3 and
-//! draft-ietf-quic-reliable-stream-reset §3).
+//! Transport parameters (RFC 9000 §18, RFC 9368 §3, RFC 9221 §3, RFC 9287 §3
+//! and draft-ietf-quic-reliable-stream-reset §3).
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -12,7 +12,7 @@ use crate::error::{TransportError, TransportErrorCode};
 use crate::types::{Side, StreamId, Version};
 
 /// Transport parameter IDs (RFC 9000 §18.2, RFC 9368 §10.1, RFC 9221 §7.1,
-/// draft-ietf-quic-reliable-stream-reset §8.1).
+/// RFC 9287 §5, draft-ietf-quic-reliable-stream-reset §8.1).
 mod id {
     pub(super) const ORIGINAL_DESTINATION_CONNECTION_ID: u64 = 0x00;
     pub(super) const MAX_IDLE_TIMEOUT: u64 = 0x01;
@@ -42,6 +42,7 @@ mod id {
     pub(super) const RECEIVE_TIMESTAMPS_EXPONENT: u64 = 0x1fed_5312;
     pub(super) const RESET_STREAM_AT: u64 = 0x1d;
     pub(super) const MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
+    pub(super) const GREASE_QUIC_BIT: u64 = 0x2ab2;
 }
 
 /// The smallest `max_udp_payload_size` an endpoint may advertise.
@@ -126,6 +127,9 @@ pub struct TransportParameters {
     /// Whether the endpoint receives RESET_STREAM_AT frames
     /// (draft-ietf-quic-reliable-stream-reset §3).
     pub reset_stream_at: bool,
+    /// Whether the endpoint takes packets with any value of the QUIC bit
+    /// (RFC 9287 §3).
+    pub grease_quic_bit: bool,
 }
 
 impl Default for TransportParameters {
@@ -157,6 +161,7 @@ impl Default for TransportParameters {
             receive_timestamps_exponent: 0,
             max_datagram_frame_size: 0,
             reset_stream_at: false,
+            grease_quic_bit: false,
         }
     }
 }
@@ -347,6 +352,12 @@ impl TransportParameters {
                 }
                 self.reset_stream_at = true;
             }
+            id::GREASE_QUIC_BIT => {
+                if !value.is_empty() {
+                    return Err(Invalid("grease_quic_bit has a value"));
+                }
+                self.grease_quic_bit = true;
+            }
             _ => {}
         }
         Ok(())
@@ -408,6 +419,7 @@ impl TransportParameters {
         for (id, is_set) in [
             (id::DISABLE_ACTIVE_MIGRATION, self.disable_active_migration),
             (id::RESET_STREAM_AT, self.reset_stream_at),
+            (id::GREASE_QUIC_BIT, self.grease_quic_bit),
         ] {
             if is_set {
                 put_varint(&mut out, id);
@@ -528,6 +540,8 @@ impl TransportParameters {
                 max_receive_timestamps_per_ack: _,
             #[cfg(feature = "receive-timestamps")]
                 receive_timestamps_exponent: _,
+            // Like these, as no 0-RTT packet here varies the QUIC bit.
+            grease_quic_bit: _,
         } = *remembered;
         // An idle timeout of zero is the longest one.
         let idle = |timeout: u64| timeout.wrapping_sub(1);
@@ -570,6 +584,10 @@ impl TransportParameters {
             max_receive_timestamps_per_ack: 0,
             #[cfg(feature = "receive-timestamps")]
             receive_timestamps_exponent: 0,
+            // Only a server that is known to have it still may get such packets
+            // before its parameters (RFC 9287 §3.1), and no client here sends
+            // them.
+            grease_quic_bit: false,
             ..self.clone()
         }
     }
@@ -581,6 +599,7 @@ const fn known_index(id: u64) -> Option<u32> {
         0..=id::VERSION_INFORMATION => Some(id as u32),
         id::RESET_STREAM_AT => Some(18),
         id::MAX_DATAGRAM_FRAME_SIZE => Some(19),
+        id::GREASE_QUIC_BIT => Some(23),
         #[cfg(feature = "ack-frequency")]
         id::MIN_ACK_DELAY => Some(20),
         #[cfg(feature = "receive-timestamps")]

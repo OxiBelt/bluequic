@@ -66,7 +66,7 @@ fn parses_the_rfc_9001_retry() {
         0x74, 0x6f, 0x6b, 0x65, 0x6e, 0x04, 0xa2, 0x65, 0xba, 0x2e, 0xff, 0x4d, 0x82, 0x90, 0x58,
         0xfb, 0x3f, 0x0f, 0x24, 0x96, 0xba,
     ];
-    let parsed = Packet::parse(&packet, 0).unwrap();
+    let parsed = Packet::parse(&packet, 0, false).unwrap();
     let PacketKind::Retry { src_cid, token, .. } = parsed.kind.clone() else {
         panic!("not a Retry: {parsed:?}");
     };
@@ -135,7 +135,7 @@ fn versions_number_the_packet_types_differently() {
         for (ty, bits) in types.into_iter().zip(bits) {
             let packet = long_in(version, ty, &[], &[0; 30]);
             assert_eq!(packet[0] & 0x30, bits);
-            let kind = Packet::parse(&packet, 8).unwrap().kind;
+            let kind = Packet::parse(&packet, 8, false).unwrap().kind;
             let PacketKind::Long {
                 version: parsed,
                 ty: parsed_ty,
@@ -150,7 +150,7 @@ fn versions_number_the_packet_types_differently() {
         write_retry(&mut retry, version, &cid(&[1]), &cid(&[2]), b"token");
         assert_eq!(retry[0] & 0x30, bits[3]);
         retry.extend_from_slice(&[0; TAG_LEN]);
-        let kind = Packet::parse(&retry, 8).unwrap().kind;
+        let kind = Packet::parse(&retry, 8, false).unwrap().kind;
         assert!(matches!(kind, PacketKind::Retry { version: parsed, .. } if parsed == version));
     }
 }
@@ -161,7 +161,7 @@ fn long_packets_round_trip_and_coalesce() {
     let initial_len = datagram.len();
     datagram.extend(long(LongType::Handshake, &[], &[4; 30]));
 
-    let initial = Packet::parse(&datagram, 8).unwrap();
+    let initial = Packet::parse(&datagram, 8, false).unwrap();
     assert_eq!(initial.len, initial_len);
     assert_eq!(initial.level(), Some(EncryptionLevel::Initial));
     assert_eq!(initial.dst_cid, cid(&[1; 8]));
@@ -179,7 +179,7 @@ fn long_packets_round_trip_and_coalesce() {
     assert_eq!(datagram[number_offset], 7);
     assert_eq!(datagram[number_offset + 1], 3);
 
-    let handshake = Packet::parse(&datagram[initial_len..], 8).unwrap();
+    let handshake = Packet::parse(&datagram[initial_len..], 8, false).unwrap();
     assert_eq!(handshake.level(), Some(EncryptionLevel::Handshake));
     assert_eq!(handshake.len, datagram.len() - initial_len);
 }
@@ -196,7 +196,7 @@ fn short_packets_round_trip() {
     packet.resize(packet.len() + 40, 0);
     assert_eq!(packet[0], FIXED_BIT | SPIN_BIT);
 
-    let parsed = Packet::parse(&packet, 4).unwrap();
+    let parsed = Packet::parse(&packet, 4, false).unwrap();
     assert_eq!(parsed.kind, PacketKind::Short { number_offset });
     assert_eq!(parsed.dst_cid, header.dst_cid);
     assert_eq!(parsed.level(), Some(EncryptionLevel::OneRtt));
@@ -209,9 +209,9 @@ fn every_truncation_of_a_packet_is_refused() {
         long(LongType::Initial, b"token", &[0; 4]),
         long(LongType::ZeroRtt, &[], &[0; 4]),
     ] {
-        assert!(Packet::parse(&packet, 8).is_ok());
+        assert!(Packet::parse(&packet, 8, false).is_ok());
         for len in 0..packet.len() {
-            assert_eq!(Packet::parse(&packet[..len], 8), Err(InvalidPacket));
+            assert_eq!(Packet::parse(&packet[..len], 8, false), Err(InvalidPacket));
         }
     }
 }
@@ -221,14 +221,14 @@ fn packets_too_short_to_sample_are_refused() {
     // One byte of packet number and two of payload: the sample would end one
     // byte past the tag.
     let packet = long(LongType::Handshake, &[], &[0; 2]);
-    assert_eq!(Packet::parse(&packet, 8), Err(InvalidPacket));
+    assert_eq!(Packet::parse(&packet, 8, false), Err(InvalidPacket));
     let packet = long(LongType::Handshake, &[], &[0; 3]);
-    assert!(Packet::parse(&packet, 8).is_ok());
+    assert!(Packet::parse(&packet, 8, false).is_ok());
 
     let mut short = vec![FIXED_BIT; 1 + 8 + 4 + 16];
-    assert!(Packet::parse(&short, 8).is_ok());
+    assert!(Packet::parse(&short, 8, false).is_ok());
     short.pop();
-    assert_eq!(Packet::parse(&short, 8), Err(InvalidPacket));
+    assert_eq!(Packet::parse(&short, 8, false), Err(InvalidPacket));
 }
 
 #[test]
@@ -237,18 +237,22 @@ fn malformed_headers_are_refused() {
     let with = |index: usize, value: u8| {
         let mut packet = packet.clone();
         packet[index] = value;
-        Packet::parse(&packet, 8)
+        Packet::parse(&packet, 8, false)
     };
     assert!(with(0, packet[0]).is_ok());
     // No fixed bit, another version, and connection IDs over 20 bytes.
     assert_eq!(with(0, packet[0] & !FIXED_BIT), Err(InvalidPacket));
+    let mut greased = packet.clone();
+    greased[0] &= !FIXED_BIT;
+    let kind = Packet::parse(&greased, 8, true).unwrap();
+    assert_eq!(Ok(kind), Packet::parse(&packet, 8, true));
     assert_eq!(with(4, 2), Err(InvalidPacket));
     assert_eq!(with(5, 21), Err(InvalidPacket));
     // A Retry without a token.
     let mut retry = Vec::new();
     write_retry(&mut retry, Version::V1, &cid(&[1; 8]), &cid(&[2; 8]), &[]);
     retry.extend_from_slice(&[0; TAG_LEN]);
-    assert_eq!(Packet::parse(&retry, 8), Err(InvalidPacket));
+    assert_eq!(Packet::parse(&retry, 8, false), Err(InvalidPacket));
 }
 
 #[test]
@@ -348,7 +352,7 @@ fn corrupted_datagrams_parse_or_fail_cleanly() {
     crate::codec::for_each_corruption(&datagram, |bytes| {
         let _ = InvariantHeader::parse(bytes);
         let mut rest = bytes;
-        while let Ok(packet) = Packet::parse(rest, 8) {
+        while let Ok(packet) = Packet::parse(rest, 8, false) {
             assert!(packet.number_offset() <= packet.len && packet.len <= rest.len());
             if let PacketKind::Long { token, .. } | PacketKind::Retry { token, .. } = &packet.kind {
                 assert!(token.end <= packet.len);

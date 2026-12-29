@@ -112,14 +112,19 @@ impl Packet {
     /// Parses the packet at the start of `input`, the rest of a datagram.
     ///
     /// `local_cid_len` is the length of the connection IDs this endpoint
-    /// issues, which a short header does not tell.
+    /// issues, which a short header does not tell. `is_greased` permits a QUIC
+    /// bit of 0 (RFC 9287 §3).
     ///
     /// A successful result has room for the header protection sample and an
     /// AEAD tag after the packet number, except for a Retry.
-    pub(crate) fn parse(input: &[u8], local_cid_len: usize) -> Result<Self, InvalidPacket> {
+    pub(crate) fn parse(
+        input: &[u8],
+        local_cid_len: usize,
+        is_greased: bool,
+    ) -> Result<Self, InvalidPacket> {
         let mut reader = Reader::new(input);
         let first = reader.u8()?;
-        if first & FIXED_BIT == 0 {
+        if first & FIXED_BIT == 0 && !is_greased {
             return Err(InvalidPacket);
         }
         let offset = |reader: &Reader<'_>| input.len() - reader.remaining();

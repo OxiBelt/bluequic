@@ -26,7 +26,7 @@ bluequic          the crate applications depend on; no code of its own
 
 | Crate | Standards | I/O |
 |---|---|---|
-| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, RFC 9221, RFC 9369, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406, RFC 9438, draft-ietf-ccwg-bbr-07 and draft-ietf-quic-reliable-stream-reset | None: time, randomness and datagrams come from the caller |
+| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, RFC 9221, RFC 9287, RFC 9368, RFC 9369, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406, RFC 9438, draft-ietf-ccwg-bbr-07 and draft-ietf-quic-reliable-stream-reset | None: time, randomness and datagrams come from the caller |
 | `bluequic-tls` | RFC 9001 and RFC 9846, through browntls | None |
 | `bluequic-tokio` | The I/O of the same standards | Sockets and timers at the root; files and network for TLS in `tls` |
 | `bluequic` | None of its own | None |
@@ -253,6 +253,7 @@ Decisions that the RFCs leave open:
 | Large datagrams | Dropped if larger than `max_udp_payload_size` (RFC 9000 §18.2). |
 | Full congestion window during the handshake | Handshake data that waits for the window gets a probe timeout as if it were in flight, because the peer may be unable to acknowledge 1-RTT packets before it arrives. |
 | Packet numbers | Some 1-RTT numbers are left out to detect acknowledgments of packets that were never sent (RFC 9000 §21.4). |
+| QUIC bit | Random in packets to a peer that takes any value, once its transport parameters are there (RFC 9287). A client does not remember it for a later connection, which RFC 9287 §3.1 permits. `TransportConfig::grease_quic_bit` turns all of this off. |
 | Spin bit | Disabled: a random value per connection ID (RFC 9000 §17.4). |
 | Preferred address | A client probes it once the handshake is confirmed and moves there when it answers. If the client moves meanwhile, it starts the probe again from its new address. |
 | `disable_active_migration` | It covers the address of the handshake only (RFC 9000 §18.2): at the preferred address, a client may change its address, and a server accepts it from any. |
@@ -462,6 +463,7 @@ contradiction.
 | Packets, frames, transport parameters | Codecs implemented |
 | QUIC version 2 (RFC 9369) | Implemented in `bluequic-core`; `bluequic-tls` has version 1 only, as browntls has no keys for version 2 |
 | Version negotiation (RFC 9368) | Implemented in `bluequic-core`, compatible and incompatible; tested on a simulated network. `bluequic-tls` can keep a server's transport parameters open until the version is decided, but has only one version to choose. |
+| Greasing the QUIC bit (RFC 9287) | Implemented |
 | Streams, flow control, connection IDs | Implemented |
 | Datagrams (RFC 9221) | Implemented in `bluequic-core` and `bluequic-tokio`; tested on a simulated network, and by hand against quinn 0.11 over loopback |
 | Stream resets with partial delivery (draft-ietf-quic-reliable-stream-reset) | Implemented in `bluequic-core` and `bluequic-tokio` after version 11 of the draft; tested on a simulated network, only between bluequic endpoints |
