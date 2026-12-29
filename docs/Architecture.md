@@ -503,6 +503,15 @@ transport on.
 - **Messages.** `Request`, `Response` and `Fields` hold only what may be sent.
   The rules of RFC 9114 §4 apply to both directions, so a malformed message
   neither leaves nor arrives. The content is not checked beyond its length.
+- **QPACK.** The encoder inserts a line only if the peer can take the whole
+  instruction at once, so that no instruction waits for flow control (RFC 9204
+  §2.1.3). It refers to entries that may not have arrived only on as many
+  streams as the peer lets block. The oldest quarter of its table gets no new
+  references and is copied instead when it is needed, so that there is always
+  something to evict. Fields marked as sensitive, `authorization`,
+  `proxy-authorization` and cookies under 20 bytes never enter a table. Entries
+  of all other requests on the connection share one, which
+  `Config::qpack_encoder_capacity` can turn off.
 
 ## Standards baseline
 
@@ -567,4 +576,4 @@ contradiction.
 | Certificate status lookups (`ocsp`) | Implemented; tested in [Docker](../tests/e2e/README.md) against the OCSP responders of OpenSSL and cfssl |
 | TLS failures and session data in `bluequic-tokio` | Implemented |
 | Choosing a server's TLS configuration by ClientHello | Implemented; with Encrypted Client Hello the choice sees the outer ClientHello |
-| HTTP/3 | Message types, settings and the interface to the transport; no state machine yet |
+| HTTP/3 | Message types, settings, QPACK and the interface to the transport; no state machine yet |
