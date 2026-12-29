@@ -290,7 +290,7 @@ draft leaves open:
 | Too many timestamps | The newest ones go first. At most 256 wait for the next frame. |
 | Basis | When the connection was created, or its first datagram arrived. Timestamps are one unit of the exponent later than they should, which keeps them above the basis and changes no difference. |
 | Time of arrival | What the I/O layer tells with `ConnectionEvent::set_received_at`, otherwise the time of the call. A packet from before the basis has no timestamp. |
-| Plausibility (§7.3 of the draft) | Each timestamp is compared with an earlier one, for up to 10 seconds with the same. Allowed are 1 ms, one unit of the exponent, and a drift of the clocks of 0.1 %. One that fails is dropped, and those after it are compared with it, so that a clock that jumped costs one timestamp. |
+| Plausibility (§7.3 of the draft) | Each timestamp is compared with an earlier one, for up to 10 seconds with the same. Allowed are 1 ms, one unit of the exponent, and a drift of the clocks of 0.1 %. One that fails is dropped, and those after it are compared with it, so that a clock that jumped costs one timestamp. If the peer's clock is coarser than 1 ms, more are dropped on paths with a short round trip. |
 | Memory | The last 1024 acknowledged packets wait for their timestamps, and 1024 timestamps for the application. |
 
 Congestion control does not use the timestamps.
