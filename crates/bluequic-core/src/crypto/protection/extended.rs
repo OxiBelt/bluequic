@@ -14,11 +14,14 @@ impl PacketProtection {
     /// result comes with [`Self::install_keys`].
     ///
     /// The caller does this when the handshake completes, before it opens a
-    /// 1-RTT packet.
-    pub fn require_extended_key_update(&mut self) {
-        if let Some(keys) = &mut self.one_rtt {
-            keys.phases.require_exchange();
-        }
+    /// 1-RTT packet. It fails without the 1-RTT keys.
+    pub fn require_extended_key_update(&mut self) -> Result<(), TransportError> {
+        self.one_rtt
+            .as_mut()
+            .ok_or_else(no_keys)?
+            .phases
+            .require_exchange();
+        Ok(())
     }
 
     pub(super) fn on_exchange(
@@ -26,15 +29,8 @@ impl PacketProtection {
         next: Box<dyn KeyUpdate>,
         initiated: bool,
     ) -> Result<(), TransportError> {
-        let Some(keys) = &mut self.one_rtt else {
-            return Err(TransportError::new(
-                TransportErrorCode::INTERNAL_ERROR,
-                "Extended Key Update without 1-RTT keys",
-            ));
-        };
-        keys.phases
-            .on_exchange(next, initiated)
-            .map_err(|reason| TransportError::new(TransportErrorCode::KEY_UPDATE_ERROR, reason))
+        let keys = self.one_rtt.as_mut().ok_or_else(no_keys)?;
+        keys.phases.on_exchange(next, initiated)
     }
 
     /// How many key updates preceded the 1-RTT keys that this side sends with.
@@ -67,4 +63,11 @@ impl PacketProtection {
             keys.phases.set_sealed(packets);
         }
     }
+}
+
+fn no_keys() -> TransportError {
+    TransportError::new(
+        TransportErrorCode::INTERNAL_ERROR,
+        "Extended Key Update without 1-RTT keys",
+    )
 }

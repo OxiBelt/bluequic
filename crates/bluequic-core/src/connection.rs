@@ -433,8 +433,8 @@ impl Connection {
 
     /// The TLS session, to give it an answer that it waits for. Call
     /// [`Self::resume_handshake`] afterwards. The transport feeds the session
-    /// itself; to call the methods of [`Session`] that do so breaks the
-    /// connection.
+    /// itself; to call the methods of [`Session`] that do so, or that start an
+    /// exchange for new keys, breaks the connection.
     pub fn session_mut(&mut self) -> &mut dyn Session {
         &mut *self.session
     }

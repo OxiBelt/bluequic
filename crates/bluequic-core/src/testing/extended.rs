@@ -58,7 +58,7 @@ pub(super) struct Exchanges {
     /// The secrets of the current generation and the one before it. Those of
     /// generation 0 come from the handshake.
     secret: Share,
-    previous: Share,
+    previous: Option<Share>,
 }
 
 impl Exchanges {
@@ -72,7 +72,7 @@ impl Exchanges {
             has_ignored: false,
             generation: 0,
             secret: [0; TAG_LEN],
-            previous: [0; TAG_LEN],
+            previous: None,
         }
     }
 
@@ -166,7 +166,7 @@ impl Exchanges {
         let secret = checksum(&[b"extended", &self.secret, request, response]);
         self.requested = None;
         self.generation += 1;
-        self.previous = core::mem::replace(&mut self.secret, secret);
+        self.previous = Some(core::mem::replace(&mut self.secret, secret));
         NewKeys { secret, initiated }
     }
 
@@ -177,10 +177,15 @@ impl Exchanges {
         generation: u64,
     ) -> Result<Share, CryptoError> {
         let secret = match self.generation.checked_sub(generation) {
-            Some(0) if self.is_negotiated => &self.secret,
-            Some(1) if self.is_negotiated => &self.previous,
-            _ => return Err(CryptoError::NotReady),
+            Some(0) if self.is_negotiated => Some(&self.secret),
+            Some(1) => self.previous.as_ref(),
+            _ => None,
         };
+        let secret = secret.ok_or(CryptoError::NotReady)?;
         Ok(checksum(&[b"exporter eku", handshake, secret]))
+    }
+
+    pub(super) fn discard_previous(&mut self) {
+        self.previous = None;
     }
 }

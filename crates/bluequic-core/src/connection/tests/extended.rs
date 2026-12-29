@@ -1,7 +1,6 @@
 //! Extended Key Update between connections.
 
 use super::*;
-use crate::crypto::Session;
 use crate::testing::TestSession;
 
 fn server(seed: u64, change: impl FnOnce(&mut TransportConfig)) -> ServerConfig {
@@ -52,10 +51,6 @@ fn assert_generation(network: &mut Network, generation: u64) {
         assert_eq!(host.conn().key_generation(), generation);
         assert_eq!(generations(&host.events), all);
     }
-}
-
-fn session(connection: &mut Connection) -> &mut dyn Session {
-    connection.session_mut()
 }
 
 #[test]
@@ -181,6 +176,70 @@ fn a_short_interval_waits_for_the_last_exchange() {
     assert_eq!(network.server.is_lost(), None);
 }
 
+fn test_session(connection: &mut Connection) -> &mut TestSession {
+    let session: &mut dyn core::any::Any = connection.session_mut();
+    session.downcast_mut().unwrap()
+}
+
+/// The simulation fails if a timer stays due.
+#[test]
+fn an_exchange_that_tls_refuses_is_tried_again() {
+    let interval = |config: &mut TransportConfig| {
+        config.extended_key_update_interval = Some(Duration::ZERO);
+    };
+    let mut network = Network::new(server(20, eager));
+    network.connect(client(30, interval));
+    network.run(ms(35));
+    test_session(network.client.conn()).hold();
+    network.run(ms(2_000));
+    assert!(network.client.conn().is_confirmed);
+    assert_generation(&mut network, 0);
+    test_session(network.client.conn()).release();
+    network.run(ms(300));
+    assert!(network.client.conn().key_generation() > 0);
+}
+
+#[test]
+fn a_closed_connection_starts_no_exchange() {
+    let mut network = connected();
+    let now = network.now;
+    network.client.conn().close(now, VarInt::from_u32(0), b"");
+    assert!(!update(&mut network, true));
+}
+
+/// A peer that asks again and again gets one answer, not one computation for
+/// each request.
+#[test]
+fn a_flood_of_requests_costs_two_exchanges() {
+    let mut network = connected();
+    let request = [&[6, 0, 17, 0][..], &[7; 16]].concat();
+    let client = network.client.conn();
+    let crypto = &mut client.spaces[Space::Data as usize].crypto_out;
+    crypto.write(&request.repeat(40));
+    let server = &mut network.server;
+    let handle = *server.connections.keys().next().unwrap();
+    let mut generation = 0;
+    let end = network.now + ms(12);
+    network.run_until(end, &mut |_| true, &mut |network| {
+        if let Some(server) = network.server.connections.get(&handle) {
+            let mut out = [0; 16];
+            while server
+                .session()
+                .export_generation_keying_material(generation + 1, &mut out, b"", None)
+                .is_ok()
+            {
+                generation += 1;
+            }
+        }
+        false
+    });
+    assert_eq!(generation, 2);
+    let Some(ConnectionError::Transport(error)) = network.server.is_lost() else {
+        panic!("{:?}", network.server.events);
+    };
+    assert_eq!(error.code, TransportErrorCode::crypto(10));
+}
+
 #[test]
 fn an_early_request_waits() {
     let mut network = Network::connected(server(20, |_| {}), client(30, eager));
@@ -257,8 +316,7 @@ fn keys_near_their_limit_are_exchanged() {
 #[test]
 fn a_peer_that_does_not_answer_uses_up_the_keys() {
     let mut network = connected();
-    let held: &mut dyn core::any::Any = session(network.server.conn());
-    held.downcast_mut::<TestSession>().unwrap().hold();
+    test_session(network.server.conn()).hold();
     network.client.conn().protection.set_sealed((1 << 23) - 70);
     for _ in 0..20 {
         if !network.client.connections.is_empty() && !network.client.conn().is_closed() {

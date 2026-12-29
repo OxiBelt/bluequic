@@ -177,7 +177,7 @@ impl Peer {
             }
             self.level = match change {
                 Some(KeyChange::Handshake(_)) => EncryptionLevel::Handshake,
-                Some(KeyChange::OneRtt { .. }) => EncryptionLevel::OneRtt,
+                Some(_) => EncryptionLevel::OneRtt,
                 None => return flights,
             };
         }

@@ -62,9 +62,15 @@
 //! 3. The session that asked reads the response, and its next
 //!    [`Session::write_handshake`] returns `KeyChange::Extended` too.
 //!
+//! A session processes nothing after the message that led to new keys until
+//! [`Session::write_handshake`] has returned them. The transport then checks
+//! whether the peer was permitted to ask, so that a peer cannot have the
+//! session compute many exchanges at once.
+//!
 //! The session does what the drafts assign to TLS: it negotiates, resolves
-//! requests that cross, refuses messages out of turn, derives the secrets and
-//! issues no tickets for resumption. The transport decides when an exchange
+//! requests that cross, refuses messages out of turn and derives the secrets.
+//! A side that enables Extended Key Update neither issues nor uses tickets for
+//! resumption, whether or not the peer supports it. The transport decides when an exchange
 //! may start, changes the keys, and refuses a peer that changes them without
 //! an exchange.
 //!
@@ -281,9 +287,10 @@ pub trait Session: Any + Send {
     /// generation (draft-ietf-tls-extended-key-update-14 §11).
     ///
     /// Generation 0 is that of the handshake. Its secret is not the one of
-    /// [`Self::export_keying_material`]. A session keeps the secrets of the
-    /// newest generation and of the one before it, and fails with
-    /// [`CryptoError::NotReady`] for any other.
+    /// [`Self::export_keying_material`]. A session keeps the secret of the
+    /// newest generation and, until [`Self::discard_previous_exporter`], of
+    /// the one before it. It fails with [`CryptoError::NotReady`] for any
+    /// other.
     #[cfg(feature = "extended-key-update")]
     fn export_generation_keying_material(
         &self,
@@ -295,6 +302,14 @@ pub trait Session: Any + Send {
         let _ = (generation, out, label, context);
         Err(CryptoError::NotReady)
     }
+
+    /// Drops the exporter secret of the generation before the newest one.
+    ///
+    /// Whoever learns that secret can compute what was exported from it. Only
+    /// the application knows when its peer no longer uses that, so it calls
+    /// this itself; the next exchange does the same.
+    #[cfg(feature = "extended-key-update")]
+    fn discard_previous_exporter(&mut self) {}
 }
 
 /// A cryptographically secure random source.

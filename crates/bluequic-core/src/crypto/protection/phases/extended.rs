@@ -6,13 +6,20 @@ use core::time::Duration;
 
 use super::{KeyPhases, Source};
 use crate::crypto::KeyUpdate;
+use crate::error::{TransportError, TransportErrorCode};
 use crate::time::Instant;
 
 /// The peer changed the Key Phase bit by itself (§5).
 pub(super) const WITHOUT_EXCHANGE: &str = "key update without an Extended Key Update exchange";
 /// The peer had no acknowledgment that permits another exchange (§5, Figure
-/// 1), so it did not know whether this side has the current keys.
-const TOO_SOON: &str = "Extended Key Update before the last one is complete";
+/// 1), so it did not know whether this side has the current keys. That is an
+/// unexpected_message (draft-ietf-tls-extended-key-update-14 §14.3).
+fn too_soon() -> TransportError {
+    TransportError::new(
+        TransportErrorCode::crypto(10),
+        "Extended Key Update before the last one is complete",
+    )
+}
 
 impl KeyPhases {
     /// Permits no more key updates but those from an exchange (§3).
@@ -56,12 +63,12 @@ impl KeyPhases {
 
     /// Takes the keys that an exchange established. The side that `initiated`
     /// it uses them at once, the other one when a packet of the peer does. An
-    /// error is the reason of a KEY_UPDATE_ERROR.
+    /// error closes the connection.
     pub(in crate::crypto::protection) fn on_exchange(
         &mut self,
         mut source: Box<dyn KeyUpdate>,
         initiated: bool,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), TransportError> {
         // The peer may ask again once a packet under the current keys was
         // acknowledged to it. It opened that under the current keys, and so
         // sent its request, which arrived by now, under them too.
@@ -71,8 +78,13 @@ impl KeyPhases {
                 self.next = source.next_keys();
                 *after = Some(source.next_keys());
             }
-            Source::Exchanged { .. } => return Err(TOO_SOON),
-            Source::Derived(_) => return Err("Extended Key Update was not negotiated"),
+            Source::Exchanged { .. } => return Err(too_soon()),
+            Source::Derived(_) => {
+                return Err(TransportError::new(
+                    TransportErrorCode::INTERNAL_ERROR,
+                    "Extended Key Update was not negotiated",
+                ));
+            }
         }
         if initiated {
             self.update();

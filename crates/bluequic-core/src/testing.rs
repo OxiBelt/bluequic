@@ -94,13 +94,24 @@ impl TestCrypto {
         self
     }
 
-    /// Makes sessions negotiate Extended Key Update if the peer does too. A
-    /// server then sends no tickets.
+    /// Makes sessions negotiate Extended Key Update if the peer does too. This
+    /// side then has no part in resumption: it neither sends, keeps, offers
+    /// nor accepts tickets.
     #[cfg(feature = "extended-key-update")]
     #[must_use]
     pub fn with_extended_key_update(mut self) -> Self {
         self.extended_key_update = true;
         self
+    }
+
+    /// Whether this side has a part in resumption
+    /// (draft-ietf-tls-extended-key-update-14 §8).
+    fn resumes(&self) -> bool {
+        #[cfg(feature = "extended-key-update")]
+        let is_exchanging = self.extended_key_update;
+        #[cfg(not(feature = "extended-key-update"))]
+        let is_exchanging = false;
+        !is_exchanging
     }
 
     fn session(

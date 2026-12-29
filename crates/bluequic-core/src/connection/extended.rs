@@ -78,7 +78,8 @@ impl Connection {
     /// When the current keys reach the age at which this side replaces them.
     fn interval_ends(&self) -> Option<Instant> {
         let interval = self.config.extended_key_update_interval?;
-        Some(self.extended.since? + interval)
+        // If TLS refuses, this is also the time until the next attempt.
+        Some(self.extended.since? + interval.max(self.pto()))
     }
 
     /// Starts an exchange if the keys are old or nearly used up.

@@ -233,7 +233,7 @@ impl Connection {
         self.protection.on_handshake_complete();
         #[cfg(feature = "extended-key-update")]
         if self.session.uses_extended_key_update() {
-            self.protection.require_extended_key_update();
+            self.protection.require_extended_key_update()?;
         }
         if self.side.is_client() {
             self.read_peer_parameters()?;

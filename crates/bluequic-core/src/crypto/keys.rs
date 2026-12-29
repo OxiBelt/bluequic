@@ -150,7 +150,7 @@ pub trait KeyUpdate: Send {
     /// The keys of the next phase. The first call returns those of the phase
     /// that follows the keys of [`KeyChange::OneRtt`].
     ///
-    /// In [`KeyChange::Extended`] it returns the keys of the generation that
+    /// In `KeyChange::Extended` it returns the keys of the generation that
     /// the exchange established, and later calls those that would follow
     /// them under RFC 9001 §6.1.
     fn next_keys(&mut self) -> PacketKeys;

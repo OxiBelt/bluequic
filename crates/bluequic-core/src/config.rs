@@ -95,9 +95,10 @@ pub struct TransportConfig {
     /// path supports it. The default is `true`.
     pub ecn: bool,
     /// If set, a connection that negotiated Extended Key Update starts an
-    /// exchange for new keys once the current ones are this old. An exchange
-    /// counts as activity: with less than the idle timeout, the connection
-    /// does not time out while the peer is there.
+    /// exchange for new keys once the current ones are this old. It starts
+    /// later if the peer has not acknowledged the current keys for three probe
+    /// timeouts. An exchange counts as activity: with less than the idle
+    /// timeout, the connection does not time out while the peer is there.
     ///
     /// By default a connection starts one only when its keys near their usage
     /// limit, or when [`Connection::update_keys`] asks for it.
@@ -106,8 +107,9 @@ pub struct TransportConfig {
     #[cfg(feature = "extended-key-update")]
     pub extended_key_update_interval: Option<Duration>,
     /// How much time has to pass between two exchanges that the peer starts.
-    /// This bounds the computations it can ask for; an earlier request waits.
-    /// The default is one second.
+    /// This bounds the computations it can ask for. An earlier request waits,
+    /// with everything the peer's TLS session sends after it, and does not
+    /// keep the connection from timing out. The default is one second.
     #[cfg(feature = "extended-key-update")]
     pub extended_key_update_spacing: Duration,
 }

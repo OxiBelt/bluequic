@@ -149,6 +149,16 @@ fn messages_out_of_turn_are_refused() {
     let code = refusal(&mut server, &message(0, &[0; 15]));
     assert_eq!(code, TransportErrorCode::crypto(47));
 
+    // key_update_finish in place of the response.
+    let (mut client, _) = negotiated();
+    client.session.start_extended_key_update().unwrap();
+    let code = refusal(&mut client, &message(2, &[]));
+    assert_eq!(code, UNEXPECTED_MESSAGE);
+    let (mut client, _) = negotiated();
+    client.session.start_extended_key_update().unwrap();
+    let code = refusal(&mut client, &message(2, &[1; 16]));
+    assert_eq!(code, UNEXPECTED_MESSAGE);
+
     // The own share, and two requests that cross one.
     let (mut client, _) = negotiated();
     client.session.start_extended_key_update().unwrap();
@@ -174,14 +184,46 @@ fn it_waits_for_the_handshake() {
     assert_eq!(result.unwrap_err().code, UNEXPECTED_MESSAGE);
 }
 
+/// draft-ietf-tls-extended-key-update-14 §8.
 #[test]
-fn a_server_sends_no_ticket_with_it() {
-    let server = TestCrypto::new(1).with_zero_rtt();
-    let client = TestCrypto::new(2).with_extended_key_update();
-    let (mut without, _) = complete(&client, &server);
-    assert!(concrete(&mut without).ticket().is_some());
-    let (mut with, _) = complete(&client, &server.with_extended_key_update());
-    assert!(concrete(&mut with).ticket().is_none());
+fn a_side_that_enables_it_does_not_resume() {
+    let client = || TestCrypto::new(2);
+    let server = || TestCrypto::new(1).with_zero_rtt();
+    let (mut resumable, _) = complete(&client(), &server());
+    let ticket = concrete(&mut resumable).ticket().unwrap().to_vec();
+
+    let (mut peer, _) = complete(&client().with_extended_key_update(), &server());
+    assert!(concrete(&mut peer).ticket().is_none());
+    let (mut peer, _) = complete(&client(), &server().with_extended_key_update());
+    assert!(concrete(&mut peer).ticket().is_none());
+
+    let client = client().with_ticket(&ticket);
+    let (peer, _) = complete(&client, &server());
+    assert_eq!(peer.session.zero_rtt_accepted(), Some(true));
+    let (peer, _) = complete(&client, &server().with_extended_key_update());
+    assert_eq!(peer.session.zero_rtt_accepted(), Some(false));
+    let client = client.with_extended_key_update();
+    let (peer, _) = complete(&client, &server());
+    assert!(peer.session.remembered_transport_parameters().is_none());
+}
+
+#[test]
+fn requests_wait_until_the_keys_of_the_last_one_are_taken() {
+    let (_, mut server) = negotiated();
+    let requests: Vec<u8> = (0..5).flat_map(|share| message(0, &[share; 16])).collect();
+    let level = EncryptionLevel::OneRtt;
+    server.session.read_handshake(level, &requests).unwrap();
+    let export = |peer: &Peer, generation| {
+        let session = &peer.session;
+        session.export_generation_keying_material(generation, &mut [0; 16], b"", None)
+    };
+    assert_eq!(export(&server, 1), Ok(()));
+    assert!(output(&mut server, Side::Server).1.is_some());
+    assert!(export(&server, 2).is_err());
+    // The next call goes on with the next request.
+    assert!(output(&mut server, Side::Server).1.is_some());
+    assert_eq!(export(&server, 2), Ok(()));
+    assert!(export(&server, 3).is_err());
 }
 
 #[test]
@@ -216,4 +258,7 @@ fn exporters_belong_to_a_generation() {
         assert!(generation < 2 || export(&client, generation - 2).is_err());
         last = next;
     }
+    client.session.discard_previous_exporter();
+    assert!(export(&client, 2).is_err());
+    assert_eq!(export(&client, 3), Ok(last));
 }

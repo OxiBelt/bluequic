@@ -106,17 +106,34 @@ fn this_side_changes_keys_only_after_an_exchange() {
 }
 
 #[test]
+fn the_responder_waits_even_near_the_limit() {
+    let (_, mut b) = negotiated();
+    b.on_exchange(source(1, Side::Server), false).unwrap();
+    b.set_sealed(b.sending.key.confidentiality_limit() - 1);
+    b.update_for_limit();
+    assert!(!b.may_update(at(1_000), PTO));
+    assert_eq!(b.generation(), 0);
+    assert!(b.is_limit_near(true));
+}
+
+#[test]
 fn an_exchange_waits_for_the_last_one() {
     let (mut a, mut b) = negotiated();
     assert_eq!(a.exchange_permitted_at(PTO), Some(at(0)));
     b.on_exchange(source(1, Side::Server), false).unwrap();
     // The peer never used the keys of the first one.
-    assert_eq!(b.on_exchange(source(2, Side::Server), false), Err(TOO_SOON));
+    assert_eq!(
+        b.on_exchange(source(2, Side::Server), false),
+        Err(too_soon())
+    );
 
     a.on_exchange(source(1, Side::Client), true).unwrap();
     assert_eq!(a.exchange_permitted_at(PTO), None);
     // The peer has not even answered under the new keys.
-    assert_eq!(a.on_exchange(source(2, Side::Client), false), Err(TOO_SOON));
+    assert_eq!(
+        a.on_exchange(source(2, Side::Client), false),
+        Err(too_soon())
+    );
     acknowledge(&mut a, &mut b, 0, 10);
     assert_eq!(a.exchange_permitted_at(PTO), Some(at(310)));
     assert_eq!(b.exchange_permitted_at(PTO), None);

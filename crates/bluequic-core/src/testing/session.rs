@@ -90,6 +90,8 @@ pub struct TestSession {
     /// On a client, the ticket it resumes with.
     ticket: Option<Vec<u8>>,
     received_ticket: Option<Vec<u8>>,
+    /// Whether this client may resume with a ticket it receives.
+    keeps_tickets: bool,
     #[cfg(feature = "extended-key-update")]
     extended: extended::Exchanges,
 }
@@ -113,11 +115,15 @@ impl TestSession {
             received: Vec::new(),
             held: false,
             to_send: VecDeque::new(),
-            accepts_zero_rtt: side.is_server() && config.zero_rtt,
+            accepts_zero_rtt: side.is_server() && config.zero_rtt && config.resumes(),
             zero_rtt_accepted: None,
             zero_rtt_keys: None,
-            ticket: config.ticket.clone().filter(|_| side.is_client()),
+            ticket: config
+                .ticket
+                .clone()
+                .filter(|_| side.is_client() && config.resumes()),
             received_ticket: None,
+            keeps_tickets: config.resumes(),
             #[cfg(feature = "extended-key-update")]
             extended: extended::Exchanges::new(config.extended_key_update, config.seed),
         };
@@ -187,6 +193,18 @@ impl TestSession {
         }
     }
 
+    /// Whether new keys wait for the transport to take them. What follows them
+    /// waits too.
+    #[cfg(feature = "extended-key-update")]
+    fn has_new_keys(&self) -> bool {
+        self.to_send.iter().any(|flight| flight.exchanged.is_some())
+    }
+
+    #[cfg(not(feature = "extended-key-update"))]
+    fn has_new_keys(&self) -> bool {
+        false
+    }
+
     fn send(&mut self, message: u8, body: &[u8], next_level: Option<EncryptionLevel>) {
         let mut bytes = Vec::with_capacity(body.len() + 3);
         bytes.push(message);
@@ -216,7 +234,7 @@ impl TestSession {
     }
 
     fn process(&mut self) -> Result<(), TransportError> {
-        while !self.held && !self.received.is_empty() {
+        while !self.held && !self.received.is_empty() && !self.has_new_keys() {
             let Some(message) = Message::split_off(&mut self.received) else {
                 break;
             };
@@ -292,15 +310,14 @@ impl TestSession {
                 self.send(FINISHED, &[], Some(EncryptionLevel::OneRtt));
                 self.expected = None;
             }
-            TICKET => self.received_ticket = Some(take_field(&mut body)?.to_vec()),
+            TICKET => {
+                let ticket = take_field(&mut body)?.to_vec();
+                self.received_ticket = self.keeps_tickets.then_some(ticket);
+            }
             // `process` lets through only what is expected.
             _ => {
                 self.expected = None;
-                let sends_ticket = self.accepts_zero_rtt;
-                // draft-ietf-tls-extended-key-update-14 §8.
-                #[cfg(feature = "extended-key-update")]
-                let sends_ticket = sends_ticket && !self.extended.is_negotiated();
-                if let Some(ticket) = self.new_ticket().filter(|_| sends_ticket) {
+                if let Some(ticket) = self.new_ticket().filter(|_| self.accepts_zero_rtt) {
                     let mut body = Vec::new();
                     put_field(&mut body, &ticket);
                     self.send(TICKET, &body, None);
@@ -438,7 +455,7 @@ impl Session for TestSession {
 
     #[cfg(feature = "extended-key-update")]
     fn start_extended_key_update(&mut self) -> Result<(), CryptoError> {
-        if self.is_handshaking() {
+        if self.is_handshaking() || self.held {
             return Err(CryptoError::NotReady);
         }
         let request = self.extended.request(self.side)?;
@@ -460,6 +477,11 @@ impl Session for TestSession {
         let secret = self.extended.exporter_secret(&self.secret, generation)?;
         export(&secret, out, label, context);
         Ok(())
+    }
+
+    #[cfg(feature = "extended-key-update")]
+    fn discard_previous_exporter(&mut self) {
+        self.extended.discard_previous();
     }
 }
 
