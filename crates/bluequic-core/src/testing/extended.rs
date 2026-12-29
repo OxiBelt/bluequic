@@ -185,7 +185,9 @@ impl Exchanges {
         Ok(checksum(&[b"exporter eku", handshake, secret]))
     }
 
-    pub(super) fn discard_previous(&mut self) {
-        self.previous = None;
+    pub(super) fn discard_exporter(&mut self, generation: u64) {
+        if self.generation.checked_sub(generation) == Some(1) {
+            self.previous = None;
+        }
     }
 }

@@ -288,8 +288,8 @@ pub trait Session: Any + Send {
     ///
     /// Generation 0 is that of the handshake. Its secret is not the one of
     /// [`Self::export_keying_material`]. A session keeps the secret of the
-    /// newest generation and, until [`Self::discard_previous_exporter`], of
-    /// the one before it. It fails with [`CryptoError::NotReady`] for any
+    /// newest generation and, until [`Self::discard_exporter`], of the one
+    /// before it. It fails with [`CryptoError::NotReady`] for any
     /// other.
     #[cfg(feature = "extended-key-update")]
     fn export_generation_keying_material(
@@ -303,13 +303,16 @@ pub trait Session: Any + Send {
         Err(CryptoError::NotReady)
     }
 
-    /// Drops the exporter secret of the generation before the newest one.
+    /// Drops the exporter secret of `generation`, if that is the one before
+    /// the newest. Does nothing otherwise.
     ///
-    /// Whoever learns that secret can compute what was exported from it. Only
-    /// the application knows when its peer no longer uses that, so it calls
-    /// this itself; the next exchange does the same.
+    /// The session of the side that answers has a new generation before the
+    /// transport uses its keys, so callers name the one they mean. The next
+    /// exchange drops it too.
     #[cfg(feature = "extended-key-update")]
-    fn discard_previous_exporter(&mut self) {}
+    fn discard_exporter(&mut self, generation: u64) {
+        let _ = generation;
+    }
 }
 
 /// A cryptographically secure random source.

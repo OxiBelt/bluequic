@@ -258,7 +258,11 @@ fn exporters_belong_to_a_generation() {
         assert!(generation < 2 || export(&client, generation - 2).is_err());
         last = next;
     }
-    client.session.discard_previous_exporter();
+    for generation in [0, 1, 3, 4] {
+        client.session.discard_exporter(generation);
+        assert!(export(&client, 2).is_ok());
+    }
+    client.session.discard_exporter(2);
     assert!(export(&client, 2).is_err());
     assert_eq!(export(&client, 3), Ok(last));
 }

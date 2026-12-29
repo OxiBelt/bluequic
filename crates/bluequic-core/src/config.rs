@@ -95,7 +95,8 @@ pub struct TransportConfig {
     /// path supports it. The default is `true`.
     pub ecn: bool,
     /// If set, a connection that negotiated Extended Key Update starts an
-    /// exchange for new keys once the current ones are this old. It starts
+    /// exchange for new keys once the current ones are this old, and at least
+    /// one probe timeout. It starts
     /// later if the peer has not acknowledged the current keys for three probe
     /// timeouts. An exchange counts as activity: with less than the idle
     /// timeout, the connection does not time out while the peer is there.

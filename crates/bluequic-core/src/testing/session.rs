@@ -480,8 +480,8 @@ impl Session for TestSession {
     }
 
     #[cfg(feature = "extended-key-update")]
-    fn discard_previous_exporter(&mut self) {
-        self.extended.discard_previous();
+    fn discard_exporter(&mut self, generation: u64) {
+        self.extended.discard_exporter(generation);
     }
 }
 

@@ -460,6 +460,15 @@ fn a_packet_number_is_sealed_once_per_space() {
     seal(&mut client, Handshake, 0).unwrap();
 }
 
+#[cfg(feature = "extended-key-update")]
+#[test]
+fn extended_key_update_needs_the_one_rtt_keys() {
+    let mut early = PacketProtection::new(Side::Client, initial(Side::Client));
+    let error = early.require_extended_key_update().unwrap_err();
+    assert_eq!(error.code, TransportErrorCode::INTERNAL_ERROR);
+    assert_eq!(pair().client.require_extended_key_update(), Ok(()));
+}
+
 #[test]
 fn a_packet_without_a_first_byte_is_refused_before_it_is_sealed() {
     let mut p = pair();

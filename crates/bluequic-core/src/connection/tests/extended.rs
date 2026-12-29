@@ -199,6 +199,29 @@ fn an_exchange_that_tls_refuses_is_tried_again() {
     assert!(network.client.conn().key_generation() > 0);
 }
 
+/// The side that answers has the next exporter secret before it uses the keys.
+#[test]
+fn the_exporter_secret_in_use_is_not_dropped() {
+    let mut network = connected();
+    let can_export = |network: &mut Network, generation| {
+        let session = network.server.conn().session();
+        let result = session.export_generation_keying_material(generation, &mut [0; 8], b"", None);
+        result.is_ok()
+    };
+    assert!(update(&mut network, true));
+    network.run(ms(15));
+    assert_eq!(network.server.conn().key_generation(), 0);
+    assert!(can_export(&mut network, 1));
+    network.server.conn().discard_exporter(0);
+    assert!(can_export(&mut network, 0));
+    network.run(ms(100));
+    assert_generation(&mut network, 1);
+    network.server.conn().discard_exporter(1);
+    assert!(can_export(&mut network, 0) && can_export(&mut network, 1));
+    network.server.conn().discard_exporter(0);
+    assert!(!can_export(&mut network, 0) && can_export(&mut network, 1));
+}
+
 #[test]
 fn a_closed_connection_starts_no_exchange() {
     let mut network = connected();

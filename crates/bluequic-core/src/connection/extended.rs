@@ -43,6 +43,19 @@ impl Connection {
         self.protection.key_generation()
     }
 
+    /// Drops the exporter secret of the key generation before the current one,
+    /// if `generation` is that one.
+    ///
+    /// Whoever learns the secret can compute what was exported from it. Only
+    /// the application knows when its peer no longer uses that. Without this
+    /// call the secret stays until the next exchange.
+    pub fn discard_exporter(&mut self, generation: u64) {
+        // The session may be ahead: the current generation stays usable.
+        if generation < self.key_generation() {
+            self.session.discard_exporter(generation);
+        }
+    }
+
     /// Asks the peer for new keys, and returns whether that is possible now.
     pub(super) fn start_exchange(&mut self, now: Instant) -> Result<bool, Failed> {
         let permitted_at = self
