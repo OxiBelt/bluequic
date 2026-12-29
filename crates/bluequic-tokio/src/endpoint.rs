@@ -13,8 +13,8 @@ use std::time::Duration;
 use bluequic_core::TransportConfig;
 use bluequic_core::{
     ClientConfig, Connection as TransportConnection, ConnectionEvent, ConnectionHandle,
-    Endpoint as Transport, EndpointConfig, Incoming as TransportIncoming, ServerConfig, Transmit,
-    VarInt,
+    ConnectionIdGenerator, Endpoint as Transport, EndpointConfig, Incoming as TransportIncoming,
+    ServerConfig, Transmit, VarInt,
 };
 use tokio::runtime;
 use tokio::sync::{Notify, mpsc};
@@ -28,11 +28,13 @@ use crate::session::{SessionDriver, SessionDrivers};
 use crate::socket::{DatagramSocket, UdpSocket};
 
 mod driver;
+mod ids;
 mod incoming;
 mod local_socket;
 mod sockets;
 
 use driver::EndpointDriver;
+use ids::Renewals;
 pub use incoming::Incoming;
 pub use local_socket::LocalSocket;
 use sockets::{Held, Sockets};
@@ -62,6 +64,7 @@ struct State {
     transport: Transport,
     sockets: Sockets,
     connections: HashMap<ConnectionHandle, Link>,
+    renewals: Renewals,
     /// Attempts the application has not decided on.
     incoming: VecDeque<TransportIncoming>,
     /// No connection starts any more.
@@ -215,6 +218,7 @@ impl Endpoint {
     pub fn builder(config: EndpointConfig) -> EndpointBuilder {
         EndpointBuilder {
             config,
+            connection_ids: None,
             server: None,
             sockets: Vec::new(),
             session_drivers: default_session_drivers(),
@@ -478,10 +482,10 @@ impl fmt::Debug for Endpoint {
 }
 
 /// The settings of an [`Endpoint`] before it starts.
-#[derive(Debug)]
 #[must_use = "the endpoint starts with `bind` or `start`"]
 pub struct EndpointBuilder {
     config: EndpointConfig,
+    connection_ids: Option<Box<dyn ConnectionIdGenerator>>,
     server: Option<ServerConfig>,
     sockets: Vec<Arc<dyn DatagramSocket>>,
     session_drivers: Option<SessionDrivers>,
@@ -496,6 +500,17 @@ impl EndpointBuilder {
     /// system's clock.
     pub fn server(mut self, config: ServerConfig) -> Self {
         self.server = Some(config);
+        self
+    }
+
+    /// Has `generator` choose the connection IDs of the endpoint, for example so
+    /// that a load balancer can route by them. This also sets their
+    /// [length](EndpointConfig::connection_id_len). By default they are random.
+    ///
+    /// [`Endpoint::set_connection_ids`] changes it later.
+    pub fn connection_ids(mut self, generator: Box<dyn ConnectionIdGenerator>) -> Self {
+        self.config.connection_id_len = generator.connection_id_len();
+        self.connection_ids = Some(generator);
         self
     }
 
@@ -543,7 +558,9 @@ impl EndpointBuilder {
 
     /// Starts the endpoint on `socket`.
     ///
-    /// Like [`bind`](Self::bind) otherwise.
+    /// Like [`bind`](Self::bind) otherwise. Both fail if the connection IDs of
+    /// the [generator](Self::connection_ids) are empty or longer than 20 bytes,
+    /// or, for a server, shorter than 8.
     ///
     /// # Panics
     ///
@@ -559,12 +576,18 @@ impl EndpointBuilder {
             limit_min_ack_delay(&mut config.transport);
             Arc::new(config)
         });
+        let mut transport = Transport::new(Arc::new(self.config), server);
+        if self.connection_ids.is_some() {
+            let result = transport.set_connection_ids(self.connection_ids);
+            result.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        }
         let (outbox, events) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                transport: Transport::new(Arc::new(self.config), server),
+                transport,
                 sockets: Sockets::new(socket, self.sockets),
                 connections: HashMap::new(),
+                renewals: Renewals::default(),
                 incoming: VecDeque::new(),
                 closed: false,
                 driver: None,
@@ -580,6 +603,16 @@ impl EndpointBuilder {
         let driver = EndpointDriver::new(shared.clone(), events);
         shared.runtime.spawn(driver);
         Ok(Endpoint(Handle(shared)))
+    }
+}
+
+impl fmt::Debug for EndpointBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EndpointBuilder")
+            .field("config", &self.config)
+            .field("server", &self.server)
+            .field("sockets", &self.sockets)
+            .finish_non_exhaustive()
     }
 }
 

@@ -115,7 +115,9 @@ struct Datagram {
     data: Vec<u8>,
 }
 
-#[derive(Debug)]
+/// Where a datagram from this address goes.
+type Balancer = Box<dyn Fn(SocketAddr, &[u8]) -> SocketAddr + Send>;
+
 struct State {
     conditions: Conditions,
     random: u64,
@@ -127,6 +129,11 @@ struct State {
     sent: HashMap<SocketAddr, usize>,
     /// Who sent a datagram whose QUIC bit is 0.
     greased: HashSet<SocketAddr>,
+    /// Where each packet with a short header went, and its second byte, with
+    /// which the connection ID starts.
+    short_headers: Vec<(SocketAddr, u8)>,
+    /// Chooses the receiver of what is sent to an address.
+    balancer: Option<(SocketAddr, Balancer)>,
 }
 
 impl State {
@@ -175,8 +182,12 @@ impl State {
                 Some(_) if congested => Some(EcnCodepoint::Ce),
                 ecn => ecn,
             };
+            let destination = match &self.balancer {
+                Some((addr, balancer)) if *addr == transmit.destination => balancer(from, data),
+                _ => transmit.destination,
+            };
             // Nobody may listen at the address.
-            if let Some(socket) = self.sockets.get(&transmit.destination)
+            if let Some(socket) = self.sockets.get(&destination)
                 && socket
                     .send(Datagram {
                         due: leaves + conditions.delay + extra,
@@ -187,13 +198,24 @@ impl State {
                     .is_ok()
             {
                 self.delivered += 1;
+                if let [first, second, ..] = data
+                    && first & 0x80 == 0
+                {
+                    self.short_headers.push((transmit.destination, *second));
+                }
             }
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Network(Arc<Mutex<State>>);
+
+impl std::fmt::Debug for Network {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Network").finish_non_exhaustive()
+    }
+}
 
 impl Network {
     pub(crate) fn new(seed: u64, conditions: Conditions) -> Self {
@@ -204,6 +226,8 @@ impl Network {
             sockets: HashMap::new(),
             links: HashMap::new(),
             delivered: 0,
+            short_headers: Vec::new(),
+            balancer: None,
             lost: 0,
             sent: HashMap::new(),
             greased: HashSet::new(),
@@ -244,6 +268,14 @@ impl Network {
         self.0.lock().unwrap().greased.contains(&from)
     }
 
+    /// The first byte of the connection ID of each packet with a short header
+    /// that went to `addr` since the last call.
+    pub(crate) fn take_short_headers(&self, addr: SocketAddr) -> Vec<u8> {
+        let headers = std::mem::take(&mut self.0.lock().unwrap().short_headers);
+        let headers = headers.into_iter().filter(|(to, _)| *to == addr);
+        headers.map(|(_, tag)| tag).collect()
+    }
+
     /// Whether the socket that was created for this address still exists.
     pub(crate) fn is_open(&self, addr: SocketAddr) -> bool {
         let state = self.0.lock().unwrap();
@@ -251,12 +283,26 @@ impl Network {
         socket.is_some_and(|socket| !socket.is_closed())
     }
 
+    /// Has `balancer` choose the receiver of what is sent to `addr`.
+    pub(crate) fn balance(
+        &self,
+        addr: SocketAddr,
+        balancer: impl Fn(SocketAddr, &[u8]) -> SocketAddr + Send + 'static,
+    ) {
+        self.0.lock().unwrap().balancer = Some((addr, Box::new(balancer)));
+    }
+
     pub(crate) fn socket(&self, addr: SocketAddr) -> Arc<Socket> {
+        self.socket_as(addr, addr)
+    }
+
+    /// A socket that receives at `addr`, while others see `public`.
+    pub(crate) fn socket_as(&self, addr: SocketAddr, public: SocketAddr) -> Arc<Socket> {
         let (sender, inbox) = mpsc::unbounded_channel();
         self.0.lock().unwrap().sockets.insert(addr, sender);
         Arc::new(Socket {
             network: self.clone(),
-            addr: Mutex::new(addr),
+            addr: Mutex::new(public),
             broken: AtomicBool::new(false),
             stuck: AtomicBool::new(false),
             receiving: Mutex::new(Receiving {

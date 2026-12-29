@@ -245,7 +245,12 @@ impl Future for EndpointDriver {
         this.shared.lock().driver = Some(cx.waker().clone());
         let mut more = this.handle_events(cx);
         let shared = this.shared.clone();
-        this.update_receivers(&mut shared.lock());
+        {
+            let state = &mut *shared.lock();
+            // If not all are done, it wakes the task.
+            let _ = state.poll_renewals(cx);
+            this.update_receivers(state);
+        }
         match this.receive(cx) {
             Ok(received) => more |= received,
             // `drop` tells everyone.

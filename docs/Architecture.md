@@ -403,6 +403,11 @@ lock that nobody holds while waiting.
   is not used: someone set the clock. Datagrams that the kernel coalesced have
   one time.
 
+- **Connection IDs.** `Endpoint::set_connection_ids` replaces the generator of a
+  running endpoint, for example when the configuration of the load balancer
+  changes. The endpoint's task then has its connections renew theirs, 32 every
+  10 ms.
+
 An endpoint follows peers that move, and has sockets of four kinds:
 
 | Socket | Receives for | Closes |
@@ -502,7 +507,7 @@ contradiction.
 | Packet protection state (`PacketProtection`) | Implemented |
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
 | Connection IDs from a generator, and replacing them | Implemented; tested on a simulated network |
-| Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included |
+| Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included; a test simulates one with two Tokio servers |
 | Multiple paths (RFC 10069) | Implemented in `bluequic-core`; tested on a simulated network with the `testing` session. No effect with browntls yet, which has no way to build the nonce of RFC 10069 §2.4 |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
