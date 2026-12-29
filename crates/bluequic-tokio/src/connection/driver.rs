@@ -21,7 +21,7 @@ use crate::clock::Clock;
 use crate::endpoint::{InUse, Links};
 use crate::error::ConnectionError;
 use crate::session::SessionDriver;
-use crate::socket::{DatagramSocket, Writable};
+use crate::socket::{DatagramSocket, DatagramTooLarge, Writable};
 
 /// The most datagrams handled, and the most send operations made, before the
 /// task lets others run.
@@ -257,6 +257,11 @@ impl ConnectionDriver {
             self.blocked = match socket.try_send(&transmit, &self.buf) {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     Some((transmit, socket.writable()))
+                }
+                Err(err) if DatagramTooLarge::is(&err) => {
+                    let state = &mut *self.shared.lock();
+                    state.transport.handle_datagram_too_large(&transmit);
+                    None
                 }
                 // Loss recovery deals with datagrams that did not go out,
                 // and the idle timeout with a path that is gone.

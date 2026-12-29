@@ -272,6 +272,14 @@ lock that nobody holds while waiting.
   clients at once can delay established connections; `max_incoming` bounds how
   many signatures wait. A server under load can have clients prove their address
   first (`Incoming::retry`).
+- **Pacing.** The transport names the time of the next datagram as one of its
+  deadlines. Tokio's timers count milliseconds and wake up to two late, so the
+  transport saves up at least that much sending time. A send operation takes
+  at most 16 datagrams, and no more than fit into one UDP payload.
+- **Datagram size.** If the network device refuses a datagram for its size, the
+  transport learns that at once and lowers its limit; the datagram counts as lost.
+  ICMP messages are not used, because anyone can forge them (RFC 8899 §4.6 leaves
+  them optional): probes and losses tell the rest.
 - **End.** A connection closes with code 0 when the last handle and stream are
   dropped. Data not delivered yet is lost then, so an application waits for
   `SendStream::delivered` or for the peer. `Endpoint::wait_idle` waits until

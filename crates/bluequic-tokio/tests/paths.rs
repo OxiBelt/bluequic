@@ -135,3 +135,51 @@ async fn jumbo_datagrams_leave_in_batches_that_fit() {
     assert_eq!(client.max_datagram_size(), 9_000);
     assert_eq!(pair.network.counts().1, 0);
 }
+
+/// The device tells its limit at once, so finding it loses nothing in the
+/// network and takes no round trips.
+#[tokio::test(start_paused = true)]
+async fn a_small_device_limits_the_datagrams() {
+    let conditions = Conditions {
+        device_mtu: 1_350,
+        ..Conditions::default()
+    };
+    let (client, server) = configs(|_| {});
+    let pair = Pair::with(1, conditions, server);
+    let (client, server) = pair.connect(client).await;
+    transfer(&client, &server, 1_000_000).await;
+    let size = client.max_datagram_size();
+    assert!((1_330..=1_350).contains(&size), "{size}");
+    assert_eq!(pair.network.counts().1, 0);
+
+    // As when the route changes to another device.
+    pair.network.set(|conditions| conditions.device_mtu = 1_280);
+    let start = Instant::now();
+    transfer(&client, &server, 1_000_000).await;
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let size = client.max_datagram_size();
+    assert!((1_260..=1_280).contains(&size), "{size}");
+    let stats = client.path_stats();
+    assert_eq!(stats.max_datagram_size, size);
+    // The datagrams that did not leave.
+    assert_eq!(stats.congestion_events, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn statistics_tell_of_the_path() {
+    let conditions = Conditions {
+        bottleneck: Some(LINK),
+        delay: LINK_DELAY,
+        ..Conditions::default()
+    };
+    let (client, server) = configs(|_| {});
+    let pair = Pair::with(1, conditions, server);
+    let (client, server) = pair.connect(client).await;
+    transfer(&client, &server, 5_000_000).await;
+    let stats = client.path_stats();
+    assert!(stats.min_rtt.unwrap() >= 2 * LINK_DELAY);
+    assert_eq!(stats.smoothed_rtt, client.rtt());
+    assert_eq!(stats.max_datagram_size, 1_452);
+    assert!(stats.ecn_capable && stats.congestion_events > 0);
+    assert!(stats.lost_packets as usize >= pair.network.counts().1);
+}
