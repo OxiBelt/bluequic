@@ -27,15 +27,22 @@ impl SendBuffer {
         self.data.extend(data);
     }
 
-    /// Drops all bytes, keeping the offsets. Returns how many were held.
-    pub(crate) fn clear(&mut self) -> usize {
-        let (end, len) = (self.end(), self.len());
-        *self = Self {
-            base: end,
-            unsent: end,
-            ..Self::default()
-        };
-        len
+    /// Drops all bytes from the offset `end` on, as if they had never been
+    /// written. Returns how many were held.
+    pub(crate) fn truncate(&mut self, end: u64) -> usize {
+        let end = end.clamp(self.base, self.end());
+        let len = self.len();
+        self.data.truncate((end - self.base) as usize);
+        self.lost.remove(end..u64::MAX);
+        self.acked.remove(end..u64::MAX);
+        self.unsent = self.unsent.min(end);
+        len - self.len()
+    }
+
+    /// The part of a sent range that is still held.
+    fn held(&self, range: Range<u64>) -> Range<u64> {
+        let start = range.start.max(self.base);
+        start..range.end.min(self.end()).max(start)
     }
 
     /// The offset after the last byte written.
@@ -94,7 +101,7 @@ impl SendBuffer {
 
     /// Marks a range as acknowledged, and returns how many bytes this freed.
     pub(crate) fn on_ack(&mut self, range: Range<u64>) -> usize {
-        let range = range.start.max(self.base)..range.end;
+        let range = self.held(range);
         self.lost.remove(range.clone());
         self.acked.insert(range);
         match self.acked.first() {
@@ -112,7 +119,7 @@ impl SendBuffer {
     /// Marks a range for sending again, except for what another packet
     /// delivered.
     pub(crate) fn on_loss(&mut self, range: Range<u64>) {
-        let range = range.start.max(self.base)..range.end;
+        let range = self.held(range);
         self.lost.insert(range.clone());
         for acked in self.acked.overlapping(range) {
             self.lost.remove(acked);
@@ -158,6 +165,27 @@ mod tests {
         assert_eq!(buffer.on_ack(5..10), 5);
         assert!(buffer.is_empty());
         assert_eq!(buffer.end(), 10);
+    }
+
+    #[test]
+    fn a_shorter_buffer_forgets_the_rest() {
+        let mut buffer = SendBuffer::default();
+        buffer.write(b"abcdefghij");
+        assert_eq!(buffer.take_pending(8), 0..8);
+        buffer.on_loss(0..6);
+        assert_eq!(buffer.on_ack(3..8), 0);
+        assert_eq!(buffer.truncate(100), 0);
+        assert_eq!(buffer.truncate(5), 5);
+        assert_eq!(buffer.end(), 5);
+        // The fate of what is gone does not matter.
+        buffer.on_loss(6..8);
+        assert_eq!(buffer.on_ack(6..8), 0);
+        assert_eq!(buffer.take_pending(100), 0..3);
+        assert!(!buffer.has_pending());
+        assert_eq!(buffer.on_ack(0..8), 5);
+        assert!(buffer.is_empty() && !buffer.has_pending());
+        // What was acknowledged cannot come back.
+        assert_eq!((buffer.truncate(2), buffer.end()), (0, 5));
     }
 
     #[test]

@@ -22,7 +22,12 @@ pub(crate) enum SentFrame {
         range: Range<u64>,
         fin: bool,
     },
-    ResetStream(StreamId),
+    /// A RESET_STREAM frame, whose reliable size is zero, or a RESET_STREAM_AT
+    /// frame.
+    ResetStream {
+        id: StreamId,
+        reliable_size: u64,
+    },
     StopSending(StreamId),
     MaxData,
     MaxStreamData(StreamId),

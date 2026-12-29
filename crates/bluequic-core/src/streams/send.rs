@@ -5,6 +5,8 @@ use core::ops::Range;
 
 use super::send_buffer::SendBuffer;
 use crate::codec::VarInt;
+use crate::frame::Frame;
+use crate::types::StreamId;
 
 /// Why a stream did not take data or its end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,8 +59,16 @@ enum State {
     Open,
     /// The end is known. `pending` if it must be sent, first or again.
     Finished { pending: bool, acked: bool },
-    /// Reset, by the application or because the peer asked for it.
-    Reset { error_code: VarInt, pending: bool },
+    /// Reset, by the application or because the peer asked for it. The bytes
+    /// below `reliable_size` are still delivered. `pending` if the frame must be
+    /// sent, first or again.
+    Reset {
+        error_code: VarInt,
+        final_size: u64,
+        reliable_size: u64,
+        pending: bool,
+        acked: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -136,55 +146,157 @@ impl Send {
         };
     }
 
-    /// Drops all data and prepares a RESET_STREAM frame. Returns how many
-    /// buffered bytes this frees, or `None` if the stream was reset before.
+    /// Drops all data and prepares a RESET_STREAM frame. The error code of an
+    /// earlier reset stays. Returns how many buffered bytes this frees, or
+    /// `None` if that reset left nothing to deliver.
     pub(super) fn reset(&mut self, error_code: VarInt) -> Option<usize> {
-        if self.is_reset() {
-            return None;
-        }
-        self.state = State::Reset {
-            error_code,
-            pending: true,
+        let first = match self.state {
+            State::Reset {
+                reliable_size: 0, ..
+            } => return None,
+            State::Reset { error_code, .. } => error_code,
+            _ => error_code,
         };
-        Some(self.data.clear())
+        Some(self.set_reset(first, 0))
     }
 
-    /// Processes STOP_SENDING. Returns whether it is the first one.
+    /// Drops the data from `reliable_size` on and prepares a RESET_STREAM_AT
+    /// frame. Returns how many buffered bytes this frees.
+    pub(super) fn reset_at(
+        &mut self,
+        error_code: VarInt,
+        reliable_size: u64,
+    ) -> Result<usize, ResetAtError> {
+        let max = match self.state {
+            State::Reset {
+                reliable_size: 0, ..
+            } => return Err(ResetAtError::Closed),
+            State::Reset {
+                error_code: first, ..
+            } if first != error_code => return Err(ResetAtError::CodeChanged),
+            State::Reset {
+                reliable_size: earlier,
+                ..
+            } if earlier == reliable_size => return Ok(0),
+            State::Reset { reliable_size, .. } => reliable_size,
+            _ => self.data.end(),
+        };
+        if reliable_size > max {
+            return Err(ResetAtError::InvalidSize);
+        }
+        Ok(self.set_reset(error_code, reliable_size))
+    }
+
+    fn set_reset(&mut self, error_code: VarInt, reliable_size: u64) -> usize {
+        self.state = State::Reset {
+            error_code,
+            final_size: self.bytes_written(),
+            reliable_size,
+            pending: true,
+            acked: false,
+        };
+        self.data.truncate(reliable_size)
+    }
+
+    /// How much was written, whatever became of it.
+    pub(super) fn bytes_written(&self) -> u64 {
+        match self.state {
+            State::Reset { final_size, .. } => final_size,
+            _ => self.data.end(),
+        }
+    }
+
+    /// Processes STOP_SENDING. Returns whether it changes anything.
     pub(super) fn on_stop(&mut self, error_code: VarInt) -> bool {
-        let first = self.stopped.is_none() && !self.is_reset();
+        let is_gone = matches!(
+            self.state,
+            State::Reset {
+                reliable_size: 0,
+                ..
+            }
+        );
+        let first = self.stopped.is_none() && !is_gone;
         if first {
             self.stopped = Some(error_code);
         }
         first
     }
 
-    /// The error code and final size of the RESET_STREAM frame to send.
-    pub(super) fn pending_reset(&self) -> Option<(VarInt, u64)> {
-        match self.state {
-            State::Reset {
+    /// The frame that tells of the reset, if it should be sent, and its
+    /// reliable size.
+    pub(super) fn pending_reset(&self, id: StreamId) -> Option<(Frame<'static>, u64)> {
+        let State::Reset {
+            error_code,
+            final_size,
+            reliable_size,
+            pending: true,
+            ..
+        } = self.state
+        else {
+            return None;
+        };
+        let frame = if reliable_size == 0 {
+            Frame::ResetStream {
+                id,
                 error_code,
-                pending: true,
-            } => Some((error_code, self.data.end())),
-            _ => None,
-        }
+                final_size,
+            }
+        } else {
+            Frame::ResetStreamAt {
+                id,
+                error_code,
+                final_size,
+                reliable_size,
+            }
+        };
+        Some((frame, reliable_size))
     }
 
-    pub(super) const fn is_reset(&self) -> bool {
-        matches!(self.state, State::Reset { .. })
-    }
-
-    pub(super) fn set_reset_pending(&mut self, value: bool) {
+    pub(super) fn on_reset_sent(&mut self) {
         if let State::Reset { pending, .. } = &mut self.state {
-            *pending = value;
+            *pending = false;
         }
+    }
+
+    /// Processes the acknowledgment of a frame with this reliable size. One
+    /// that has a larger size than the last frame does not count
+    /// (draft-ietf-quic-reliable-stream-reset §5.2).
+    pub(super) fn on_reset_acked(&mut self, size: u64) {
+        if let State::Reset {
+            reliable_size,
+            pending,
+            acked,
+            ..
+        } = &mut self.state
+            && *reliable_size == size
+        {
+            *pending = false;
+            *acked = true;
+        }
+    }
+
+    /// Has the frame sent again if the lost one with this reliable size was
+    /// the last. Returns whether it was.
+    pub(super) fn on_reset_lost(&mut self, size: u64) -> bool {
+        if let State::Reset {
+            reliable_size,
+            pending,
+            acked: false,
+            ..
+        } = &mut self.state
+            && *reliable_size == size
+        {
+            *pending = true;
+            return true;
+        }
+        false
     }
 
     /// Whether a STREAM frame should be sent.
     pub(super) fn has_pending_data(&self) -> bool {
         match self.state {
-            State::Open => self.data.has_pending(),
+            State::Open | State::Reset { .. } => self.data.has_pending(),
             State::Finished { pending, .. } => pending || self.data.has_pending(),
-            State::Reset { .. } => false,
         }
     }
 
@@ -211,10 +323,7 @@ impl Send {
             *acked = true;
             *pending = false;
         }
-        match self.state {
-            State::Reset { .. } => 0,
-            _ => self.data.on_ack(range),
-        }
+        self.data.on_ack(range)
     }
 
     /// Prepares what a lost STREAM frame carried for sending again.
@@ -229,8 +338,13 @@ impl Send {
         self.data.on_loss(range);
     }
 
-    /// Whether the peer acknowledged all data and the end.
+    /// Whether the peer acknowledged the end or the last reset, and all data
+    /// before it.
     pub(super) fn is_delivered(&self) -> bool {
-        matches!(self.state, State::Finished { acked: true, .. }) && self.data.is_empty()
+        let is_end_known = matches!(
+            self.state,
+            State::Finished { acked: true, .. } | State::Reset { acked: true, .. }
+        );
+        is_end_known && self.data.is_empty()
     }
 }

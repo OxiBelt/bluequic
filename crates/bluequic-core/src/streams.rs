@@ -81,6 +81,8 @@ pub(crate) struct StreamConfig {
     pub(crate) window: u64,
     /// How many unacknowledged bytes of all streams are kept.
     pub(crate) send_buffer: u64,
+    /// Whether the peer may send RESET_STREAM_AT frames.
+    pub(crate) reset_stream_at: bool,
 }
 
 /// The streams of one kind that this endpoint opens.
@@ -154,6 +156,8 @@ struct PeerLimits {
     /// Of a bidirectional stream this endpoint opens.
     bidi_remote: u64,
     uni: u64,
+    /// Whether it takes RESET_STREAM_AT frames.
+    reset_stream_at: bool,
 }
 
 impl Streams {
@@ -197,6 +201,7 @@ impl Streams {
             bidi_local: params.initial_max_stream_data_bidi_local,
             bidi_remote: params.initial_max_stream_data_bidi_remote,
             uni: params.initial_max_stream_data_uni,
+            reset_stream_at: params.reset_stream_at,
         };
         self.on_max_data(params.initial_max_data);
         self.on_max_streams(Dir::Bidi, params.initial_max_streams_bidi);
@@ -305,16 +310,30 @@ impl Streams {
             } => {
                 self.check_id(id, true, ty::RESET_STREAM)?;
                 self.receive(id, |recv, credit| {
-                    recv.on_reset(error_code, final_size, credit)
+                    recv.on_reset(error_code, final_size, 0, credit)
                 })
                 .map_err(|error| error.with_frame_type(ty::RESET_STREAM))
             }
             // This endpoint did not announce that it knows the frame.
-            Frame::ResetStreamAt { .. } => Err(TransportError::new(
-                TransportErrorCode::FRAME_ENCODING_ERROR,
-                "unknown frame type",
-            )
-            .with_frame_type(ty::RESET_STREAM_AT)),
+            Frame::ResetStreamAt { .. } if !self.config.reset_stream_at => {
+                Err(TransportError::new(
+                    TransportErrorCode::FRAME_ENCODING_ERROR,
+                    "unknown frame type",
+                )
+                .with_frame_type(ty::RESET_STREAM_AT))
+            }
+            Frame::ResetStreamAt {
+                id,
+                error_code,
+                final_size,
+                reliable_size,
+            } => {
+                self.check_id(id, true, ty::RESET_STREAM_AT)?;
+                self.receive(id, |recv, credit| {
+                    recv.on_reset(error_code, final_size, reliable_size, credit)
+                })
+                .map_err(|error| error.with_frame_type(ty::RESET_STREAM_AT))
+            }
             Frame::StreamDataBlocked { id, .. } => self.check_id(id, true, ty::STREAM_DATA_BLOCKED),
             Frame::StopSending { id, error_code } => {
                 self.check_id(id, false, ty::STOP_SENDING)?;
@@ -386,11 +405,20 @@ impl Streams {
         if let Some(send) = self.send.get_mut(&id)
             && let Some(freed) = send.reset(error_code)
         {
-            unschedule(&mut self.schedule, id, send);
-            self.control.insert(id);
-            self.waiting.remove(&id);
-            self.free(freed);
+            self.on_reset(id, freed);
         }
+    }
+
+    /// Sends a reset that a stream has prepared, which freed some bytes.
+    fn on_reset(&mut self, id: StreamId, freed: usize) {
+        if let Some(send) = self.send.get_mut(&id)
+            && !send.has_pending_data()
+        {
+            unschedule(&mut self.schedule, id, send);
+        }
+        self.control.insert(id);
+        self.waiting.remove(&id);
+        self.free(freed);
     }
 
     fn raise_send_limit(&mut self, id: StreamId, max: u64) {

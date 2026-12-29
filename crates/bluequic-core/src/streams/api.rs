@@ -108,10 +108,8 @@ impl Streams {
     /// Ends a stream at once, dropping data that was not delivered.
     pub(crate) fn reset(&mut self, id: StreamId, error_code: VarInt) -> Result<(), WriteError> {
         let send = self.send.get_mut(&id).ok_or(WriteError::Closed)?;
-        if send.is_reset() {
-            return Err(WriteError::Closed);
-        }
-        self.reset_send(id, error_code);
+        let freed = send.reset(error_code).ok_or(WriteError::Closed)?;
+        self.on_reset(id, freed);
         Ok(())
     }
 
@@ -122,18 +120,23 @@ impl Streams {
         error_code: VarInt,
         reliable_size: u64,
     ) -> Result<(), ResetAtError> {
-        let _ = (id, error_code, reliable_size);
-        Err(ResetAtError::Unsupported)
+        if !self.supports_reset_at() {
+            return Err(ResetAtError::Unsupported);
+        }
+        let send = self.send.get_mut(&id).ok_or(ResetAtError::Closed)?;
+        let freed = send.reset_at(error_code, reliable_size)?;
+        self.on_reset(id, freed);
+        Ok(())
     }
 
     /// Whether the peer takes RESET_STREAM_AT frames.
     pub(crate) fn supports_reset_at(&self) -> bool {
-        false
+        self.peer.reset_stream_at
     }
 
     /// How much was written to a stream.
     pub(crate) fn bytes_written(&self, id: StreamId) -> Option<u64> {
-        self.send.get(&id).map(|send| send.data.end())
+        self.send.get(&id).map(Send::bytes_written)
     }
 
     /// Sets the priority of a stream; the default is 0, and data of streams

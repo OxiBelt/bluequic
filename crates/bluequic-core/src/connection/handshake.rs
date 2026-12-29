@@ -47,6 +47,7 @@ pub(crate) fn local_parameters(
         active_connection_id_limit: ACTIVE_ID_LIMIT as u64,
         initial_source_connection_id: Some(local_id),
         max_datagram_frame_size: max_frame_size(config),
+        reset_stream_at: config.reset_stream_at,
         version_information: Some(VersionInformation {
             chosen: Version::V1,
             available: alloc::vec![Version::V1],

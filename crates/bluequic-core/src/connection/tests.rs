@@ -24,6 +24,7 @@ mod hostile;
 mod loss;
 mod migration;
 mod network;
+mod partial;
 #[cfg(feature = "receive-timestamps")]
 mod receive_timestamps;
 
