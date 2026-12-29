@@ -345,6 +345,7 @@ impl DatagramSocket for Socket {
                 remote: datagram.from,
                 local_ip: Some(self.addr.lock().unwrap().ip()),
                 ecn: datagram.ecn,
+                waited: None,
                 len,
                 stride: len,
             }));

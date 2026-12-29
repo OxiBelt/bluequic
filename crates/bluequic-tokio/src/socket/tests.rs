@@ -135,6 +135,37 @@ async fn sends_from_the_chosen_local_address() {
     assert_eq!(recv(&b).await.0.remote.ip(), source);
 }
 
+/// Receives a datagram that waited for at least `wait`.
+#[cfg(target_os = "linux")]
+async fn exchange_late(from: &UdpSocket, to: &UdpSocket, to_addr: SocketAddr) {
+    let wait = Duration::from_millis(30);
+    // The socket reports that it is empty first, as an endpoint's does.
+    let mut buf = [0; 10];
+    let received = tokio::time::timeout(wait, poll_fn(|cx| to.poll_recv(cx, &mut buf)));
+    assert!(received.await.is_err());
+    let start = std::time::Instant::now();
+    send_plain(from, to_addr, b"late").await;
+    std::thread::sleep(wait);
+    let waited = recv(to).await.0.waited.unwrap();
+    assert!(waited >= wait && waited <= start.elapsed(), "{waited:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn datagrams_tell_how_long_they_waited() {
+    let a = UdpSocket::bind(localhost_v4()).unwrap();
+    let b = UdpSocket::bind(localhost_v4()).unwrap();
+    exchange_late(&a, &b, b.local_addr().unwrap()).await;
+    let Some(dual) = bind_v6(Ipv6Addr::UNSPECIFIED) else {
+        eprintln!("skipped: no IPv6");
+        return;
+    };
+    let port = dual.local_addr().unwrap().port();
+    exchange_late(&a, &dual, (Ipv4Addr::LOCALHOST, port).into()).await;
+    let c = bind_v6(Ipv6Addr::LOCALHOST).unwrap();
+    exchange_late(&c, &dual, (Ipv6Addr::LOCALHOST, port).into()).await;
+}
+
 #[tokio::test]
 async fn segments_arrive_as_separate_datagrams() {
     let a = UdpSocket::bind(localhost_v4()).unwrap();

@@ -380,6 +380,7 @@ implement it. `UdpSocket` implements it for Tokio's socket.
 | ECN field (RFC 9000 §13.4) | Read and set for each datagram | Not available: received datagrams report none, sent ones are Not-ECT |
 | DSCP | What the application gave the socket before the endpoint took it (RFC 3168 §5) | Left to the system |
 | Local address of a datagram | Read and set | Not available |
+| Time a datagram waited in the socket | Read, from the system's receive timestamp; one value for a batch, and none if the time of day was set meanwhile | Not available |
 | Don't Fragment (RFC 9000 §14) | Set | Not set; `may_fragment` tells the transport not to probe the path MTU |
 | Datagram larger than the network device takes | Reported as `DatagramTooLarge` | An ordinary error |
 | Segmentation offload | Both directions; sending falls back to single datagrams where the device refuses it | None |

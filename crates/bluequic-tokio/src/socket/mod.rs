@@ -3,11 +3,11 @@
 //! [`DatagramSocket`] is what an endpoint needs from its transport, and
 //! [`UdpSocket`] implements it for a Tokio UDP socket. On Linux it reads
 //! and writes the ECN field (RFC 9000 §13.4) and the local address of each
-//! datagram, sets the Don't Fragment bit (RFC 9000 §14) and uses segmentation
-//! offload in both directions. On other systems it moves payloads and
-//! addresses only: received datagrams then report no ECN field and no local
-//! address, and [`DatagramSocket::may_fragment`] tells the transport not to
-//! probe for a larger path MTU.
+//! datagram, reads when it arrived, sets the Don't Fragment bit (RFC 9000 §14)
+//! and uses segmentation offload in both directions. On other systems it moves
+//! payloads and addresses only: received datagrams then report no ECN field, no
+//! local address and no time, and [`DatagramSocket::may_fragment`] tells the
+//! transport not to probe for a larger path MTU.
 
 use std::fmt;
 use std::future::Future;
@@ -16,6 +16,7 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bluequic_core::{EcnCodepoint, Transmit};
 use tokio::io::Interest;
@@ -26,6 +27,8 @@ mod imp;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod imp;
+#[cfg(target_os = "linux")]
+mod queue;
 
 /// The largest payload of an ordinary UDP datagram, and the size a receive
 /// buffer needs so that no datagram or coalesced batch is cut short.
@@ -41,6 +44,10 @@ pub struct Received {
     pub local_ip: Option<IpAddr>,
     /// The ECN codepoint of the datagrams, where the system reports it.
     pub ecn: Option<EcnCodepoint>,
+    /// How long ago the datagrams arrived, where the system reports it: the
+    /// time they waited for this receive. Those of a batch arrived together,
+    /// as far as the system tells.
+    pub waited: Option<Duration>,
     /// The number of bytes received, at least one.
     pub len: usize,
     /// The size of each datagram except the last, which may be shorter.
