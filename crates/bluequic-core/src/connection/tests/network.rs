@@ -133,6 +133,8 @@ pub(super) struct Network {
     pub(super) latency: Duration,
     /// Larger datagrams do not arrive.
     pub(super) mtu: usize,
+    /// How much of a larger datagram the router sends back, if it does.
+    pub(super) quoted: Option<usize>,
     /// Larger datagrams do not even leave the host.
     pub(super) interface_mtu: usize,
     in_flight: Vec<Packet>,
@@ -166,6 +168,7 @@ impl Network {
             server: Host::new(server),
             latency: ms(10),
             mtu: 1500,
+            quoted: None,
             interface_mtu: usize::MAX,
             in_flight: Vec::new(),
             client_address: address(CLIENT),
@@ -362,6 +365,28 @@ impl Network {
         }
     }
 
+    /// Hands an ICMP message to a host. Returns whether it is for a connection.
+    pub(super) fn tell_too_big(
+        &mut self,
+        is_client: bool,
+        remote: SocketAddr,
+        mtu: usize,
+        quoted: &[u8],
+    ) -> bool {
+        let host = if is_client {
+            &mut self.client
+        } else {
+            &mut self.server
+        };
+        let event = (host.endpoint).handle_packet_too_big(remote, mtu as u32, quoted);
+        let Some((handle, event)) = event else {
+            return false;
+        };
+        let connection = host.connections.get_mut(&handle).unwrap();
+        connection.handle_event(self.now, event);
+        true
+    }
+
     fn is_client(&self, address: SocketAddr) -> bool {
         address == self.client_address || self.client_sockets.contains(&address)
     }
@@ -381,7 +406,12 @@ impl Network {
                 ecn: transmit.ecn,
                 data: data.to_vec(),
             };
-            if data.len() <= self.mtu && fate(&mut packet) {
+            if data.len() > self.mtu {
+                if let Some(len) = self.quoted {
+                    let quoted = &data[..len.min(data.len())];
+                    self.tell_too_big(is_client, packet.to, self.mtu + 28, quoted);
+                }
+            } else if fate(&mut packet) {
                 self.in_flight.push(packet);
             }
         }

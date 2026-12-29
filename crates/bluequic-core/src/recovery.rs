@@ -109,8 +109,13 @@ pub(crate) struct SentPacket {
     pub(crate) mtu_probe: bool,
     pub(crate) zero_rtt: bool,
     pub(crate) path: u64,
+    /// Protected bytes of the packet, which only who saw it knows.
+    pub(crate) fingerprint: Fingerprint,
     pub(crate) frames: Vec<SentFrame>,
 }
+
+/// The bytes of a protected packet from its packet number on.
+pub(crate) type Fingerprint = [u8; 8];
 
 /// The sent packets of one space.
 #[derive(Debug, Default)]
@@ -211,6 +216,14 @@ impl Recovery {
         self.spaces[space as usize].largest_acked
     }
 
+    /// The size of a 1-RTT packet that was sent on this path and is in flight.
+    pub(crate) fn find_size(&self, fingerprint: &Fingerprint, path: &PathState) -> Option<u16> {
+        let packets = self.spaces[Space::Data as usize].packets.values();
+        let mut packets = packets.filter(|packet| packet.path == path.generation);
+        let packet = packets.find(|packet| packet.fingerprint == *fingerprint)?;
+        Some(packet.size)
+    }
+
     /// How many probe packets a space owes.
     pub(crate) fn probes(&self, space: Space) -> u8 {
         self.probes[space as usize]
@@ -296,7 +309,7 @@ impl Recovery {
                     outcome.largest_acked = outcome.largest_acked.max(Some(packet.size));
                 }
                 if packet.mtu_probe && packet.path == path.generation {
-                    outcome.acked_probe = Some(packet.size);
+                    outcome.acked_probe = outcome.acked_probe.max(Some(packet.size));
                 }
                 outcome.acked.extend(packet.frames);
             }

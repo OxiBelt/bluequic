@@ -177,6 +177,80 @@ fn a_shrinking_path_does_not_stop_the_data() {
     network.server.send(id, pattern(300_000));
     network.run(Duration::from_secs(20));
     assert_eq!(network.client.received[&id], (pattern(300_000), true));
+    let size = network.server.conn().max_datagram_size();
+    assert!((1231..=1250).contains(&size), "{size}");
+}
+
+/// RFC 8899 §4.6: with the help of routers, it takes one probe.
+#[test]
+fn routers_tell_what_the_path_carries() {
+    // The server has no connection ID of the client in the second run.
+    for client_id_len in [8, 0] {
+        let mut client = endpoint_config(1);
+        client.connection_id_len = client_id_len;
+        let mut network = Network::with(client, endpoint_config(2), Some(server_config()));
+        network.quoted = Some(520);
+        network.mtu = 1400;
+        network.connect(client_config());
+        network.run(ms(200));
+        for host in [&mut network.client, &mut network.server] {
+            assert_eq!(host.conn().max_datagram_size(), 1400);
+        }
+        network.mtu = 1300;
+        let id = network.server.conn().open(Dir::Uni).unwrap();
+        network.server.send(id, pattern(100_000));
+        network.run(ms(400));
+        assert_eq!(network.client.received[&id], (pattern(100_000), true));
+        assert_eq!(network.server.conn().max_datagram_size(), 1300);
+    }
+}
+
+/// RFC 8899 §4.6.1: only who saw a packet can say anything about it.
+#[test]
+fn forged_messages_about_the_size_change_nothing() {
+    let mut network = Network::connected(server_config(), client_config());
+    let id = network.server.conn().open(Dir::Uni).unwrap();
+    network.server.send(id, pattern(30_000));
+    let mut large = Vec::new();
+    network.run_with(ms(1), &mut |packet| {
+        if packet.data.len() == 1452 {
+            large = packet.data.clone();
+        }
+        true
+    });
+    let client = address(CLIENT);
+    let mut tell = |remote, mtu, data: &[u8]| network.tell_too_big(false, remote, mtu, data);
+    // Another address, too little of the packet, a size below what QUIC needs.
+    assert!(!tell(address("192.0.2.1:50001"), 1300, &large));
+    assert!(!tell(client, 1300, &large[..16]));
+    assert!(!tell(client, 1227, &large));
+    assert!(!tell(client, 20, &large) && !tell(client, 1300, &[]));
+    // Another connection ID, and a long header.
+    for (index, bit) in [(1, 1), (0, 0x80)] {
+        let mut data = large.clone();
+        data[index] ^= bit;
+        assert!(!tell(client, 1300, &data));
+    }
+    // These reach the connection: other packet bytes, and no smaller size.
+    let mut data = large.clone();
+    data[10] ^= 1;
+    assert!(tell(client, 1300, &data));
+    assert!(tell(client, 1480, &large));
+    assert_eq!(network.server.conn().max_datagram_size(), 1452);
+
+    // The same with the right packet, but not after it was acknowledged.
+    network.run(ms(500));
+    assert!(network.tell_too_big(false, client, 1300, &large));
+    assert_eq!(network.server.conn().max_datagram_size(), 1452);
+    let id = network.server.conn().open(Dir::Uni).unwrap();
+    network.server.send(id, pattern(3000));
+    network.run_with(ms(1), &mut |packet| {
+        if packet.data.len() == 1452 {
+            large = packet.data.clone();
+        }
+        true
+    });
+    assert!(network.tell_too_big(false, client, 1300, &large[..17]));
     assert_eq!(network.server.conn().max_datagram_size(), 1200);
 }
 

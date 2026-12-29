@@ -105,6 +105,15 @@ impl Path {
         }
     }
 
+    /// Learns from a router that a datagram of `size` bytes was larger than
+    /// the `limit` of the path.
+    pub(super) fn on_packet_too_big(&mut self, now: Instant, size: u16, limit: u16) {
+        if self.mtu.on_packet_too_big(size, limit, now) {
+            let current = self.mtu.current();
+            self.state.congestion.set_max_datagram_size(current);
+        }
+    }
+
     /// The size a datagram may have now, or `None` if the anti-amplification
     /// limit permits none.
     pub(super) fn datagram_limit(&self) -> Option<usize> {

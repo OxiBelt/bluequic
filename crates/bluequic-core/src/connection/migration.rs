@@ -402,6 +402,25 @@ impl Connection {
             self.endpoint_events
                 .push_back(ToEndpoint::ResetTokens(tokens));
         }
+        self.announce_remote_id();
+    }
+
+    /// Tells the endpoint which connection ID a datagram of this connection
+    /// carries, to recognise one that a router dropped.
+    fn announce_remote_id(&mut self) {
+        // Without larger datagrams than the minimum, nothing follows.
+        if self.config.mtu_discovery.is_none() || !self.is_confirmed || self.is_closed() {
+            return;
+        }
+        let Some(id) = self.remote_ids.get(self.path.remote_id) else {
+            return;
+        };
+        let (remote, id) = (self.path.addresses.remote, id.id);
+        if self.announced_id != Some((remote, id)) {
+            self.announced_id = Some((remote, id));
+            let event = ToEndpoint::RemoteId(remote, id);
+            self.endpoint_events.push_back(event);
+        }
     }
 
     /// Whether the packet with this number is newer than all others.
