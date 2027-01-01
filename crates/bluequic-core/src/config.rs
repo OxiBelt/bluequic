@@ -57,8 +57,11 @@ impl fmt::Debug for EndpointConfig {
 #[non_exhaustive]
 pub enum CongestionControl {
     /// The algorithm of RFC 9002 §7, which resembles TCP NewReno.
-    #[default]
     NewReno,
+    /// CUBIC (RFC 9438), which uses fast paths with long round trips better
+    /// and is as fast as NewReno on others. It is the default.
+    #[default]
+    Cubic,
 }
 
 /// How connections behave. Both sides have one; most values are this

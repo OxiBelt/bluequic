@@ -33,7 +33,7 @@ impl Fixture {
             ..TransportConfig::default()
         };
         let mut path = PathState::new(0, &config, 1200);
-        path.congestion.set_app_limited(false);
+        path.congestion.set_app_limited(at(0), false);
         Self {
             recovery: Recovery::default(),
             path,
@@ -350,4 +350,65 @@ fn discarding_keys_forgets_packets_but_not_numbers() {
     assert_eq!(f.path.congestion.in_flight(), 0);
     assert_eq!(f.recovery.next_number(Space::Initial), 1);
     assert_eq!(f.timeout(), None);
+}
+
+/// RFC 9438 §4.9.2: only once all packets arrived that counted as lost.
+#[test]
+fn late_packets_undo_the_reduction() {
+    let mut f = Fixture::new(CONFIRMED);
+    f.path.congestion = Congestion::new(CongestionControl::Cubic, 1200);
+    f.path.congestion.set_app_limited(at(0), false);
+    for _ in 0..12 {
+        f.send(Space::Data, 0);
+    }
+    let outcome = f.ack(Space::Data, &[4..=11], 100).unwrap();
+    assert_eq!(numbers(&outcome.lost), [0, 1, 2, 3]);
+    assert_eq!(f.path.congestion.window(), 8400);
+    f.ack(Space::Data, &[1..=11], 101).unwrap();
+    assert_eq!(f.path.congestion.window(), 8400);
+    f.ack(Space::Data, &[0..=11], 102).unwrap();
+    assert_eq!(f.path.congestion.window(), 12_000);
+    assert_eq!(f.path.congestion.slow_start_threshold(), None);
+}
+
+/// A mark shows congestion even if no packet got lost in the end.
+#[test]
+fn late_packets_do_not_undo_a_mark() {
+    let mut f = Fixture::new(CONFIRMED);
+    f.path.congestion = Congestion::new(CongestionControl::Cubic, 1200);
+    f.path.congestion.set_app_limited(at(0), false);
+    for _ in 0..12 {
+        f.send(Space::Data, 0);
+    }
+    f.ack(Space::Data, &[4..=11], 100).unwrap();
+    f.path.congestion.on_mark(at(101), at(0), &f.path.rtt);
+    f.ack(Space::Data, &[0..=11], 102).unwrap();
+    assert_eq!(f.path.congestion.window(), 8400);
+}
+
+/// Packets from before the last reduction, or from another path, say nothing
+/// about it.
+#[test]
+fn late_packets_of_another_time_or_path_undo_nothing() {
+    for new_path in [false, true] {
+        let mut f = Fixture::new(CONFIRMED);
+        f.path.congestion = Congestion::new(CongestionControl::Cubic, 1200);
+        f.path.congestion.set_app_limited(at(0), false);
+        for _ in 0..4 {
+            f.send(Space::Data, 0);
+        }
+        f.ack(Space::Data, &[1..=3], 100).unwrap();
+        if new_path {
+            f.path.generation = 1;
+            f.path.congestion = Congestion::new(CongestionControl::Cubic, 1200);
+        }
+        for _ in 0..4 {
+            f.send(Space::Data, 200);
+        }
+        f.ack(Space::Data, &[7..=7, 1..=3], 300).unwrap();
+        let window = f.path.congestion.window();
+        assert!(window < 12_000, "{window}");
+        f.ack(Space::Data, &[7..=7, 0..=3], 301).unwrap();
+        assert_eq!(f.path.congestion.window(), window);
+    }
 }
