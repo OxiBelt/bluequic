@@ -72,9 +72,9 @@ fn a_request_may_come_with_the_first_use_of_the_new_keys() {
     pair.run(Duration::from_millis(29));
     assert_eq!(pair.client().key_generation(), 0);
     pair.now += Duration::from_millis(1);
-    for (arrives, from_client, data) in core::mem::take(&mut pair.in_flight) {
-        assert!(arrives == pair.now && !from_client);
-        pair.deliver(false, &data);
+    for packet in core::mem::take(&mut pair.in_flight) {
+        assert!(packet.arrives == pair.now && !packet.from_client);
+        pair.deliver(packet);
     }
     let now = pair.now;
     let client = pair.client();
@@ -87,6 +87,22 @@ fn a_request_may_come_with_the_first_use_of_the_new_keys() {
     for host in [&mut pair.client, &mut pair.server] {
         assert_eq!(generations(host), [1, 2]);
         assert_eq!(host.conn().key_generation(), 2);
+    }
+}
+
+/// All paths change their keys together (RFC 10069 §2.4).
+#[test]
+fn keys_change_on_several_paths() {
+    let provider = native::default_provider();
+    let (client, server) = extended_configs(&provider, true, true);
+    let mut pair = Pair::with_transport(server, with_paths(2));
+    pair.connect(&client, "localhost");
+    pair.run(Duration::from_millis(200));
+    assert!(pair.client().uses_extended_key_update());
+    use_second_path(&mut pair);
+    for host in [&mut pair.client, &mut pair.server] {
+        assert_eq!(generations(host), [1]);
+        assert_eq!(host.conn().key_generation(), 1);
     }
 }
 

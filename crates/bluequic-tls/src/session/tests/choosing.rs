@@ -116,6 +116,31 @@ fn the_client_hello_decides_on_the_configuration() {
     }
 }
 
+/// The transport parameters are fixed before the choice.
+#[test]
+fn a_configuration_for_one_path_contradicts_an_offer_of_several() {
+    let id = identity();
+    let client_config = tls_client(&id, native::default_provider());
+    let client_config = ClientConfig::new(Arc::new(client_config)).unwrap();
+    let server_config = ServerConfig::new(Arc::new(tls_server(&id, one_path_provider())));
+    let server_config = fixed(server_config.unwrap());
+
+    let mut params = TransportParameters::default();
+    for max_path_id in [None, Some(0)] {
+        params.initial_max_path_id = max_path_id;
+        let mut c = client(&client_config);
+        let mut s = server_with(&server_config, params.encode(Side::Server).unwrap());
+        let result = run(&mut c, &mut s).map_err(|error| error.code);
+        let expected = match max_path_id {
+            None => Ok(()),
+            Some(_) => Err(TransportErrorCode::INTERNAL_ERROR),
+        };
+        assert_eq!(result, expected);
+        // The peer does not learn why.
+        assert_eq!(s.session.tls_error().is_some(), max_path_id.is_some());
+    }
+}
+
 #[test]
 fn a_choice_can_wait() {
     let (client_config, server_config) = configs();

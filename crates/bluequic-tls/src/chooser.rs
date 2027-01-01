@@ -69,7 +69,11 @@ pub(crate) type Choose = dyn Fn(ClientHello<'_>) -> Answer + Send + Sync;
 /// ClientHello, whose server name is the public name; the inner one is
 /// decrypted with the configuration chosen.
 ///
-/// The transport parameters of the server do not depend on the choice.
+/// The transport parameters of the server do not depend on the choice. So if
+/// they offer several paths (`TransportConfig::max_paths`), the cipher suites
+/// of every configuration to choose from must support them
+/// (`supports_quic_multipath` in browntls). Those of browntls's own providers
+/// do; with others, the connection fails once such a configuration is chosen.
 ///
 /// # Resumption
 ///
@@ -85,6 +89,7 @@ pub(crate) type Choose = dyn Fn(ClientHello<'_>) -> Answer + Send + Sync;
 #[derive(Clone)]
 pub struct ServerConfigChooser {
     initial: InitialSuite,
+    has_path_keys: bool,
     choose: Arc<Choose>,
 }
 
@@ -96,7 +101,8 @@ impl ServerConfigChooser {
     /// panics, the session has failed.
     ///
     /// Initial packets, which come before the choice, are protected with
-    /// `provider`. Fails if it lacks TLS_AES_128_GCM_SHA256.
+    /// `provider`, and several paths are offered only if its cipher suites
+    /// support them. Fails if it lacks TLS_AES_128_GCM_SHA256.
     pub fn new(
         provider: &CryptoProvider,
         choose: impl Fn(ClientHello<'_>) -> Choice + Send + Sync + 'static,
@@ -168,8 +174,13 @@ impl ServerConfigChooser {
     ) -> Result<Self, ConfigError> {
         Ok(Self {
             initial: InitialSuite::new(provider)?,
+            has_path_keys: provider.supports_quic_multipath(),
             choose: Arc::new(choose),
         })
+    }
+
+    fn has_path_keys(&self) -> bool {
+        self.has_path_keys
     }
 }
 

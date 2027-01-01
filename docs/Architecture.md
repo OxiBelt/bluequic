@@ -174,6 +174,10 @@ packets, an application protocol, and a permitted 0-RTT limit.
   refuses 0-RTT if one went down that the client may have relied on (RFC 9000
   §7.4.1), or if the ticket names an extension that it does not know, because
   a later version of bluequic made it.
+- **Multiple paths** (RFC 10069). The nonce of a 1-RTT packet includes its path
+  (§2.4). The transport parameters are sent before TLS chooses a cipher suite,
+  so paths are offered only if every suite supports that, as those of
+  browntls's providers do.
 - **Choice of the configuration.** With a `ServerConfigChooser` in place of
   the `ServerConfig`, the application chooses one for each connection by its
   ClientHello, or refuses the client with an alert. The choice is immediate or a
@@ -515,7 +519,7 @@ contradiction.
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
 | Connection IDs from a generator, and replacing them | Implemented; tested on a simulated network |
 | Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included; a test simulates one with two Tokio servers |
-| Multiple paths (RFC 10069) | Implemented; tested on simulated networks and over loopback with the `testing` session. No effect with browntls yet, which has no way to build the nonce of RFC 10069 §2.4 |
+| Multiple paths (RFC 10069) | Implemented; tested on simulated networks with browntls and with the `testing` session, and over loopback with the latter. Not yet tested with another implementation |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |

@@ -22,13 +22,8 @@ impl PacketKey for Packet {
         header: &[u8],
         payload: &mut [u8],
     ) -> Result<[u8; TAG_LEN], CryptoError> {
-        let tag = self
-            .0
-            .encrypt_in_place(packet_number, header, payload)
-            .map_err(|_| CryptoError::Other("packet encryption failed".into()))?;
-        tag.as_ref()
-            .try_into()
-            .map_err(|_| CryptoError::Other("AEAD tag of another length".into()))
+        // Path 0 has the nonce of RFC 9001.
+        self.seal_in_place_on_path(0, packet_number, header, payload)
     }
 
     fn open_in_place(
@@ -37,8 +32,34 @@ impl PacketKey for Packet {
         header: &[u8],
         payload: &mut [u8],
     ) -> Result<usize, CryptoError> {
+        self.open_in_place_on_path(0, packet_number, header, payload)
+    }
+
+    fn seal_in_place_on_path(
+        &self,
+        path_id: u32,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; TAG_LEN], CryptoError> {
+        let tag = self
+            .0
+            .encrypt_in_place_for_path(path_id, packet_number, header, payload)
+            .map_err(|_| CryptoError::Other("packet encryption failed".into()))?;
+        tag.as_ref()
+            .try_into()
+            .map_err(|_| CryptoError::Other("AEAD tag of another length".into()))
+    }
+
+    fn open_in_place_on_path(
+        &self,
+        path_id: u32,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<usize, CryptoError> {
         self.0
-            .decrypt_in_place(packet_number, header, payload)
+            .decrypt_in_place_for_path(path_id, packet_number, header, payload)
             .map(<[u8]>::len)
             .map_err(|_| CryptoError::AuthenticationFailed)
     }
@@ -211,5 +232,45 @@ mod tests {
         sealed.extend_from_slice(&tag);
         let len = packet_key.open_in_place(654_360_564, &header, &mut sealed);
         assert_eq!((len, sealed[0]), (Ok(1), 1));
+    }
+
+    /// RFC 10069 §2.4, with every suite of QUIC.
+    #[test]
+    fn the_nonce_of_a_path_is_that_of_the_rfc() {
+        const NUMBER: u64 = 54_321;
+        let key = |iv: &str, suite: quic::Suite| {
+            let key = AeadKey::new(&[7; 32][..suite.quic.aead_key_len()]);
+            Packet(suite.quic.packet_key(key, Iv::copy(&decode(iv).unwrap())))
+        };
+        let providers = [
+            default_provider(),
+            #[cfg(feature = "rustcrypto")]
+            browntls::crypto::rustcrypto::default_provider(),
+        ];
+        let suites = providers
+            .iter()
+            .flat_map(|provider| &provider.cipher_suites);
+        let suites = suites.filter_map(|suite| suite.tls13()?.quic_suite());
+        let mut count = 0;
+        for suite in suites {
+            let on_path = key("6b26114b9cba2b63a9e8dd4f", suite);
+            // Packet number 0 on path 0 leaves the IV as it is.
+            let as_iv = key("6b2611489cba2b63a9e8097e", suite);
+            let mut sealed = *b"data";
+            let tag = on_path.seal_in_place_on_path(3, NUMBER, b"header", &mut sealed);
+            let mut expected = *b"data";
+            assert_eq!(tag, as_iv.seal_in_place(0, b"header", &mut expected));
+            assert_eq!(sealed, expected);
+
+            let sealed = [&sealed[..], &tag.unwrap()].concat();
+            let open =
+                |path| on_path.open_in_place_on_path(path, NUMBER, b"header", &mut sealed.clone());
+            assert_eq!(open(3), Ok(4));
+            for other in [0, 1, u32::MAX] {
+                assert_eq!(open(other), Err(CryptoError::AuthenticationFailed));
+            }
+            count += 1;
+        }
+        assert_eq!(count, 3 * providers.len());
     }
 }

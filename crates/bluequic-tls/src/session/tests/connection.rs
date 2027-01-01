@@ -2,6 +2,7 @@
 
 use core::any::Any;
 use core::net::SocketAddr;
+use core::num::NonZeroU32;
 use core::time::Duration;
 
 use bluequic_core::{
@@ -15,13 +16,12 @@ use crate::{Random, ResetKey, TokenKey};
 #[cfg(feature = "extended-key-update")]
 mod extended;
 
-fn address(is_client: bool) -> SocketAddr {
-    let address = if is_client {
-        "192.0.2.1:50000"
-    } else {
-        "198.51.100.1:443"
-    };
-    address.parse().unwrap()
+const SERVER: &str = "198.51.100.1:443";
+/// The addresses of the client's sockets, by [`quic::SocketId`].
+const CLIENT: [&str; 2] = ["192.0.2.1:50000", "203.0.113.1:50000"];
+
+fn address(text: &str) -> SocketAddr {
+    text.parse().unwrap()
 }
 
 pub(super) struct Host {
@@ -37,18 +37,41 @@ impl Host {
     }
 }
 
+struct Packet {
+    arrives: Instant,
+    from_client: bool,
+    /// Which socket of the client it is from or for.
+    socket: usize,
+    data: Vec<u8>,
+}
+
 /// Two endpoints whose datagrams all arrive, after ten milliseconds.
 pub(super) struct Pair {
     pub(super) client: Host,
     pub(super) server: Host,
+    client_transport: Arc<quic::TransportConfig>,
     pub(super) now: Instant,
-    in_flight: Vec<(Instant, bool, Vec<u8>)>,
+    in_flight: Vec<Packet>,
     pub(super) retry: bool,
+    /// The bytes the client sent from each socket.
+    sent: [usize; 2],
 }
 
 impl Pair {
     pub(super) fn new(server: ServerConfig) -> Self {
         Self::with(Arc::new(server), |_| {})
+    }
+
+    /// Both sides have the same configuration of the transport.
+    pub(super) fn with_transport(
+        server: ServerConfig,
+        transport: Arc<quic::TransportConfig>,
+    ) -> Self {
+        let mut pair = Self::with(Arc::new(server), |config| {
+            config.transport = transport.clone();
+        });
+        pair.client_transport = transport;
+        pair
     }
 
     pub(super) fn with(
@@ -73,14 +96,18 @@ impl Pair {
         Self {
             client: endpoint(None),
             server: endpoint(Some(Arc::new(config))),
+            client_transport: Arc::default(),
             now: Instant::from_origin(Duration::from_secs(1)),
             in_flight: Vec::new(),
             retry: false,
+            sent: [0; 2],
         }
     }
 
     fn connect(&mut self, client: &ClientConfig, name: &str) {
-        self.connect_with(quic::ClientConfig::new(Arc::new(client.clone())), name);
+        let mut config = quic::ClientConfig::new(Arc::new(client.clone()));
+        config.transport = self.client_transport.clone();
+        self.connect_with(config, name);
     }
 
     pub(super) fn connect_with(&mut self, config: quic::ClientConfig, name: &str) {
@@ -89,7 +116,7 @@ impl Pair {
             self.now,
             config,
             quic::SocketId::default(),
-            address(false),
+            address(SERVER),
             name,
         );
         self.client.connection = Some(connected.unwrap());
@@ -108,16 +135,18 @@ impl Pair {
             let hosts = [&self.client, &self.server];
             let connections = hosts.iter().filter_map(|host| host.connection.as_ref());
             let timeouts = connections.filter_map(|(_, connection)| connection.poll_timeout());
-            let arrivals = self.in_flight.iter().map(|(at, ..)| *at);
+            let arrivals = self.in_flight.iter().map(|packet| packet.arrives);
             let Some(next) = timeouts.chain(arrivals).min().filter(|next| *next <= end) else {
                 self.now = end;
                 return;
             };
             self.now = self.now.max(next);
-            let due = self.in_flight.iter().take_while(|(at, ..)| *at <= self.now);
-            let due = due.count();
-            for (_, from_client, data) in self.in_flight.drain(..due).collect::<Vec<_>>() {
-                self.deliver(from_client, &data);
+            let packets = self.in_flight.iter();
+            let due = packets
+                .take_while(|packet| packet.arrives <= self.now)
+                .count();
+            for packet in self.in_flight.drain(..due).collect::<Vec<_>>() {
+                self.deliver(packet);
             }
             for host in [&mut self.client, &mut self.server] {
                 if let Some((_, connection)) = &mut host.connection
@@ -129,23 +158,17 @@ impl Pair {
         }
     }
 
-    fn deliver(&mut self, from_client: bool, data: &[u8]) {
+    fn deliver(&mut self, packet: Packet) {
         let now = self.now;
-        let host = if from_client {
-            &mut self.server
+        let mut local = quic::LocalAddress::default();
+        let (host, from) = if packet.from_client {
+            (&mut self.server, CLIENT[packet.socket])
         } else {
-            &mut self.client
+            local.socket = quic::SocketId(packet.socket as u64);
+            (&mut self.client, SERVER)
         };
-        let (from, mut out) = (address(from_client), Vec::new());
-        let endpoint = &mut host.endpoint;
-        match endpoint.handle_datagram(
-            now,
-            from,
-            quic::LocalAddress::default(),
-            None,
-            data,
-            &mut out,
-        ) {
+        let (endpoint, mut out) = (&mut host.endpoint, Vec::new());
+        match endpoint.handle_datagram(now, address(from), local, None, &packet.data, &mut out) {
             Some(DatagramEvent::Connection(handle, event)) => {
                 if let Some((current, connection)) = &mut host.connection
                     && *current == handle
@@ -155,13 +178,23 @@ impl Pair {
             }
             Some(DatagramEvent::Incoming(incoming)) if self.retry && incoming.may_retry() => {
                 endpoint.retry(incoming, now, &mut out).unwrap();
-                self.in_flight.push((now, !from_client, out));
+                self.in_flight.push(Packet {
+                    arrives: now,
+                    from_client: !packet.from_client,
+                    data: out,
+                    ..packet
+                });
             }
             Some(DatagramEvent::Incoming(incoming)) => {
                 host.connection = Some(endpoint.accept(incoming, now).unwrap());
                 host.events.clear();
             }
-            Some(DatagramEvent::Response(_)) => self.in_flight.push((now, !from_client, out)),
+            Some(DatagramEvent::Response(_)) => self.in_flight.push(Packet {
+                arrives: now,
+                from_client: !packet.from_client,
+                data: out,
+                ..packet
+            }),
             None => {}
         }
     }
@@ -199,11 +232,23 @@ impl Pair {
                 host.events.push(event);
             }
             let mut out = Vec::new();
-            if connection.poll_transmit(self.now, &mut out, 1).is_none() {
+            let Some(transmit) = connection.poll_transmit(self.now, &mut out, 1) else {
                 return;
-            }
-            let arrives = self.now + Duration::from_millis(10);
-            self.in_flight.push((arrives, is_client, out));
+            };
+            let socket = if is_client {
+                let socket = transmit.socket.0 as usize;
+                self.sent[socket] += out.len();
+                socket
+            } else {
+                let client = |text: &&str| address(text) == transmit.destination;
+                CLIENT.iter().position(client).unwrap()
+            };
+            self.in_flight.push(Packet {
+                arrives: self.now + Duration::from_millis(10),
+                from_client: is_client,
+                socket,
+                data: out,
+            });
         }
     }
 }
@@ -267,6 +312,94 @@ fn a_resumed_connection_sends_early_data() {
             [Event::Connected, Event::HandshakeConfirmed]
         );
     }
+}
+
+pub(super) fn with_paths(max_paths: u32) -> Arc<quic::TransportConfig> {
+    let mut transport = quic::TransportConfig::default();
+    transport.max_paths = NonZeroU32::new(max_paths);
+    Arc::new(transport)
+}
+
+/// Opens a path from the client's second socket and sends data both ways.
+pub(super) fn use_second_path(pair: &mut Pair) {
+    assert!(pair.client().is_multipath());
+    let (now, mut local) = (pair.now, quic::LocalAddress::default());
+    local.socket = quic::SocketId(1);
+    let opened = pair.client().open_path(now, local, address(SERVER));
+    let id = opened.unwrap();
+    pair.run(Duration::from_millis(100));
+    let opened = Event::Path(quic::PathEvent::Opened { id });
+    assert!(pair.client.events.contains(&opened) && pair.server.events.contains(&opened));
+
+    let data: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+    // The second time with other keys.
+    for updates_keys in [false, true] {
+        let now = pair.now;
+        assert!(!updates_keys || pair.client().update_keys(now));
+        pair.sent = [0; 2];
+        for host in [&mut pair.client, &mut pair.server] {
+            host.received.clear();
+            write(host.conn(), &data);
+        }
+        pair.run(Duration::from_secs(1));
+        assert!(pair.client.received == data && pair.server.received == data);
+        assert!(
+            pair.sent.iter().all(|sent| *sent > 20_000),
+            "{:?}",
+            pair.sent
+        );
+    }
+    for host in [&pair.client, &pair.server] {
+        let is_lost = |event: &Event| matches!(event, Event::Lost(_));
+        assert!(!host.events.iter().any(is_lost), "{:?}", host.events);
+    }
+}
+
+/// RFC 10069, with the nonce of its §2.4.
+#[test]
+fn a_connection_uses_several_paths() {
+    let (client, server) = configs();
+    let mut pair = Pair::with_transport(server, with_paths(2));
+    pair.connect(&client, "localhost");
+    pair.run(Duration::from_millis(200));
+    use_second_path(&mut pair);
+}
+
+#[test]
+fn a_resumed_connection_uses_several_paths() {
+    let (client, server) = zero_rtt_configs();
+    let mut pair = Pair::with_transport(server, with_paths(2));
+    pair.connect(&client, "localhost");
+    pair.run(Duration::from_millis(200));
+    pair.connect(&client, "localhost");
+    pair.server.received.clear();
+    write(pair.client(), b"early");
+    pair.run(Duration::from_millis(10));
+    assert_eq!(pair.server.received, b"early");
+    pair.run(Duration::from_millis(200));
+    use_second_path(&mut pair);
+}
+
+/// What an earlier connection negotiated does not count (RFC 10069 §2.1).
+#[test]
+fn a_resumed_connection_needs_a_new_offer_of_paths() {
+    let (client, server) = zero_rtt_configs();
+    let mut before = Pair::with_transport(server.clone(), with_paths(2));
+    before.connect(&client, "localhost");
+    before.run(Duration::from_millis(200));
+    assert!(before.client().is_multipath());
+
+    // The server offers none any more.
+    let mut pair = Pair::new(server);
+    pair.client_transport = with_paths(2);
+    pair.connect(&client, "localhost");
+    write(pair.client(), b"early");
+    pair.run(Duration::from_millis(200));
+    assert_eq!(pair.server.received, b"early");
+    let session: &dyn Any = pair.client().session();
+    let session = session.downcast_ref::<TlsSession>().unwrap();
+    assert_eq!(session.zero_rtt_accepted(), Some(true));
+    assert!(!pair.client().is_multipath());
 }
 
 #[test]
