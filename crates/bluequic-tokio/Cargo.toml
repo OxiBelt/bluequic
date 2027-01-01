@@ -74,5 +74,9 @@ required-features = ["tls"]
 name = "tls_connection"
 required-features = ["tls"]
 
+[[test]]
+name = "tls_versions"
+required-features = ["tls"]
+
 [lints]
 workspace = true
