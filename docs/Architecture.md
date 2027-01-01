@@ -289,7 +289,8 @@ CI runs on Linux only. Three rules hold for every implementation:
 - Errors that an ICMP message can cause never end the endpoint, because anyone
   can forge one.
 - An IPv4 peer has an IPv4 address, also on a dual-stack IPv6 socket, so one
-  peer has one address.
+  peer has one address. Whether a socket bound to `[::]` is dual-stack is the
+  default of the system (not on Windows), unless the application set the option.
 
 An empty datagram is discarded, since no QUIC packet is empty, and so is one cut
 short.
