@@ -408,22 +408,28 @@ lock that nobody holds while waiting.
   changes. The endpoint's task then has its connections renew theirs, 32 every
   10 ms.
 
+- **Several paths** (RFC 10069). `Connection::open_path` opens one from another
+  socket of the endpoint and resolves when it works; dropped before, it gives the
+  path up. A `Path` closes it, sets its preference and waits for its end. Neither
+  a `Path` nor `PathEvents` keeps the connection open. If a socket is busy, only
+  its paths wait. If one fails, its paths are abandoned as soon as another
+  works.
+
 An endpoint follows peers that move, and has sockets of four kinds:
 
 | Socket | Receives for | Closes |
 |---|---|---|
 | Main | All connections; new ones start and arrive here | When `Endpoint::rebind` puts another one in its place, it becomes an old one |
 | Built in (`EndpointBuilder::add_socket`) | A server's preferred address; clients can connect here too | With the endpoint |
-| Added (`Endpoint::add_socket`) | Connections that start or arrive here, for example over a second network of the device | When it fails; `LocalSocket::retire` makes it an old one |
-| Old | The connections and undecided attempts that still need it; new attempts are refused | When none is left |
+| Added (`Endpoint::add_socket`) | Connections and paths that start or arrive here, for example over a second network of the device | When it fails; `LocalSocket::retire` makes it an old one |
+| Old | The connections and undecided attempts that still need it, for three probe timeouts also those that closed a path here; new attempts are refused | When none is left |
 
 - **Moving.** After `rebind`, connections that this side started go on from the
   new socket once their handshake is confirmed. The old one still receives for
   them until something arrives at the new one. Connections that this side
   accepted stay, because the address of a server does not change (RFC 9000 §9),
   and so do those to a server that forbids moving or has no connection IDs.
-  Connections from an added socket (`Endpoint::connect_from`) stay there, unless
-  it was closed.
+  Connections and paths from an added socket stay there, unless it was closed.
 - **Failure.** If the main or a built-in socket keeps failing, the endpoint ends.
   If an added or old one does, only the connections that cannot move away from it
   are lost, by their idle timeout.
@@ -508,7 +514,7 @@ contradiction.
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
 | Connection IDs from a generator, and replacing them | Implemented; tested on a simulated network |
 | Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included; a test simulates one with two Tokio servers |
-| Multiple paths (RFC 10069) | Implemented in `bluequic-core`; tested on a simulated network with the `testing` session. No effect with browntls yet, which has no way to build the nonce of RFC 10069 §2.4 |
+| Multiple paths (RFC 10069) | Implemented; tested on simulated networks and over loopback with the `testing` session. No effect with browntls yet, which has no way to build the nonce of RFC 10069 §2.4 |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |

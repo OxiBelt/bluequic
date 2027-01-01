@@ -152,17 +152,20 @@ impl Connection {
     ///
     /// Cancel safe: a call that did not complete took no datagram.
     pub async fn read_datagram(&self) -> Result<Vec<u8>, ConnectionError> {
-        self.wait(&self.0.0.datagram_readable, |state| {
-            if state.error == Some(Lost::ClosedLocally.into()) {
-                return None;
-            }
-            state.transport.read_datagram()
-        })
-        .await
+        self.0
+            .0
+            .wait(&self.0.0.datagram_readable, |state| {
+                if state.error == Some(Lost::ClosedLocally.into()) {
+                    return None;
+                }
+                state.transport.read_datagram()
+            })
+            .await
     }
 
     /// The largest datagram that can be sent now, or `None` if the peer
-    /// receives none or did not say so yet. It changes with the path.
+    /// receives none or did not say so yet. It changes with the path. With
+    /// several, it is what each of them can carry.
     pub fn max_datagram_payload(&self) -> Option<usize> {
         self.0.0.lock().transport.max_datagram_payload()
     }

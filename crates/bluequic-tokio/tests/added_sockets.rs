@@ -139,6 +139,27 @@ async fn an_endpoint_outlives_an_added_socket_that_fails() {
     assert_eq!(second_server.remote_address(), THIRD);
 }
 
+/// What a socket did not take before it failed does not keep it open.
+#[tokio::test(start_paused = true)]
+async fn a_busy_socket_that_fails_is_closed() {
+    let pair = Pair::new();
+    let (first, first_server) = pair.connect(client_config()).await;
+    tokio::spawn(echo(first_server));
+    let socket = pair.network.socket(SECOND);
+    let added = pair.client.add_socket(socket.clone()).unwrap();
+    let (second, _second_server) = connected(&pair, &added).await;
+    exchange(&second, 10_000).await;
+    socket.stuck.store(true, Ordering::Relaxed);
+    let (mut send, _recv) = second.open_bi().await.unwrap();
+    send.write_all(b"hello").await.unwrap();
+    sleep(Duration::from_millis(20)).await;
+    socket.broken.store(true, Ordering::Relaxed);
+    drop(socket);
+    exchange(&first, 10_000).await;
+    sleep(Duration::from_secs(1)).await;
+    assert!(!added.is_open());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_socket_belongs_to_one_endpoint() {
     let pair = Pair::new();
@@ -157,7 +178,9 @@ async fn a_socket_belongs_to_one_endpoint() {
 async fn a_closed_endpoint_gets_no_sockets() {
     let pair = Pair::new();
     let added = pair.client.add_socket(pair.network.socket(SECOND)).unwrap();
+    assert!(pair.client.main_socket().is_some());
     pair.client.close(VarInt::from_u32(0), b"");
+    assert!(pair.client.main_socket().is_none());
     let refused = connect_from(&pair, &added).unwrap_err();
     assert_eq!(refused, ConnectError::EndpointStopped);
     let late = pair.client.add_socket(pair.network.socket(THIRD));

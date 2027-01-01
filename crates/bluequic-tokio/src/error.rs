@@ -256,6 +256,47 @@ impl std::error::Error for ConnectError {
     }
 }
 
+/// Why [`Connection::open_path`](crate::Connection::open_path) opened no path.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum OpenPathError {
+    /// The endpoint of the connection does not have this socket, or no longer.
+    SocketRetired,
+    /// The transport opens no such path.
+    Refused(bluequic_core::OpenPathError),
+    /// The path did not work, or the peer does not want it.
+    Abandoned(bluequic_core::TransportErrorCode),
+    /// The connection ended.
+    ConnectionLost(ConnectionError),
+}
+
+impl fmt::Display for OpenPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SocketRetired => f.write_str("the endpoint does not use this socket"),
+            Self::Refused(err) => err.fmt(f),
+            Self::Abandoned(code) => write!(f, "the path was abandoned: {code}"),
+            Self::ConnectionLost(err) => write!(f, "connection lost: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenPathError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Refused(err) => Some(err),
+            Self::ConnectionLost(err) => Some(err),
+            Self::SocketRetired | Self::Abandoned(_) => None,
+        }
+    }
+}
+
+impl From<ConnectionError> for OpenPathError {
+    fn from(err: ConnectionError) -> Self {
+        Self::ConnectionLost(err)
+    }
+}
+
 #[cfg(all(test, feature = "tls"))]
 #[allow(clippy::unwrap_used)]
 mod tests {

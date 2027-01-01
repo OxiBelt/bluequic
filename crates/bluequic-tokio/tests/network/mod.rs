@@ -10,7 +10,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -118,6 +118,12 @@ struct Datagram {
 /// Where a datagram from this address goes.
 type Balancer = Box<dyn Fn(SocketAddr, &[u8]) -> SocketAddr + Send>;
 
+#[derive(Clone, Copy, Default)]
+struct Sent {
+    datagrams: usize,
+    bytes: usize,
+}
+
 struct State {
     conditions: Conditions,
     random: u64,
@@ -126,12 +132,15 @@ struct State {
     links: HashMap<SocketAddr, Link>,
     delivered: usize,
     lost: usize,
-    sent: HashMap<SocketAddr, usize>,
     /// Who sent a datagram whose QUIC bit is 0.
     greased: HashSet<SocketAddr>,
     /// Where each packet with a short header went, and its second byte, with
     /// which the connection ID starts.
     short_headers: Vec<(SocketAddr, u8)>,
+    /// What left from each address.
+    sent: HashMap<SocketAddr, Sent>,
+    /// Nothing from or to these addresses arrives.
+    unreachable: HashSet<SocketAddr>,
     /// Chooses the receiver of what is sent to an address.
     balancer: Option<(SocketAddr, Balancer)>,
 }
@@ -151,9 +160,18 @@ impl State {
 
     fn carry(&mut self, from: SocketAddr, transmit: &Transmit, data: &[u8]) {
         let conditions = self.conditions;
-        *self.sent.entry(from).or_default() += 1;
+        let sent = self.sent.entry(from).or_default();
+        sent.datagrams += 1;
+        sent.bytes += data.len();
         if data[0] & 0x40 == 0 {
             self.greased.insert(from);
+        }
+        if [from, transmit.destination]
+            .iter()
+            .any(|addr| self.unreachable.contains(addr))
+        {
+            self.lost += 1;
+            return;
         }
         if data.len() > conditions.mtu || self.chance(conditions.loss) {
             self.lost += 1;
@@ -227,9 +245,10 @@ impl Network {
             links: HashMap::new(),
             delivered: 0,
             short_headers: Vec::new(),
+            sent: HashMap::new(),
+            unreachable: HashSet::new(),
             balancer: None,
             lost: 0,
-            sent: HashMap::new(),
             greased: HashSet::new(),
         })))
     }
@@ -260,7 +279,7 @@ impl Network {
     /// How many datagrams came from this address so far.
     pub(crate) fn sent_by(&self, addr: SocketAddr) -> usize {
         let state = self.0.lock().unwrap();
-        state.sent.get(&addr).copied().unwrap_or_default()
+        state.sent.get(&addr).map_or(0, |sent| sent.datagrams)
     }
 
     /// Whether a datagram whose QUIC bit is 0 came from this address.
@@ -281,6 +300,23 @@ impl Network {
         let state = self.0.lock().unwrap();
         let socket = state.sockets.get(&addr);
         socket.is_some_and(|socket| !socket.is_closed())
+    }
+
+    /// The bytes that left from this address since the last call.
+    pub(crate) fn take_sent(&self, addr: SocketAddr) -> usize {
+        let mut state = self.0.lock().unwrap();
+        let sent = state.sent.get_mut(&addr);
+        sent.map_or(0, |sent| std::mem::take(&mut sent.bytes))
+    }
+
+    /// Loses everything from and to this address, or no longer.
+    pub(crate) fn set_reachable(&self, addr: SocketAddr, reachable: bool) {
+        let unreachable = &mut self.0.lock().unwrap().unreachable;
+        if reachable {
+            unreachable.remove(&addr);
+        } else {
+            unreachable.insert(addr);
+        }
     }
 
     /// Has `balancer` choose the receiver of what is sent to `addr`.
@@ -305,6 +341,7 @@ impl Network {
             addr: Mutex::new(public),
             broken: AtomicBool::new(false),
             stuck: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
             receiving: Mutex::new(Receiving {
                 inbox,
                 waiting: BTreeMap::new(),
@@ -324,6 +361,8 @@ pub(crate) struct Socket {
     pub(crate) broken: AtomicBool,
     /// Never takes a datagram.
     pub(crate) stuck: AtomicBool,
+    /// How often a connection asked what the socket takes.
+    pub(crate) asked: AtomicUsize,
     receiving: Mutex<Receiving>,
 }
 
@@ -427,6 +466,7 @@ impl DatagramSocket for Socket {
     }
 
     fn max_segments(&self) -> usize {
+        self.asked.fetch_add(1, Ordering::Relaxed);
         10
     }
 

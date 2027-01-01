@@ -20,11 +20,13 @@ impl Connection {
     ///
     /// [`TransportConfig::receive_timestamps`]: bluequic_core::TransportConfig::receive_timestamps
     pub async fn receive_timestamps(&self) -> Result<Vec<ReceiveTimestamp>, ConnectionError> {
-        self.wait(&self.0.0.timestamps, |state| {
-            let next = || state.transport.poll_receive_timestamp();
-            let timestamps: Vec<_> = std::iter::from_fn(next).collect();
-            (!timestamps.is_empty()).then_some(timestamps)
-        })
-        .await
+        self.0
+            .0
+            .wait(&self.0.0.timestamps, |state| {
+                let next = || state.transport.poll_receive_timestamp();
+                let timestamps: Vec<_> = std::iter::from_fn(next).collect();
+                (!timestamps.is_empty()).then_some(timestamps)
+            })
+            .await
     }
 }
