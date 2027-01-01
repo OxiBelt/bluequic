@@ -27,6 +27,8 @@ ack-frequency = ["bluequic-core/ack-frequency"]
 # Ask peers when packets arrived, and tell them, with the kernel's receive
 # timestamps on Linux.
 receive-timestamps = ["bluequic-core/receive-timestamps"]
+# Write the qlog traces of connections (`bluequic_tokio::qlog`).
+qlog = ["bluequic-core/qlog", "tokio/fs"]
 
 # HTTP/3 clients and servers (`bluequic_tokio::http3`).
 http3 = ["dep:bluequic-http3"]
@@ -82,6 +84,10 @@ required-features = ["http3"]
 [[test]]
 name = "http3_versions"
 required-features = ["http3"]
+
+[[test]]
+name = "qlog"
+required-features = ["qlog"]
 
 [[test]]
 name = "revocation"
