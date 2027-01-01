@@ -22,6 +22,8 @@ use crate::error::ConnectionError;
 use crate::stream::{RecvStream, SendStream};
 
 mod driver;
+#[cfg(feature = "extended-key-update")]
+mod extended;
 
 pub(crate) use driver::{Answer, ConnectionDriver, Inbox, Report, ReportKind};
 
@@ -44,6 +46,9 @@ pub(crate) struct Shared {
     opened: [Notify; 2],
     /// A token for a later connection arrived.
     token: Notify,
+    /// An Extended Key Update is complete.
+    #[cfg(feature = "extended-key-update")]
+    keys_updated: Notify,
     /// The connection ended.
     ended: Notify,
 }
@@ -140,6 +145,8 @@ impl Shared {
             available: [const { Notify::const_new() }; 2],
             opened: [const { Notify::const_new() }; 2],
             token: Notify::new(),
+            #[cfg(feature = "extended-key-update")]
+            keys_updated: Notify::new(),
             ended: Notify::new(),
         })
     }
@@ -164,6 +171,8 @@ impl Shared {
         {
             notify.notify_waiters();
         }
+        #[cfg(feature = "extended-key-update")]
+        self.keys_updated.notify_waiters();
     }
 
     pub(crate) fn close(&self, code: VarInt, reason: &[u8]) {
@@ -208,6 +217,8 @@ impl Shared {
                 state.tokens.push_back(token);
                 self.token.notify_waiters();
             }
+            #[cfg(feature = "extended-key-update")]
+            Event::KeysUpdated { .. } => self.keys_updated.notify_waiters(),
             Event::Lost(error) => {
                 let error = ConnectionError::new(error, state.transport.session());
                 self.end(state, error);
@@ -481,10 +492,17 @@ impl Connection {
     /// Changes to new packet protection keys (RFC 9001 §6), and returns
     /// whether that is possible now. The connection does so by itself before
     /// the keys wear out.
+    ///
+    /// If both sides negotiated Extended Key Update (feature
+    /// `extended-key-update`), this starts an exchange for new keys and
+    /// returns whether it did. It does not while one goes on. `keys_updated`
+    /// waits until it is complete.
     pub fn update_keys(&self) -> bool {
         let shared = &*self.0.0;
         let state = &mut *shared.lock();
         let updated = state.transport.update_keys(shared.clock.now());
+        // An exchange can fail at once.
+        shared.process_events(state);
         state.wake_driver();
         updated
     }

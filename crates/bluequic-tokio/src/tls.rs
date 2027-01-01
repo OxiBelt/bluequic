@@ -24,6 +24,13 @@
 //! of that kind too. Then
 //! [`Connecting::into_early`](crate::Connecting::into_early) gives a connection
 //! that sends at once.
+//!
+//! # Extended Key Update
+//!
+//! With the feature `extended-key-update`, set `extended_key_update` in the
+//! browntls configurations of both sides. `Connection::keys_updated` then tells
+//! when the keys of a connection changed. A side that sets it has no part in
+//! resumption and 0-RTT, whatever the other one does.
 
 pub mod revocation;
 
