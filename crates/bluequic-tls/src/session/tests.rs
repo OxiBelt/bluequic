@@ -17,6 +17,7 @@ mod connection;
 mod extended;
 mod protected;
 mod revocation;
+mod versions;
 
 const PROTOCOL_VIOLATION: TransportErrorCode = TransportErrorCode::PROTOCOL_VIOLATION;
 

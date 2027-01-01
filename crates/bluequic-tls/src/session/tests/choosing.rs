@@ -367,6 +367,8 @@ fn a_server_can_wait_for_its_parameters() {
         s.read(&[(EncryptionLevel::Initial, start.to_vec())])
             .unwrap();
         assert_eq!(s.session.undecided_client_parameters(), None);
+        let too_early = s.session.set_version(Version::V2);
+        assert!(matches!(too_early, Err(CryptoError::Other(_))));
         assert_undecided(&mut s);
         s.read(&[(EncryptionLevel::Initial, vec![*last])]).unwrap();
         let offered = s.session.undecided_client_parameters().unwrap();
@@ -374,14 +376,23 @@ fn a_server_can_wait_for_its_parameters() {
         assert_eq!(offered.initial_max_data, CLIENT_MAX_DATA);
         assert_undecided(&mut s);
 
-        assert_eq!(s.session.set_version(Version::V1), Ok(()));
-        let result = s.session.set_version(Version::V2);
-        assert_eq!(result, Err(CryptoError::UnsupportedVersion(Version::V2)));
+        let unknown = Version(0xff00_001d);
+        let result = s.session.set_version(unknown);
+        assert_eq!(result, Err(CryptoError::UnsupportedVersion(unknown)));
+        // The last one counts.
+        for version in [Version::V1, Version::V2, Version::V1] {
+            assert_eq!(s.session.set_version(version), Ok(()));
+        }
         s.session
             .set_transport_parameters(params(SERVER_MAX_DATA))
             .unwrap();
         assert_eq!(s.session.undecided_client_parameters(), None);
         run(&mut c, &mut s).unwrap();
+        for session in [&mut c.session, &mut s.session] {
+            assert_eq!(session.set_version(Version::V1), Ok(()));
+            let too_late = session.set_version(Version::V2);
+            assert!(matches!(too_late, Err(CryptoError::Other(_))));
+        }
         assert!(!c.session.is_handshaking() && !s.session.is_handshaking());
         assert_eq!(peer_max_data(&c, Side::Server), Some(SERVER_MAX_DATA));
         let again = s.session.set_transport_parameters(params(1));
@@ -390,6 +401,33 @@ fn a_server_can_wait_for_its_parameters() {
     let (client_config, server_config) = configs();
     check(&client_config, &server_config);
     check(&client_config, &fixed(server_config));
+}
+
+/// The version waits with the transport parameters for the configuration.
+#[test]
+fn a_late_choice_keeps_the_version() {
+    let (client_config, config) = configs();
+    let gate = Gate::default();
+    let (mut c, mut s) = (
+        client(&client_config),
+        open_server(&gate.chooser(Ok(config))),
+    );
+    s.read(&c.take_output().0).unwrap();
+    s.session.set_version(Version::V2).unwrap();
+    let params = params(SERVER_MAX_DATA);
+    s.session.set_transport_parameters(params).unwrap();
+    assert_eq!(poll(&mut s), Ok(false));
+    assert!(s.session.set_version(Version::V1).is_err());
+    gate.open();
+    assert_eq!(poll(&mut s), Ok(true));
+    c.session.set_version(Version::V2).unwrap();
+    run(&mut c, &mut s).unwrap();
+    for session in [&c.session, &s.session] {
+        assert!(!session.is_handshaking());
+        let tls = session.tls().unwrap();
+        assert_eq!(tls.original_version(), quic::Version::V1);
+        assert_eq!(tls.version(), quic::Version::V2);
+    }
 }
 
 /// Without a decision to make, the parameters may come first.

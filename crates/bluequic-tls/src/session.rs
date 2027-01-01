@@ -340,8 +340,16 @@ impl Session for TlsSession {
     }
 
     fn set_version(&mut self, version: Version) -> Result<(), CryptoError> {
-        // browntls has a single version, so this is the one in use.
-        quic_version(version).map(|_| ())
+        let version = quic_version(version)?;
+        let too_late = || CryptoError::Other("not the time to change the version".into());
+        match &mut self.tls {
+            Tls::Undecided(undecided) => {
+                undecided.set_version(version);
+                Ok(())
+            }
+            Tls::Running(conn) => conn.set_version(version).map_err(|_| too_late()),
+            Tls::Reading(_) | Tls::Choosing(_) | Tls::Over => Err(too_late()),
+        }
     }
 
     fn set_transport_parameters(&mut self, encoded: Vec<u8>) -> Result<(), TransportError> {

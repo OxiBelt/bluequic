@@ -26,6 +26,7 @@ pub(crate) enum Source {
 pub(super) struct Reading {
     acceptor: Acceptor,
     source: Source,
+    version: Version,
     /// `None` if they depend on the ClientHello.
     params: Option<Vec<u8>>,
 }
@@ -34,9 +35,14 @@ pub(super) struct Reading {
 pub(super) struct Undecided {
     accepted: Accepted,
     source: Source,
+    version: Version,
 }
 
 impl Undecided {
+    pub(super) fn set_version(&mut self, version: Version) {
+        self.version = version;
+    }
+
     pub(super) fn client_parameters(&self) -> &[u8] {
         self.accepted.quic_transport_parameters()
     }
@@ -46,6 +52,13 @@ impl Undecided {
 pub(super) struct Choosing {
     accepted: Accepted,
     choice: PendingChoice,
+    terms: Terms,
+}
+
+/// What QUIC decided for a server.
+struct Terms {
+    /// The version to go on in.
+    version: Version,
     params: Vec<u8>,
 }
 
@@ -61,16 +74,18 @@ pub(super) fn zero_rtt_terms(params: &[u8]) -> Option<(Vec<u8>, TransportParamet
 fn configure(
     mut accepted: Accepted,
     config: &ServerConfig,
-    params: Vec<u8>,
+    terms: Terms,
 ) -> Result<ServerConnection, (Error, Option<AlertDescription>)> {
+    let Terms { version, params } = terms;
+    let config = config.tls().clone();
     let Some((stored, limits)) = zero_rtt_terms(&params) else {
         accepted.reject_early_data();
-        return accepted.into_connection(config.tls().clone(), params);
+        return accepted.into_connection_with_version(config, version, params);
     };
     accepted.set_zero_rtt_check(move |attempt| {
         early_data::permitted(&limits, attempt.resumption_data())
     });
-    let mut conn = accepted.into_connection(config.tls().clone(), params)?;
+    let mut conn = accepted.into_connection_with_version(config, version, params)?;
     // In time, as tickets follow the client's Finished.
     conn.set_resumption_data(&stored);
     Ok(conn)
@@ -87,6 +102,7 @@ impl TlsSession {
         Self::new(Tls::Reading(Box::new(Reading {
             acceptor: Acceptor::new(version),
             source,
+            version,
             params,
         })))
     }
@@ -123,9 +139,9 @@ impl TlsSession {
             return Ok(false);
         };
         let Choosing {
-            accepted, params, ..
+            accepted, terms, ..
         } = *choosing;
-        self.go_on(accepted, choice, params).map(|()| true)
+        self.go_on(accepted, choice, terms).map(|()| true)
     }
 
     /// Reads data while there is no configuration.
@@ -155,11 +171,20 @@ impl TlsSession {
                 return Err(self.fail(error, Some(source)));
             }
         };
-        let Reading { source, params, .. } = *reading;
+        let Reading {
+            source,
+            version,
+            params,
+            ..
+        } = *reading;
         match params {
-            Some(params) => self.configure(accepted, source, params),
+            Some(params) => self.configure(accepted, source, Terms { version, params }),
             None => {
-                self.tls = Tls::Undecided(Box::new(Undecided { accepted, source }));
+                self.tls = Tls::Undecided(Box::new(Undecided {
+                    accepted,
+                    source,
+                    version,
+                }));
                 Ok(())
             }
         }
@@ -174,8 +199,12 @@ impl TlsSession {
                 Ok(())
             }
             Tls::Undecided(undecided) => {
-                let Undecided { accepted, source } = *undecided;
-                self.configure(accepted, source, params)
+                let Undecided {
+                    accepted,
+                    source,
+                    version,
+                } = *undecided;
+                self.configure(accepted, source, Terms { version, params })
             }
             tls @ (Tls::Choosing(_) | Tls::Running(_) | Tls::Over) => {
                 self.tls = tls;
@@ -192,19 +221,19 @@ impl TlsSession {
         &mut self,
         accepted: Accepted,
         source: Source,
-        params: Vec<u8>,
+        terms: Terms,
     ) -> Result<(), TransportError> {
         let choose = match source {
-            Source::Fixed(config) => return self.go_on(accepted, Ok(config), params),
+            Source::Fixed(config) => return self.go_on(accepted, Ok(config), terms),
             Source::Choice(choose) => choose,
         };
         match choose(accepted.client_hello()) {
-            Answer::Now(choice) => self.go_on(accepted, choice, params),
+            Answer::Now(choice) => self.go_on(accepted, choice, terms),
             Answer::Later(choice) => {
                 self.tls = Tls::Choosing(Box::new(Choosing {
                     accepted,
                     choice,
-                    params,
+                    terms,
                 }));
                 Ok(())
             }
@@ -216,7 +245,7 @@ impl TlsSession {
         &mut self,
         accepted: Accepted,
         choice: Choice,
-        params: Vec<u8>,
+        terms: Terms,
     ) -> Result<(), TransportError> {
         let config = match choice {
             Ok(config) => config,
@@ -226,7 +255,7 @@ impl TlsSession {
                 return Err(self.fail(TransportError::new(code, "TLS alert"), None));
             }
         };
-        match configure(accepted, &config, params) {
+        match configure(accepted, &config, terms) {
             Ok(conn) => {
                 self.tls = Tls::Running(conn.into());
                 self.after_input(Ok(()))

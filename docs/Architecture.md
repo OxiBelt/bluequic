@@ -466,8 +466,8 @@ contradiction.
 |---|---|
 | Crate layout, features, `crypto` traits, `testing` session | Implemented |
 | Packets, frames, transport parameters | Codecs implemented |
-| QUIC version 2 (RFC 9369) | Implemented in `bluequic-core`; `bluequic-tls` has version 1 only, as browntls has no keys for version 2 |
-| Version negotiation (RFC 9368) | Implemented in `bluequic-core`, compatible and incompatible; tested on a simulated network. `bluequic-tls` can keep a server's transport parameters open until the version is decided, but has only one version to choose. |
+| QUIC version 2 (RFC 9369) | Implemented; off by default. `bluequic-tls` binds TLS tickets to the version that the server chose (§5). |
+| Version negotiation (RFC 9368) | Implemented, compatible and incompatible; tested with browntls sessions, also with Encrypted Client Hello, and on a simulated network |
 | Greasing the QUIC bit (RFC 9287) | Implemented |
 | Streams, flow control, connection IDs | Implemented |
 | Datagrams (RFC 9221) | Implemented in `bluequic-core` and `bluequic-tokio`; tested on a simulated network, and by hand against quinn 0.11 over loopback |
