@@ -10,6 +10,7 @@ use crate::frame::{Frame, NewConnectionId, PathFrame, SentFrame};
 
 mod extensions;
 mod mtu;
+mod outages;
 
 /// The address of the client's second and third socket.
 const SECOND: &str = "203.0.113.7:40000";
@@ -772,9 +773,8 @@ fn a_silent_path_repeats_no_token() {
     let tokens = |network: &mut Network| {
         let server = network.server.conn();
         let count = |path: &mut Connection| {
-            let frames = path.recovery.frames_in_flight();
             let is_token = |frame: &&SentFrame| matches!(frame, SentFrame::NewToken);
-            frames.iter().filter(is_token).count()
+            path.recovery.frames_from(0).filter(is_token).count()
         };
         [0, 1].map(|id| server.with_path(id, count).unwrap())
     };

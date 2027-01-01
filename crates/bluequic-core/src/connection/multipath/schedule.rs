@@ -5,6 +5,8 @@ use core::time::Duration;
 
 use super::super::{Connection, LaneView, PathStatus};
 use crate::datagram::{SocketId, Transmit};
+use crate::frame::SentFrame;
+use crate::recovery::Space;
 use crate::time::Instant;
 
 impl Connection {
@@ -68,8 +70,33 @@ impl Connection {
         }
     }
 
+    /// Sends what is in flight on paths that seem broken on another one too, as
+    /// soon as one works (RFC 10069 §5.7). Each packet counts once.
+    pub(in crate::connection) fn hand_over(&mut self) {
+        if self.multipath.is_none() || self.is_closed() {
+            return;
+        }
+        // A path that cannot send has no probe timeout either.
+        let is_silent = |view: &LaneView<'_>| {
+            (view.recovery.pto_count() > 0 || self.is_view_blocked(view))
+                && view.recovery.can_share()
+        };
+        let silent = self.open_views().filter(is_silent);
+        let silent: Vec<_> = silent.map(|view| view.control.id).collect();
+        for id in silent {
+            self.with_path(id, |path| {
+                if path.has_better_path() {
+                    let mut frames = path.recovery.share();
+                    // As for a probe, no second token.
+                    frames.retain(|frame| !matches!(frame, SentFrame::NewToken));
+                    path.on_lost_frames(Space::Data, &frames);
+                }
+            });
+        }
+    }
+
     /// Whether another path than the current one can take over its data.
-    pub(in crate::connection) fn has_better_path(&self) -> bool {
+    fn has_better_path(&self) -> bool {
         let id = self.control.id;
         let mut others = self.open_views().filter(|view| view.control.id != id);
         others.any(|view| self.reluctance(&view) < 2)

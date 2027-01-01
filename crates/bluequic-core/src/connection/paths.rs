@@ -330,6 +330,7 @@ impl Connection {
             return false;
         }
         let has_moved = self.with_path(id.0, |path| path.change_local_address(now, socket));
+        self.hand_over();
         self.update_reset_tokens();
         has_moved.unwrap_or(false)
     }

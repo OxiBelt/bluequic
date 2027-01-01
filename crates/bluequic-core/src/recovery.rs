@@ -241,6 +241,8 @@ pub(crate) struct Recovery {
     /// How many probe packets each space may send despite the congestion
     /// window.
     probes: [u8; 3],
+    /// Another path took over what the 1-RTT packets below this number carry.
+    shared_below: u64,
 }
 
 impl Recovery {
@@ -674,12 +676,24 @@ impl Recovery {
         self.pto_count
     }
 
-    /// What all packets in flight carry, to send it on another path (RFC 10069
-    /// §5.7). The packets are not lost yet, so that late acknowledgments still
-    /// count.
-    pub(crate) fn frames_in_flight(&self) -> Vec<SentFrame> {
-        let packets = self.spaces[Space::Data as usize].packets.values();
-        packets.flat_map(|packet| packet.frames.clone()).collect()
+    /// Whether [`Self::share`] would return anything.
+    pub(crate) fn can_share(&self) -> bool {
+        self.frames_from(self.shared_below).next().is_some()
+    }
+
+    /// What the packets in flight carry, to send it on another path (RFC 10069
+    /// §5.7), except for those that an earlier call returned. The packets are
+    /// not lost yet, so that late acknowledgments still count.
+    pub(crate) fn share(&mut self) -> Vec<SentFrame> {
+        let frames = self.frames_from(self.shared_below).cloned().collect();
+        self.shared_below = self.next_number(Space::Data);
+        frames
+    }
+
+    /// What the 1-RTT packets in flight carry, from this number on.
+    pub(crate) fn frames_from(&self, number: u64) -> impl Iterator<Item = &SentFrame> {
+        let packets = self.spaces[Space::Data as usize].packets.range(number..);
+        packets.flat_map(|(_, packet)| &packet.frames)
     }
 
     /// Declares all 1-RTT packets lost, because nothing is sent on the path any
