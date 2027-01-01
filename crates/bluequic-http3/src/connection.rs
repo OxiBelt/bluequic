@@ -288,13 +288,14 @@ impl Connection {
         if let Some(stream) = self.streams.get_mut(&id)
             && let Some(send) = &mut stream.send
         {
-            if send.on_writable(quic, id) {
-                self.events.push_back(Event::Writable { id });
+            match send.on_writable(quic, id) {
+                Ok(true) => self.events.push_back(Event::Writable { id }),
+                Ok(false) => {}
+                // The peer stopped it. The event for that is on its way, and
+                // needs the stream.
+                Err(_) => return,
             }
-            if send.is_done() {
-                stream.send = None;
-                self.forget_if_done(id);
-            }
+            self.forget_if_sent(id);
         }
     }
 
@@ -596,7 +597,8 @@ impl Connection {
         data: &[u8],
     ) -> Result<usize, SendError> {
         let result = self.sender(id)?.send_data(quic, id, data);
-        self.after_send(id, result)
+        self.forget_if_sent(id);
+        result
     }
 
     /// Sends the trailer section, after all content. Then
@@ -615,17 +617,11 @@ impl Connection {
         self.send_section(quic, id, no_pseudo(), trailers)
     }
 
-    /// Ends the message after what was sent.
+    /// Ends the message after what was sent. The end needs no further call,
+    /// even if flow control holds it up now.
     pub fn finish(&mut self, quic: &mut dyn Transport, id: StreamId) -> Result<(), SendError> {
-        let send = self.sender(id)?;
-        let result = send.finish(quic, id);
-        let result = self.after_send(id, result);
-        if let Some(stream) = self.streams.get_mut(&id)
-            && stream.send.as_ref().is_some_and(Send::is_done)
-        {
-            stream.send = None;
-            self.forget_if_done(id);
-        }
+        let result = self.sender(id)?.finish(quic, id);
+        self.forget_if_sent(id);
         result
     }
 
@@ -638,19 +634,15 @@ impl Connection {
         stream.send.as_mut().ok_or(SendError::Closed)
     }
 
-    /// Notes that the transport takes nothing more for a stream.
-    fn after_send<T>(
-        &mut self,
-        id: StreamId,
-        result: Result<T, SendError>,
-    ) -> Result<T, SendError> {
-        if matches!(result, Err(SendError::Stopped(_) | SendError::Closed))
-            && let Some(stream) = self.streams.get_mut(&id)
+    /// Forgets the sending part of a stream if the transport takes nothing more
+    /// for it.
+    fn forget_if_sent(&mut self, id: StreamId) {
+        if let Some(stream) = self.streams.get_mut(&id)
+            && stream.send.as_ref().is_some_and(Send::is_done)
         {
             stream.send = None;
             self.forget_if_done(id);
         }
-        result
     }
 
     /// Whether the peer accepts a section of this size.
@@ -680,7 +672,8 @@ impl Connection {
     ) -> Result<(), SendError> {
         let section = self.encode_section(quic, id, pseudo, fields);
         let result = self.sender(id)?.send_frame(quic, id, ty::HEADERS, &section);
-        self.after_send(id, result)
+        self.forget_if_sent(id);
+        result
     }
 
     fn encode_section<'a>(

@@ -137,6 +137,17 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Whether an identifier is neither of a setting that this crate knows nor
+    /// a forbidden one.
+    pub(crate) fn is_extension(id: VarInt) -> bool {
+        const KNOWN: [u32; 3] = [
+            MAX_FIELD_SECTION_SIZE,
+            QPACK_MAX_TABLE_CAPACITY,
+            QPACK_BLOCKED_STREAMS,
+        ];
+        !is_from_http2(id) && !KNOWN.map(VarInt::from_u32).contains(&id)
+    }
+
     /// The value of a setting that this crate does not know.
     pub fn other(&self, id: VarInt) -> Option<VarInt> {
         let mut others = self.others.iter();

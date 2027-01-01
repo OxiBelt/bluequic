@@ -264,6 +264,21 @@ fn a_client_that_shuts_down_takes_no_more_pushes() {
     assert!(pair.server.send_push(known, 200).is_ok());
 }
 
+/// Even if the GOAWAY frame excludes no ID that would be used.
+#[test]
+fn nothing_is_promised_after_a_goaway() {
+    let (mut pair, id) = pair_with_request(9);
+    let client = &mut pair.client;
+    client.http.announce_shutdown(&mut client.quic);
+    // The same limit again is no news.
+    client.quic.write(stream(2), &[0x0d, 1, 9]).unwrap();
+    pair.run();
+    let events = pair.server.events();
+    assert!(matches!(events[..], [Event::GoAway { .. }]));
+    let promised = pair.server.promise(id, &get("/"));
+    assert_eq!(promised, Err(SendError::GoingAway));
+}
+
 #[test]
 fn a_client_changes_the_priority_of_a_push() {
     let (mut pair, id) = pair_with_request(0);
@@ -446,6 +461,118 @@ fn promises_at_the_wrong_place_end_the_connection() {
     raw.peer.receive(id).unwrap();
     assert_eq!(raw.peer.receive(id), Err(ReceiveError::Closed));
     assert_eq!(raw.peer.error(), Some(ErrorCode::FRAME_UNEXPECTED));
+}
+
+/// A reader of a push stream learns that the promise came to nothing.
+#[test]
+fn an_unsafe_promise_ends_a_stream_that_is_there() {
+    let (mut raw, id, _) = raw_client(Some(3));
+    let push_stream = raw.open(Dir::Uni, &[0x01, 0]);
+    assert_eq!(raw.peer.receive(push_stream), Err(ReceiveError::Blocked));
+    raw.peer.events();
+    raw.write(id, &promise(0, "POST", "/"));
+    raw.peer.events();
+    assert_eq!(raw.peer.receive(id), Err(ReceiveError::Blocked));
+    let events = [
+        Event::PushCancelled { push_id: push(0) },
+        Event::Readable { id: push_stream },
+    ];
+    assert_eq!(raw.peer.events(), events);
+    assert_eq!(raw.peer.receive(push_stream), Err(ReceiveError::Closed));
+}
+
+/// A push that never gets a stream does not keep later ones in memory.
+#[test]
+fn cancelled_pushes_are_forgotten() {
+    let (mut raw, id, control) = raw_client(Some(9));
+    // By the server, and by the client.
+    raw.write(control, &[0x03, 1, 0]);
+    raw.write(id, &promise(1, "GET", "/"));
+    raw.peer.receive(id).unwrap();
+    raw.peer.cancel_push(push(1));
+    for push_id in 2..5 {
+        raw.write(id, &promise(push_id, "GET", "/"));
+        raw.peer.receive(id).unwrap();
+        let stream = raw.open(Dir::Uni, &[0x01, push_id]);
+        raw.write(stream, &headers(&[(":status", "200")]));
+        raw.finish(stream);
+        raw.peer.receive_all(stream);
+    }
+    let pushes = alloc::format!("{:?}", raw.peer.http.pushes);
+    assert!(pushes.contains("known: {}"), "{pushes}");
+    // Their streams may still come, once each.
+    raw.peer.events();
+    for push_id in [1, 0] {
+        let stream = raw.open(Dir::Uni, &[0x01, push_id]);
+        let code = ErrorCode::REQUEST_CANCELLED.into();
+        assert_eq!(raw.peer.quic.stopped[&stream], code);
+        assert_eq!(raw.peer.events(), []);
+    }
+    raw.open(Dir::Uni, &[0x01, 1]);
+    assert_eq!(raw.peer.error(), Some(ErrorCode::ID_ERROR));
+}
+
+/// Once the promise is there, only a HEAD request excuses missing content.
+#[test]
+fn a_pushed_response_has_the_content_it_announces() {
+    for (method, promise_first, is_valid) in [
+        ("GET", true, false),
+        ("GET", false, false),
+        ("HEAD", true, true),
+        ("HEAD", false, true),
+    ] {
+        let (mut raw, id, _) = raw_client(Some(0));
+        let response = headers(&[(":status", "200"), ("content-length", "5")]);
+        if promise_first {
+            raw.write(id, &promise(0, method, "/"));
+            raw.peer.receive(id).unwrap();
+        }
+        let stream = raw.open(Dir::Uni, &[&[0x01, 0], &response[..]].concat());
+        raw.peer.receive(stream).unwrap();
+        if !promise_first {
+            raw.write(id, &promise(0, method, "/"));
+            raw.peer.receive(id).unwrap();
+        }
+        raw.finish(stream);
+        assert_eq!(raw.peer.receive(stream).is_ok(), is_valid);
+    }
+}
+
+/// Nor does the response to HEAD have content, whenever the promise comes.
+#[test]
+fn a_pushed_response_to_head_has_no_content() {
+    const DATA: &[u8] = &[0, 3, 1, 2, 3];
+    for promise_at in 0..3 {
+        let (mut raw, id, _) = raw_client(Some(0));
+        let stream = raw.open(Dir::Uni, &[0x01, 0]);
+        let response = headers(&[(":status", "200"), ("content-length", "3")]);
+        for (at, part) in [&response, DATA, &[]].into_iter().enumerate() {
+            if at == promise_at {
+                raw.write(id, &promise(0, "HEAD", "/"));
+                raw.peer.receive(id).unwrap();
+            }
+            raw.write(stream, part);
+            if at == 0 {
+                raw.peer.receive(stream).unwrap();
+            }
+            if at == 1 && promise_at == 2 {
+                assert!(raw.peer.receive(stream).is_ok());
+            }
+        }
+        raw.finish(stream);
+        let result = raw.peer.receive(stream);
+        assert!(matches!(result, Err(ReceiveError::Malformed(_))));
+    }
+}
+
+/// An ID is used up by its stream, also if the push is cancelled then.
+#[test]
+fn a_cancelled_push_stream_cannot_come_again() {
+    let (mut raw, _, _) = raw_client(Some(3));
+    raw.open(Dir::Uni, &[0x01, 0]);
+    raw.peer.cancel_push(push(0));
+    raw.open(Dir::Uni, &[0x01, 0]);
+    assert_eq!(raw.peer.error(), Some(ErrorCode::ID_ERROR));
 }
 
 /// Ignored promises do not use up the stack.

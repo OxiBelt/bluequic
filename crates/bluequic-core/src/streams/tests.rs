@@ -229,6 +229,32 @@ fn a_reset_reaches_the_reader_and_frees_the_window() {
     assert!(client.send.is_empty() && server.recv.is_empty());
 }
 
+/// A reader that takes no data for now learns of a reset all the same.
+#[test]
+fn an_empty_read_waits_for_a_reset() {
+    let (mut client, mut server) = pair();
+    let id = client.open(Dir::Uni).unwrap();
+    client.write(id, b"data").unwrap();
+    flush(&mut client, &mut server);
+    events(&mut server);
+    assert_eq!(server.read(id, &mut [0]), Ok(1));
+    assert_eq!(server.read(id, &mut []), Ok(0));
+    // More data is no reason to wake it.
+    client.write(id, b"mor").unwrap();
+    flush(&mut client, &mut server);
+    assert_eq!(events(&mut server), []);
+    // Nor does data that another read waits for end the wait.
+    while server.read(id, &mut [0]).is_ok() {}
+    assert_eq!(server.read(id, &mut []), Ok(0));
+    client.write(id, b"e").unwrap();
+    flush(&mut client, &mut server);
+    assert_eq!(events(&mut server), [StreamEvent::Readable { id }]);
+    client.reset(id, CODE).unwrap();
+    flush(&mut client, &mut server);
+    assert_eq!(events(&mut server), [StreamEvent::Readable { id }]);
+    assert_eq!(server.read(id, &mut []), Err(ReadError::Reset(CODE)));
+}
+
 #[test]
 fn a_reset_after_all_data_does_not_take_it_away() {
     let (_, mut server) = pair();

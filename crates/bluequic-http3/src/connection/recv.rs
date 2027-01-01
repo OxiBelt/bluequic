@@ -22,9 +22,11 @@ pub(super) enum Role {
     /// The response to a CONNECT request. If it is successful, a tunnel
     /// follows.
     ConnectResponse,
-    /// The response of a push. Its request may be unknown, and may be a HEAD
-    /// request.
-    Push,
+    /// The response of a push. Whether it answers a HEAD request is unknown
+    /// before the promise arrives.
+    Push {
+        is_head: Option<bool>,
+    },
 }
 
 /// What arrived.
@@ -212,7 +214,7 @@ impl Recv {
                     is_promise: false,
                 }
             }
-            ty::PUSH_PROMISE if !matches!(self.role, Role::Request | Role::Push) => {
+            ty::PUSH_PROMISE if !matches!(self.role, Role::Request | Role::Push { .. }) => {
                 if self.phase == Phase::Tunnel {
                     return Err(unexpected("PUSH_PROMISE frame in a tunnel"));
                 }
@@ -275,7 +277,8 @@ impl Recv {
         match decoded.map_err(Failure::Connection)? {
             Decoded::Done => self.state = State::Header,
             Decoded::Blocked => {
-                // A reset makes the section useless.
+                // A reset makes the section useless. The transport reports one
+                // that comes later, because of the empty buffer.
                 return Err(match quic.read(id, &mut []) {
                     Err(ReadError::Reset(code)) => Failure::Reset(code),
                     _ => Failure::Blocked,
@@ -314,7 +317,10 @@ impl Recv {
                             self.phase = Phase::Tunnel;
                             None
                         }
-                        Role::HeadResponse => Some(0),
+                        Role::HeadResponse
+                        | Role::Push {
+                            is_head: Some(true),
+                        } => Some(0),
                         _ if matches!(response.status, 204 | 304) => Some(0),
                         _ => content_length(&response.fields)?,
                     };
@@ -330,11 +336,36 @@ impl Recv {
         }))
     }
 
+    /// Notes the request of a push.
+    pub(super) fn on_promise(&mut self, request: &Request) {
+        if let Role::Push { is_head } = &mut self.role {
+            *is_head = Some(request.method == "HEAD");
+            if request.method == "HEAD" && self.phase != Phase::Start {
+                self.expected = Some(0);
+            }
+        }
+    }
+
+    fn may_be_head(&self) -> bool {
+        matches!(self.role, Role::Push { is_head } if is_head != Some(false))
+    }
+
     fn check_length(&self) -> Result<(), Failure> {
         match self.expected {
+            // It came before the promise.
+            _ if self.has_content
+                && matches!(
+                    self.role,
+                    Role::Push {
+                        is_head: Some(true)
+                    }
+                ) =>
+            {
+                Err(malformed("content in the response to HEAD"))
+            }
             None | Some(0) => Ok(()),
-            // It answers a HEAD request.
-            Some(_) if self.role == Role::Push && !self.has_content => Ok(()),
+            // It answers a HEAD request, or may do so.
+            Some(_) if self.may_be_head() && !self.has_content => Ok(()),
             Some(_) => Err(malformed("less content than announced")),
         }
     }

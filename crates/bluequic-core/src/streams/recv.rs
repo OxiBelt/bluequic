@@ -48,6 +48,8 @@ pub(super) struct Recv {
     pub(super) max_data_pending: bool,
     /// Whether the application waits for an event.
     waiting: bool,
+    /// Whether it wants to know of a reset although it does not read.
+    waiting_for_reset: bool,
 }
 
 impl Recv {
@@ -64,6 +66,7 @@ impl Recv {
             stop_pending: false,
             max_data_pending: false,
             waiting: true,
+            waiting_for_reset: false,
         }
     }
 
@@ -173,11 +176,12 @@ impl Recv {
     }
 
     /// Reads data in order. `Ok(0)` for a buffer with room is the end of the
-    /// stream.
+    /// stream. Without room, it asks for an event if a reset takes effect.
     pub(super) fn read(&mut self, out: &mut [u8]) -> Result<usize, ReadError> {
         if let Some(error_code) = self.effective_reset() {
             return Err(ReadError::Reset(error_code));
         }
+        self.waiting_for_reset = out.is_empty();
         let len = self.data.read(out);
         if len > 0 {
             // A quarter of the window at a time, to keep the frames few.
@@ -239,6 +243,14 @@ impl Recv {
             && (self.effective_reset().is_some()
                 || self.data.readable() > 0
                 || self.final_size == Some(self.data.offset()));
-        ready && core::mem::take(&mut self.waiting)
+        let is_reset = self.effective_reset().is_some();
+        let is_awaited = self.waiting || (is_reset && self.waiting_for_reset);
+        if ready && is_awaited {
+            self.waiting = false;
+            // Data does not answer a wait for a reset.
+            self.waiting_for_reset &= !is_reset;
+            return true;
+        }
+        false
     }
 }

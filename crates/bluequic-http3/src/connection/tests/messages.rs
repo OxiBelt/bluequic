@@ -434,6 +434,30 @@ fn a_stopped_stream_takes_nothing_more() {
 }
 
 /// Content that the transport takes in small pieces arrives whole.
+/// The transport may report both before the application looks.
+#[test]
+fn a_blocked_sender_learns_that_the_stream_was_stopped() {
+    let mut pair = Pair::default();
+    let id = pair.client.send_request(&get("/"));
+    pair.client.finish(id);
+    pair.run();
+    pair.server.receive_all(id);
+    pair.server.quic.sending.get_mut(&id).unwrap().credit = 100;
+    pair.server.send_response(id, 200);
+    let server = &mut pair.server;
+    let quic = &mut server.quic;
+    while server.http.send_data(quic, id, &[0; 200]).is_ok() {}
+    server.events();
+    let code = ErrorCode::REQUEST_CANCELLED;
+    pair.client.http.stop(&mut pair.client.quic, id, code);
+    pair.server.quic.add_credit(id, 1);
+    quic::deliver_stops(&mut pair.client.quic, &mut pair.server.quic);
+    assert_eq!(pair.server.quic.events.len(), 2);
+    pair.run();
+    assert_eq!(pair.server.events(), [Event::Stopped { id, code }]);
+    assert!(pair.server.http.is_idle());
+}
+
 #[test]
 fn blocked_content_goes_on() {
     let mut pair = Pair::default();
@@ -469,6 +493,26 @@ fn blocked_content_goes_on() {
     received.extend(pair.server.receive_all(id).1);
     assert!(received == content);
     assert_eq!(pair.server.receive(id), Err(ReceiveError::Closed));
+}
+
+/// The end that waits for flow control survives further calls.
+#[test]
+fn a_finished_message_is_sent_whatever_comes_later() {
+    let mut pair = Pair::default();
+    pair.client.quic.initial_credit = 0;
+    let id = pair.client.send_request(&get("/"));
+    assert_eq!(pair.client.send_data(id, b"x"), Err(SendError::Blocked));
+    pair.client.finish(id);
+    let client = &mut pair.client;
+    let again = client.http.finish(&mut client.quic, id);
+    assert_eq!(again, Err(SendError::Closed));
+    assert_eq!(client.send_data(id, b"x"), Err(SendError::Closed));
+    pair.client.quic.add_credit(id, 1000);
+    pair.run();
+    let expected = [Received::Request(get("/")), Received::End];
+    assert_eq!(pair.server.receive_all(id).0, expected);
+    // There is nothing to write any more.
+    assert_eq!(pair.client.events(), [Event::Finished { id }]);
 }
 
 #[test]

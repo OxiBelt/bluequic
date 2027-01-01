@@ -38,7 +38,8 @@ pub enum StreamEvent {
         dir: Dir,
     },
     /// A stream whose last read was [`ReadError::Blocked`], or that was never
-    /// read, has data, its end or a reset.
+    /// read, has data, its end or a reset. Or a stream whose last read had an
+    /// empty buffer has a reset.
     Readable {
         /// The stream.
         id: StreamId,

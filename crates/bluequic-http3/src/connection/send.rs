@@ -34,7 +34,7 @@ pub(super) struct Send {
     /// The stream is or becomes a tunnel, which has no trailers (RFC 9114
     /// §4.4).
     is_connect: bool,
-    /// The transport knows the end.
+    /// The transport knows the end, or takes nothing more.
     is_done: bool,
 }
 
@@ -44,14 +44,6 @@ const MIN_FRAME: usize = 1024;
 /// The most bytes that the header of a DATA frame takes: one for the type and
 /// up to eight for the length.
 const MAX_HEADER: u64 = 9;
-
-fn send_error(error: WriteError) -> SendError {
-    match error {
-        WriteError::Blocked => SendError::Blocked,
-        WriteError::Stopped(code) => SendError::Stopped(code.into()),
-        WriteError::Closed => SendError::Closed,
-    }
-}
 
 impl Send {
     const fn new(phase: Phase) -> Self {
@@ -95,6 +87,21 @@ impl Send {
     pub(super) fn on_request(&mut self, request: &Request) {
         self.is_connect = request.is_connect();
         self.no_content = request.method == "HEAD";
+    }
+
+    /// Notes an error of the transport.
+    fn fail(&mut self, error: WriteError) -> SendError {
+        match error {
+            WriteError::Blocked => SendError::Blocked,
+            WriteError::Stopped(code) => {
+                self.is_done = true;
+                SendError::Stopped(code.into())
+            }
+            WriteError::Closed => {
+                self.is_done = true;
+                SendError::Closed
+            }
+        }
     }
 
     pub(super) const fn is_connect(&self) -> bool {
@@ -144,7 +151,9 @@ impl Send {
         payload: &[u8],
     ) -> Result<(), SendError> {
         put_frame(self.outbox.bytes(), ty, payload);
-        self.outbox.flush(quic, id).map_err(send_error)
+        self.outbox
+            .flush(quic, id)
+            .map_err(|error| self.fail(error))
     }
 
     pub(super) fn send_data(
@@ -154,7 +163,9 @@ impl Send {
         data: &[u8],
     ) -> Result<usize, SendError> {
         self.expect(self.phase == Phase::Content && (!self.no_content || data.is_empty()))?;
-        self.outbox.flush(quic, id).map_err(send_error)?;
+        self.outbox
+            .flush(quic, id)
+            .map_err(|error| self.fail(error))?;
         if data.is_empty() {
             return Ok(0);
         }
@@ -165,7 +176,7 @@ impl Send {
         // The length of a frame is fixed before its content goes out, so it
         // is what the transport takes now. If that is next to nothing, a small
         // frame waits here, and the transport reports when it can go on.
-        let writable = quic.writable(id).map_err(send_error)?;
+        let writable = quic.writable(id).map_err(|error| self.fail(error))?;
         let room = usize::try_from(writable.saturating_sub(MAX_HEADER)).unwrap_or(usize::MAX);
         let len = data.len().min(room.max(MIN_FRAME));
         let mut header = Vec::new();
@@ -176,7 +187,7 @@ impl Send {
                 match quic.write(id, part) {
                     Ok(written) => *part = &part[written..],
                     Err(WriteError::Blocked) => break,
-                    Err(error) => return Err(send_error(error)),
+                    Err(error) => return Err(self.fail(error)),
                 }
             }
             if !part.is_empty() {
@@ -202,9 +213,11 @@ impl Send {
 
     /// Sends what waits, and the end after it.
     fn go_on(&mut self, quic: &mut dyn Transport, id: StreamId) -> Result<(), SendError> {
-        self.outbox.flush(quic, id).map_err(send_error)?;
+        self.outbox
+            .flush(quic, id)
+            .map_err(|error| self.fail(error))?;
         if self.outbox.is_empty() && self.phase == Phase::Finished && !self.is_done {
-            quic.finish(id).map_err(send_error)?;
+            quic.finish(id).map_err(|error| self.fail(error))?;
             self.is_done = true;
         }
         Ok(())
@@ -212,9 +225,13 @@ impl Send {
 
     /// Goes on after the transport was blocked. Returns whether the
     /// application should do so too.
-    pub(super) fn on_writable(&mut self, quic: &mut dyn Transport, id: StreamId) -> bool {
-        // An error has an event of its own.
-        let _ = self.go_on(quic, id);
-        self.outbox.is_empty() && core::mem::take(&mut self.is_blocked)
+    pub(super) fn on_writable(
+        &mut self,
+        quic: &mut dyn Transport,
+        id: StreamId,
+    ) -> Result<bool, SendError> {
+        self.go_on(quic, id)?;
+        let is_open = self.outbox.is_empty() && self.phase != Phase::Finished;
+        Ok(is_open && core::mem::take(&mut self.is_blocked))
     }
 }

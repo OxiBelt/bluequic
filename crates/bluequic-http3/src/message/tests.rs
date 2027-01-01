@@ -123,6 +123,9 @@ fn malformed_requests_are_refused() {
     let mut lines = without(":authority");
     lines.extend([("host", "a"), ("host", "a")]);
     assert!(request(&lines).is_err());
+    let mut lines = without(":authority");
+    lines.push(("host", "user@example.com"));
+    assert!(request(&lines).is_err());
 }
 
 #[test]
@@ -134,6 +137,21 @@ fn connect_has_an_authority_only() {
     assert!(request(&lines[..1]).is_err());
     for extra in [(":scheme", "https"), (":path", "/")] {
         assert!(request(&[lines[0], lines[1], extra]).is_err());
+    }
+    assert!(request(&[lines[0], lines[1], ("host", "example.com:443")]).is_ok());
+    assert!(request(&[lines[0], lines[1], ("host", "other.example:443")]).is_err());
+    assert!(request(&[lines[0], (":authority", "[::1]:443")]).is_ok());
+    for authority in [
+        "example.com",
+        "example.com:",
+        "example.com:0",
+        "example.com:+1",
+        "example.com:65536",
+        ":443",
+        "[::1]",
+        "user@example.com:443",
+    ] {
+        assert!(request(&[lines[0], (":authority", authority)]).is_err());
     }
 }
 

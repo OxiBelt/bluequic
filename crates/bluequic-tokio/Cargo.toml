@@ -76,6 +76,14 @@ name = "http3"
 required-features = ["http3"]
 
 [[test]]
+name = "http3_partial_resets"
+required-features = ["http3"]
+
+[[test]]
+name = "http3_versions"
+required-features = ["http3"]
+
+[[test]]
 name = "revocation"
 required-features = ["tls"]
 

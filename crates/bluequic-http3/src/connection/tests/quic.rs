@@ -29,6 +29,8 @@ struct Rx {
     is_finished: bool,
     reset: Option<VarInt>,
     is_waiting: bool,
+    /// The last read had an empty buffer.
+    is_waiting_for_reset: bool,
 }
 
 /// The streams of one side.
@@ -165,7 +167,10 @@ pub(crate) fn deliver_stream(from: &mut Quic, to: &mut Quic, id: StreamId, max: 
         }
         rx.is_finished = tx.is_finished && tx.data.is_empty();
         let is_ready = !rx.data.is_empty() || rx.is_finished || rx.reset.is_some();
-        if is_ready && core::mem::take(&mut rx.is_waiting) {
+        let is_awaited = rx.is_waiting || (rx.reset.is_some() && rx.is_waiting_for_reset);
+        if is_ready && is_awaited {
+            rx.is_waiting = false;
+            rx.is_waiting_for_reset &= rx.reset.is_none();
             to.events.push_back(StreamEvent::Readable { id });
         }
     } else {
@@ -245,6 +250,7 @@ impl Transport for Quic {
             self.receiving.remove(&id);
             return Err(ReadError::Reset(code));
         }
+        rx.is_waiting_for_reset = out.is_empty();
         if out.is_empty() {
             return Ok(0);
         }

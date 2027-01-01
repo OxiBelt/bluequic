@@ -304,6 +304,11 @@ impl Shared {
                     wake(&mut stream.writer);
                 }
             }
+            // A GOAWAY can stop a request without a word of the transport.
+            Event::Stopped { id, code } => self.update_stream(state, id, |stream| {
+                stream.outcome.get_or_insert(Err(code));
+                stream.end_sending();
+            }),
             Event::Available => self.available[dir_index(Dir::Bidi)].notify_waiters(),
             Event::GoAway { .. } => {
                 http3.peer_going_away = true;
@@ -325,7 +330,7 @@ impl Shared {
                 self.opened[dir_index(Dir::Uni)].notify_waiters();
             }
             Event::Failed(error) => self.fail_http3(state, error),
-            // The outcome of a stream is known from the transport. A server
+            // That a stream finished is known from the transport. A server
             // learns of the others when it uses what they concern.
             _ => {}
         }

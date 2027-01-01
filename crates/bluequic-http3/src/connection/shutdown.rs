@@ -60,6 +60,9 @@ impl Connection {
         if self.received_goaway.is_some_and(|last| id > last) {
             return error("GOAWAY with a higher ID than before");
         }
+        if self.received_goaway == Some(id) {
+            return Ok(());
+        }
         self.received_goaway = Some(id);
         self.events.push_back(Event::GoAway { id });
         if self.side.is_client() {
@@ -79,6 +82,8 @@ impl Connection {
                 let code = ErrorCode::REQUEST_CANCELLED.into();
                 if stream.send.take().is_some() {
                     let _ = quic.reset(*id, code);
+                    let (id, code) = (*id, ErrorCode::REQUEST_REJECTED);
+                    self.events.push_back(Event::Stopped { id, code });
                 }
                 if stream.recv.take().is_some() {
                     self.decoder.cancel(*id);

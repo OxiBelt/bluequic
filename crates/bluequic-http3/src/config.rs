@@ -30,7 +30,8 @@ pub struct Config {
     /// is 16.
     pub qpack_blocked_streams: u32,
     /// How many bytes of sent fields to keep for compression, if the peer
-    /// permits as many. The default is 4096.
+    /// permits as many. The default is 4096. The time to encode a field grows
+    /// with it.
     ///
     /// Someone who chooses some fields and sees the length of the packets can
     /// guess others in this table (RFC 9204 §7.1). Use zero if a connection
@@ -38,11 +39,17 @@ pub struct Config {
     pub qpack_encoder_capacity: u32,
     /// The highest push ID that a server may use at first, or `None` to permit
     /// no pushes. Only a client uses it. The default is `None`.
+    ///
+    /// The client keeps the request of each promise until its response was
+    /// received, up to [`max_field_section_size`](Self::max_field_section_size)
+    /// each.
     pub max_push_id: Option<PushId>,
     /// The server's settings from the connection that a client resumes with
     /// 0-RTT (RFC 9114 §7.2.4.2). Without 0-RTT it must be `None`.
     pub remembered_settings: Option<Settings>,
-    /// Settings of extensions to send to the peer.
+    /// Settings of extensions to send to the peer. Those that this crate sets
+    /// itself, that RFC 9114 forbids, and all but the first with the same
+    /// identifier are left out, because the peer would close the connection.
     pub extension_settings: Vec<(VarInt, VarInt)>,
     /// A random number, from which a setting and a frame without meaning are
     /// made. They keep peers used to ignoring what they do not know (RFC 9114
@@ -79,11 +86,41 @@ impl Config {
             max_field_section_size: Some(self.max_field_section_size.into()),
             qpack_max_table_capacity: self.qpack_max_table_capacity.into(),
             qpack_blocked_streams: self.qpack_blocked_streams.into(),
-            others: self.extension_settings.clone(),
+            others: Vec::new(),
         };
-        if let Some(n) = self.grease {
-            settings.others.push((reserved(n), n.into()));
+        let grease = self.grease.map(|n| (reserved(n), n.into()));
+        for (id, value) in self.extension_settings.iter().copied().chain(grease) {
+            if Settings::is_extension(id) && settings.other(id).is_none() {
+                settings.others.push((id, value));
+            }
         }
         settings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_that_the_peer_would_refuse_are_left_out() {
+        let setting = |id: u32, value: u32| (id.into(), value.into());
+        let config = Config {
+            extension_settings: [
+                (0x04, 1),
+                (0x06, 1),
+                (0x33, 1),
+                (0x33, 2),
+                // The same as the one without meaning.
+                (0x21, 5),
+            ]
+            .map(|(id, value)| setting(id, value))
+            .into(),
+            grease: Some(0),
+            ..Config::default()
+        };
+        let settings = config.settings();
+        assert_eq!(settings.others, [setting(0x33, 1), setting(0x21, 5)]);
+        assert!(Settings::decode(&settings.encode()).is_ok());
     }
 }

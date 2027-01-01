@@ -53,8 +53,9 @@ pub enum Event {
         /// The stream.
         id: StreamId,
     },
-    /// The peer asked to stop sending on a stream. The stream takes nothing
-    /// more.
+    /// The peer asked to stop sending on a stream, or a GOAWAY frame excluded
+    /// the request, which has the code
+    /// [`ErrorCode::REQUEST_REJECTED`]. The stream takes nothing more.
     Stopped {
         /// The stream.
         id: StreamId,
@@ -70,7 +71,7 @@ pub enum Event {
     /// [`SendError::Blocked`](crate::SendError::Blocked) for one.
     Available,
     /// The peer shuts the connection down (RFC 9114 §5.2). It takes no new
-    /// requests, or no new pushes if this is a server. May come again with a
+    /// requests, or no new pushes if this is a server. Comes again only with a
     /// lower ID.
     GoAway {
         /// The lowest stream ID, or push ID from a client, that the peer does
@@ -100,7 +101,8 @@ pub enum Event {
         id: StreamId,
     },
     /// The peer cancelled a push: a server will not send it, a client does
-    /// not want it.
+    /// not want it. Or the server promised something that must not be pushed,
+    /// after its stream had opened; the stream is gone then.
     PushCancelled {
         /// The push.
         push_id: PushId,
