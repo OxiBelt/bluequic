@@ -40,6 +40,7 @@ impl State {
             remote: canonical(remote),
             local_ip: None,
             ecn: None,
+            waited: None,
             len,
             stride: len,
         }))

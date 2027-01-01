@@ -21,10 +21,16 @@ use crate::clock::Clock;
 use crate::error::ConnectionError;
 use crate::stream::{RecvStream, SendStream};
 
+#[cfg(feature = "ack-frequency")]
+mod ack_frequency;
 mod driver;
 #[cfg(feature = "extended-key-update")]
 mod extended;
+#[cfg(feature = "receive-timestamps")]
+mod receive_timestamps;
 
+#[cfg(feature = "ack-frequency")]
+pub(crate) use driver::TIMER_GRANULARITY;
 pub(crate) use driver::{Answer, ConnectionDriver, Inbox, Report, ReportKind};
 
 /// How many tokens for later connections wait for the application. A server
@@ -49,6 +55,10 @@ pub(crate) struct Shared {
     /// An Extended Key Update is complete.
     #[cfg(feature = "extended-key-update")]
     keys_updated: Notify,
+    /// The transport did something, which may have brought receive
+    /// timestamps.
+    #[cfg(feature = "receive-timestamps")]
+    timestamps: Notify,
     /// The connection ended.
     ended: Notify,
 }
@@ -147,6 +157,8 @@ impl Shared {
             token: Notify::new(),
             #[cfg(feature = "extended-key-update")]
             keys_updated: Notify::new(),
+            #[cfg(feature = "receive-timestamps")]
+            timestamps: Notify::new(),
             ended: Notify::new(),
         })
     }
@@ -173,6 +185,8 @@ impl Shared {
         }
         #[cfg(feature = "extended-key-update")]
         self.keys_updated.notify_waiters();
+        #[cfg(feature = "receive-timestamps")]
+        self.timestamps.notify_waiters();
     }
 
     pub(crate) fn close(&self, code: VarInt, reason: &[u8]) {
@@ -191,6 +205,9 @@ impl Shared {
         while let Some(event) = state.transport.poll() {
             self.on_event(state, event);
         }
+        // There is no event for them. Those who wait look for themselves.
+        #[cfg(feature = "receive-timestamps")]
+        self.timestamps.notify_waiters();
     }
 
     fn on_event(&self, state: &mut State, event: Event) {

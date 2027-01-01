@@ -4,6 +4,7 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use bluequic_core::{EcnCodepoint, Transmit};
 use nix::errno::Errno;
@@ -17,6 +18,7 @@ use rustix::net::sockopt::{
 };
 use tokio::net::UdpSocket;
 
+use super::queue::QueueTimer;
 use super::{DatagramTooLarge, Received, canonical};
 
 /// `UDP_MAX_SEGMENTS` of the first kernels with segmentation offload.
@@ -39,6 +41,7 @@ pub(super) struct State {
     /// an ICMP message says.
     knows_device_limit: bool,
     classes: Classes,
+    queue: QueueTimer,
 }
 
 /// The TOS byte and the traffic class that the application gave the socket.
@@ -101,12 +104,18 @@ impl State {
         let _ = io.take_error();
         // Optional: without it, datagrams arrive one at a time.
         let _ = setsockopt(io, sockopt::UdpGroSegment, &true);
+        // Optional: without it, nobody knows how long datagrams waited. It has
+        // the kernel stamp what every socket of the host receives, so only
+        // those who use it turn it on.
+        #[cfg(feature = "receive-timestamps")]
+        let _ = setsockopt(io, sockopt::ReceiveTimestampns, &true);
         let gso = getsockopt(io, sockopt::UdpGsoSegment).is_ok();
         Ok(Self {
             gso: AtomicBool::new(gso),
             may_fragment: fragment,
             knows_device_limit: !fragment && !reports_icmp,
             classes: Classes::of(io, ipv6),
+            queue: QueueTimer::new(),
         })
     }
 
@@ -174,7 +183,12 @@ impl State {
         let control = control.get_mut(start..start + CONTROL_LEN);
         let mut iov = [IoSliceMut::new(buf)];
         let message =
-            recvmsg::<SockaddrStorage>(io.as_raw_fd(), &mut iov, control, MsgFlags::empty())?;
+            recvmsg::<SockaddrStorage>(io.as_raw_fd(), &mut iov, control, MsgFlags::empty())
+                .inspect_err(|&errno| {
+                    if errno == Errno::EAGAIN {
+                        self.queue.on_empty();
+                    }
+                })?;
         if message.flags.contains(MsgFlags::MSG_TRUNC) {
             return Ok(None);
         }
@@ -186,6 +200,7 @@ impl State {
             remote: canonical(remote),
             local_ip: None,
             ecn: None,
+            waited: None,
             len,
             stride: len,
         };
@@ -209,6 +224,10 @@ impl State {
                 ControlMessageOwned::Ipv6PacketInfo(info) => {
                     let ip = Ipv6Addr::from(info.ipi6_addr.s6_addr);
                     received.local_ip = Some(ip.to_canonical());
+                }
+                ControlMessageOwned::ScmTimestampns(time) => {
+                    let arrived = UNIX_EPOCH.checked_add(Duration::from(time));
+                    received.waited = arrived.and_then(|time| self.queue.waited(time));
                 }
                 ControlMessageOwned::UdpGroSegments(size) => {
                     if let Ok(size @ 1..) = usize::try_from(size) {
@@ -312,6 +331,7 @@ mod tests {
             may_fragment: false,
             knows_device_limit: true,
             classes: Classes::default(),
+            queue: QueueTimer::new(),
         }
     }
 
@@ -329,6 +349,18 @@ mod tests {
             answer(size)
         });
         (result, attempts)
+    }
+
+    #[tokio::test]
+    async fn an_empty_socket_limits_how_long_datagrams_waited() {
+        let io = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let state = State::new(&io, false).unwrap();
+        let before = std::time::SystemTime::now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(state.queue.waited(before).is_some());
+        let error = state.recv(&io, &mut [0; 10]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(state.queue.waited(before), None);
     }
 
     #[test]

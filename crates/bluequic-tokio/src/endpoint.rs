@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
 
+#[cfg(feature = "ack-frequency")]
+use bluequic_core::TransportConfig;
 use bluequic_core::{
     ClientConfig, Connection as TransportConnection, ConnectionEvent, ConnectionHandle,
     Endpoint as Transport, EndpointConfig, Incoming as TransportIncoming, ServerConfig, Transmit,
@@ -223,6 +225,12 @@ impl Endpoint {
         remote: SocketAddr,
         server_name: &str,
     ) -> Result<Connecting, ConnectError> {
+        #[cfg(feature = "ack-frequency")]
+        let config = {
+            let mut config = config;
+            limit_min_ack_delay(&mut config.transport);
+            config
+        };
         let shared = &*self.0.0;
         let session_driver = shared.make_session_driver();
         let state = &mut *shared.lock();
@@ -458,6 +466,8 @@ impl EndpointBuilder {
         let clock = Clock::new();
         let server = self.server.map(|mut config| {
             config.unix_time_of_origin = clock.unix_time_of_origin();
+            #[cfg(feature = "ack-frequency")]
+            limit_min_ack_delay(&mut config.transport);
             Arc::new(config)
         });
         let (outbox, events) = mpsc::unbounded_channel();
@@ -496,6 +506,16 @@ fn default_session_drivers() -> Option<SessionDrivers> {
     None
 }
 
+/// Offers the peer no shorter delay of acknowledgments than the timers of
+/// connections can do.
+#[cfg(feature = "ack-frequency")]
+fn limit_min_ack_delay(config: &mut Arc<TransportConfig>) {
+    let shortest = crate::connection::TIMER_GRANULARITY;
+    if config.min_ack_delay.is_some_and(|min| min < shortest) {
+        Arc::make_mut(config).min_ack_delay = Some(shortest);
+    }
+}
+
 /// Accepts `incoming` for its handle.
 fn accept(shared: &Shared, incoming: TransportIncoming) -> Result<Connecting, ConnectionError> {
     let session_driver = shared.make_session_driver();
@@ -508,4 +528,28 @@ fn accept(shared: &Shared, incoming: TransportIncoming) -> Result<Connecting, Co
     state.check_sockets();
     let (handle, connection) = accepted?;
     Ok(shared.start(state, handle, connection, session_driver))
+}
+
+#[cfg(all(test, feature = "ack-frequency"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peers_are_offered_no_delay_that_timers_cannot_do() {
+        let millis = Duration::from_millis;
+        for (configured, offered) in [
+            (None, None),
+            (Some(Duration::ZERO), Some(millis(1))),
+            (Some(millis(1)), Some(millis(1))),
+            (Some(millis(5)), Some(millis(5))),
+        ] {
+            let mut config = Arc::new(TransportConfig::default());
+            Arc::make_mut(&mut config).min_ack_delay = configured;
+            let original = config.clone();
+            limit_min_ack_delay(&mut config);
+            assert_eq!(config.min_ack_delay, offered);
+            // The application may use its configuration elsewhere.
+            assert_eq!(original.min_ack_delay, configured);
+        }
+    }
 }

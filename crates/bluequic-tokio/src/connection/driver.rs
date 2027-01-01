@@ -38,7 +38,7 @@ const MAX_BATCH_LEN: usize = 65_507;
 /// The shortest time between two looks at the timers. The transport may have
 /// a deadline in the past while the socket takes nothing, and the task must
 /// not spin on it. Tokio's timers are no finer.
-const TIMER_GRANULARITY: Duration = Duration::from_millis(1);
+pub(crate) const TIMER_GRANULARITY: Duration = Duration::from_millis(1);
 
 const FAR_FUTURE: Instant = Instant::from_origin(Duration::MAX);
 
