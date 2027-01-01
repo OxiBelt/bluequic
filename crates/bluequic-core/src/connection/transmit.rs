@@ -456,13 +456,19 @@ impl Connection {
         limit: usize,
         frames: &mut Vec<SentFrame>,
     ) {
-        let Role::Server(config) = &self.role else {
+        let Role::Server { config, .. } = &self.role else {
             return;
         };
         let config: &ServerConfig = config;
         while self.tokens_pending > 0 {
             let ip = self.path.addresses.remote.ip();
-            let token = token::for_later(config, self.version, &*self.endpoint.random, ip, now);
+            let token = token::for_later(
+                config,
+                self.versions.current(),
+                &*self.endpoint.random,
+                ip,
+                now,
+            );
             let Ok(token) = token else {
                 // They only save a round trip: the connection goes on.
                 self.tokens_pending = 0;
@@ -624,7 +630,7 @@ impl Connection {
                 _ => &[],
             };
             LongHeader {
-                version: self.version,
+                version: self.versions.to_send(ty),
                 ty,
                 dst_cid,
                 src_cid: self.handshake_id,

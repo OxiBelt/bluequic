@@ -355,3 +355,74 @@ fn a_chooser_needs_the_suite_of_initial_packets() {
     let result = ServerConfigChooser::new(&provider, |_| Err(AlertDescription::InternalError));
     assert_eq!(result.err(), Some(ConfigError::InitialSuiteRequired));
 }
+
+/// RFC 9368 §2.3: the client's parameters decide on the version, and that on
+/// the server's.
+#[test]
+fn a_server_can_wait_for_its_parameters() {
+    fn check(client_config: &ClientConfig, server_config: &impl ServerCrypto) {
+        let (mut c, mut s) = (client(client_config), open_server(server_config));
+        let hello = c.take_output().0.remove(0).1;
+        let (last, start) = hello.split_last().unwrap();
+        s.read(&[(EncryptionLevel::Initial, start.to_vec())])
+            .unwrap();
+        assert_eq!(s.session.undecided_client_parameters(), None);
+        assert_undecided(&mut s);
+        s.read(&[(EncryptionLevel::Initial, vec![*last])]).unwrap();
+        let offered = s.session.undecided_client_parameters().unwrap();
+        let offered = TransportParameters::decode(Side::Client, offered).unwrap();
+        assert_eq!(offered.initial_max_data, CLIENT_MAX_DATA);
+        assert_undecided(&mut s);
+
+        assert_eq!(s.session.set_version(Version::V1), Ok(()));
+        let result = s.session.set_version(Version::V2);
+        assert_eq!(result, Err(CryptoError::UnsupportedVersion(Version::V2)));
+        s.session
+            .set_transport_parameters(params(SERVER_MAX_DATA))
+            .unwrap();
+        assert_eq!(s.session.undecided_client_parameters(), None);
+        run(&mut c, &mut s).unwrap();
+        assert!(!c.session.is_handshaking() && !s.session.is_handshaking());
+        assert_eq!(peer_max_data(&c, Side::Server), Some(SERVER_MAX_DATA));
+        let again = s.session.set_transport_parameters(params(1));
+        assert_eq!(again.unwrap_err().code, TransportErrorCode::INTERNAL_ERROR);
+    }
+    let (client_config, server_config) = configs();
+    check(&client_config, &server_config);
+    check(&client_config, &fixed(server_config));
+}
+
+/// Without a decision to make, the parameters may come first.
+#[test]
+fn parameters_may_come_before_the_client_hello() {
+    let (client_config, server_config) = configs();
+    let (mut c, mut s) = (client(&client_config), open_server(&server_config));
+    s.session
+        .set_transport_parameters(params(SERVER_MAX_DATA))
+        .unwrap();
+    run(&mut c, &mut s).unwrap();
+    assert_eq!(peer_max_data(&c, Side::Server), Some(SERVER_MAX_DATA));
+}
+
+#[test]
+fn a_server_that_waits_for_its_parameters_accepts_early_data() {
+    let (client_config, server_config) = zero_rtt_configs();
+    completed(&client_config, &server_config);
+    let (mut c, mut s) = (client(&client_config), open_server(&server_config));
+    let hello = c.take_output().0;
+    s.read(&hello).unwrap();
+    assert_eq!(s.session.zero_rtt_accepted(), None);
+    s.session
+        .set_transport_parameters(params(SERVER_MAX_DATA))
+        .unwrap();
+    assert_eq!(s.session.zero_rtt_accepted(), Some(true));
+    assert!(s.session.zero_rtt_keys().is_some());
+
+    // Data behind the ClientHello ends it, as it does in any other server.
+    let mut s = open_server(&server_config);
+    s.read(&hello).unwrap();
+    let error = s.session.read_handshake(EncryptionLevel::Initial, b"x");
+    assert_eq!(error.unwrap_err().code, PROTOCOL_VIOLATION);
+    let error = s.session.set_transport_parameters(params(SERVER_MAX_DATA));
+    assert_eq!(error.unwrap_err().code, PROTOCOL_VIOLATION);
+}

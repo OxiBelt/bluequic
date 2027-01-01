@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use bluequic_core::crypto::{CryptoError, DirectionalKeys, EncryptionLevel, KeyChange, Session};
-use bluequic_core::{TransportError, TransportErrorCode};
+use bluequic_core::{TransportError, TransportErrorCode, Version};
 use browntls::Error;
 use browntls::pki_types::ServerName;
 use browntls::quic::{self, Connection};
@@ -21,13 +21,14 @@ use browntls::revocation::{RevocationQuery, RevocationResponse};
 
 use crate::early_data;
 use crate::error::transport_error;
-use crate::keys::{directional, key_change};
+use crate::keys::{directional, key_change, quic_version};
 
 mod accept;
 #[cfg(feature = "extended-key-update")]
 mod extended;
 
-use accept::{Choosing, Reading, zero_rtt_terms};
+pub(crate) use accept::Source;
+use accept::{Choosing, Reading, Undecided, zero_rtt_terms};
 
 /// Handshake bytes of one level, and the keys that follow them.
 struct Flight {
@@ -41,8 +42,11 @@ struct Flight {
     reason = "a session spends its life in the largest one"
 )]
 enum Tls {
-    /// A server without a configuration reads the ClientHello.
+    /// A server without a configuration, or without its transport parameters,
+    /// reads the ClientHello.
     Reading(Box<Reading>),
+    /// It waits for its transport parameters.
+    Undecided(Box<Undecided>),
     /// It waits for the choice of its configuration.
     Choosing(Box<Choosing>),
     /// All others: browntls has a connection.
@@ -138,12 +142,12 @@ impl TlsSession {
     /// key exchange group, peer certificates, resumption and more.
     ///
     /// `None` on a server that has yet to
-    /// [choose](crate::ServerConfigChooser) its configuration, or failed
-    /// before.
+    /// [choose](crate::ServerConfigChooser) its configuration or the version of
+    /// QUIC, or failed before.
     pub fn tls(&self) -> Option<&Connection> {
         match &self.tls {
             Tls::Running(conn) => Some(conn),
-            Tls::Reading(_) | Tls::Choosing(_) | Tls::Over => None,
+            Tls::Reading(_) | Tls::Undecided(_) | Tls::Choosing(_) | Tls::Over => None,
         }
     }
 
@@ -326,6 +330,23 @@ impl Session for TlsSession {
             // Not the remembered ones of a client that offers 0-RTT.
             conn => conn.fresh_quic_transport_parameters(),
         }
+    }
+
+    fn undecided_client_parameters(&self) -> Option<&[u8]> {
+        match &self.tls {
+            Tls::Undecided(undecided) => Some(undecided.client_parameters()),
+            Tls::Reading(_) | Tls::Choosing(_) | Tls::Running(_) | Tls::Over => None,
+        }
+    }
+
+    fn set_version(&mut self, version: Version) -> Result<(), CryptoError> {
+        // browntls has a single version, so this is the one in use.
+        quic_version(version).map(|_| ())
+    }
+
+    fn set_transport_parameters(&mut self, encoded: Vec<u8>) -> Result<(), TransportError> {
+        self.check_usable()?;
+        self.take_parameters(encoded)
     }
 
     fn remembered_transport_parameters(&self) -> Option<&[u8]> {

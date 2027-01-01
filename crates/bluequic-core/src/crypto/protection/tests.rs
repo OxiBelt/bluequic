@@ -609,3 +609,49 @@ fn forged_packets_count_at_every_level() {
         assert_eq!(p.server.failed, count);
     }
 }
+
+/// RFC 9369 §4.1: while the version changes, Initial packets come in both.
+#[test]
+fn the_initial_keys_of_two_versions_are_kept_apart() {
+    let cid = ConnectionId::new(&[1, 2, 3, 4]).unwrap();
+    let keys = |side| TestCrypto::new(1).initial_keys(Version::V2, &cid, side);
+    let mut p = pair();
+    let open_other = |to: &mut PacketProtection, packet: &Packet| {
+        let mut bytes = packet.bytes.clone();
+        let header = to.unprotect_other_initial_header(&mut bytes, packet.pn_offset)?;
+        to.open(header, packet.number, &mut bytes, at(0), PTO)
+    };
+    let first = seal(&mut p.client, Initial, 1).unwrap();
+    let unavailable = Err(OpenError::KeysUnavailable);
+    assert_eq!(open_other(&mut p.server, &first), unavailable);
+    // Without other keys there is nothing to change to.
+    p.server.switch_initial_keys();
+    open(&mut p.server, &first).unwrap();
+
+    p.server.add_initial_keys(keys(Side::Server).unwrap());
+    p.server.switch_initial_keys();
+    let failed = Err(OpenError::AuthenticationFailed);
+    // The wrong keys show another length of the packet number.
+    let open_wrong = |to: &mut PacketProtection, packet: &Packet| {
+        let mut bytes = packet.bytes.clone();
+        let header = to.unprotect_header(Initial, &mut bytes, packet.pn_offset)?;
+        to.open(header, packet.number, &mut bytes, at(0), PTO)
+    };
+    assert_eq!(open_wrong(&mut p.server, &first), failed);
+    open_other(&mut p.server, &first).unwrap();
+    let answer = seal(&mut p.server, Initial, 1).unwrap();
+    assert_eq!(open_wrong(&mut p.client, &answer), failed);
+    p.client.add_initial_keys(keys(Side::Client).unwrap());
+    open_other(&mut p.client, &answer).unwrap();
+    p.client.switch_initial_keys();
+    open(&mut p.client, &answer).unwrap();
+    open(&mut p.server, &seal(&mut p.client, Initial, 2).unwrap()).unwrap();
+
+    // They go together.
+    seal(&mut p.client, Handshake, 1).unwrap();
+    while p.client.next_discarded().is_some() {}
+    assert_eq!(open(&mut p.client, &answer), unavailable);
+    assert_eq!(open_other(&mut p.client, &answer), unavailable);
+    p.client.add_initial_keys(keys(Side::Client).unwrap());
+    assert_eq!(open_other(&mut p.client, &answer), unavailable);
+}

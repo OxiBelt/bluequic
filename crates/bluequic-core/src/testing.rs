@@ -45,6 +45,7 @@ const TICKET_MARK: u8 = 1;
 /// that uses one instance from one thread is reproducible.
 #[derive(Debug)]
 pub struct TestCrypto {
+    versions: Vec<Version>,
     alpn_protocols: Vec<Vec<u8>>,
     zero_rtt: bool,
     ticket: Option<Vec<u8>>,
@@ -58,6 +59,7 @@ impl TestCrypto {
     /// Creates an instance whose randomness and keys depend on `seed`.
     pub fn new(seed: u64) -> Self {
         Self {
+            versions: Vec::from([Version::V1, Version::V2]),
             alpn_protocols: Vec::new(),
             zero_rtt: false,
             ticket: None,
@@ -66,6 +68,14 @@ impl TestCrypto {
             seed,
             drawn: AtomicU64::new(0),
         }
+    }
+
+    /// Sets the versions of QUIC that this TLS has. The default is all that the
+    /// transport has.
+    #[must_use]
+    pub fn with_versions(mut self, versions: &[Version]) -> Self {
+        self.versions = versions.to_vec();
+        self
     }
 
     /// Sets the application protocols, by descending preference.
@@ -122,23 +132,23 @@ impl TestCrypto {
         server_name: &str,
         params: Vec<u8>,
     ) -> Result<Box<dyn Session>, CryptoError> {
-        check(version)?;
+        self.check(version)?;
         let session = TestSession::new(side, version, server_name, params, self);
         Ok(Box::new(session))
     }
-}
 
-fn check(version: Version) -> Result<(), CryptoError> {
-    if version.is_supported() {
-        Ok(())
-    } else {
-        Err(CryptoError::UnsupportedVersion(version))
+    fn check(&self, version: Version) -> Result<(), CryptoError> {
+        if self.supports_version(version) {
+            Ok(())
+        } else {
+            Err(CryptoError::UnsupportedVersion(version))
+        }
     }
 }
 
 impl InitialCrypto for TestCrypto {
     fn supports_version(&self, version: Version) -> bool {
-        version.is_supported()
+        version.is_supported() && self.versions.contains(&version)
     }
 
     fn initial_keys(
@@ -147,7 +157,7 @@ impl InitialCrypto for TestCrypto {
         client_dst_cid: &ConnectionId,
         side: Side,
     ) -> Result<Keys, CryptoError> {
-        check(version)?;
+        self.check(version)?;
         let version = version.0.to_be_bytes();
         let secret = checksum(&[b"initial", &version, client_dst_cid.as_slice()]);
         Ok(keys(secret, side))
@@ -159,7 +169,7 @@ impl InitialCrypto for TestCrypto {
         original_dst_cid: &ConnectionId,
         retry: &[u8],
     ) -> Result<[u8; TAG_LEN], CryptoError> {
-        check(version)?;
+        self.check(version)?;
         let version = version.0.to_be_bytes();
         let id = original_dst_cid.as_slice();
         Ok(checksum(&[b"retry", &version, id, retry]))
@@ -187,6 +197,11 @@ impl ServerCrypto for TestCrypto {
         transport_parameters: Vec<u8>,
     ) -> Result<Box<dyn Session>, CryptoError> {
         self.session(Side::Server, version, "", transport_parameters)
+    }
+
+    fn start_open_session(&self, version: Version) -> Result<Box<dyn Session>, CryptoError> {
+        self.check(version)?;
+        Ok(Box::new(TestSession::open(version, self)))
     }
 }
 

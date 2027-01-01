@@ -306,11 +306,15 @@ fn refused_early_data_is_gone_and_streams_start_again() {
     network.connect(client);
     let id = network.client.conn().open(Dir::Bidi).unwrap();
     network.client.send(id, pattern(4000));
+    while network.client.conn().open(Dir::Uni).is_some() {}
     network.run(ms(100));
     assert_eq!(
         network.client.events[..2],
         [Event::ZeroRttRejected, Event::Connected]
     );
+    // Whoever waited for a stream before still hears of it.
+    let available = Event::Stream(StreamEvent::Available { dir: Dir::Uni });
+    assert!(network.client.events.contains(&available));
     assert!(network.server.received.is_empty());
     let id = network.client.conn().open(Dir::Bidi).unwrap();
     assert_eq!(id, bidi(0));

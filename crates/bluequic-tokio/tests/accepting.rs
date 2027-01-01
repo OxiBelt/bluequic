@@ -54,6 +54,10 @@ impl InitialCrypto for SlowCrypto {
 }
 
 impl ServerCrypto for SlowCrypto {
+    fn start_open_session(&self, version: Version) -> Result<Box<dyn Session>, CryptoError> {
+        self.inner.start_open_session(version)
+    }
+
     fn start_session(
         &self,
         version: Version,
@@ -102,6 +106,18 @@ impl Session for SlowSession {
 
     fn peer_transport_parameters(&self) -> Option<&[u8]> {
         self.inner.peer_transport_parameters()
+    }
+
+    fn undecided_client_parameters(&self) -> Option<&[u8]> {
+        self.inner.undecided_client_parameters()
+    }
+
+    fn set_version(&mut self, version: Version) -> Result<(), CryptoError> {
+        self.inner.set_version(version)
+    }
+
+    fn set_transport_parameters(&mut self, encoded: Vec<u8>) -> Result<(), TransportError> {
+        self.inner.set_transport_parameters(encoded)
     }
 
     fn remembered_transport_parameters(&self) -> Option<&[u8]> {

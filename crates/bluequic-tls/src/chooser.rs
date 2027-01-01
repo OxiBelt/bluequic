@@ -16,7 +16,7 @@ use browntls::server::ClientHello;
 use crate::config::{ServerConfig, initial_crypto};
 use crate::error::ConfigError;
 use crate::keys::{InitialSuite, quic_version};
-use crate::session::TlsSession;
+use crate::session::{Source, TlsSession};
 
 /// The configuration for one connection, or the alert that refuses it.
 pub(crate) type Choice = Result<ServerConfig, AlertDescription>;
@@ -152,6 +152,16 @@ impl ServerConfigChooser {
         })
     }
 
+    fn start(
+        &self,
+        version: Version,
+        params: Option<Vec<u8>>,
+    ) -> Result<Box<dyn Session>, CryptoError> {
+        let source = Source::Choice(self.choose.clone());
+        let session = TlsSession::accepting_server(source, quic_version(version)?, params);
+        Ok(Box::new(session))
+    }
+
     fn with(
         provider: &CryptoProvider,
         choose: impl Fn(ClientHello<'_>) -> Answer + Send + Sync + 'static,
@@ -171,10 +181,11 @@ impl ServerCrypto for ServerConfigChooser {
         version: Version,
         transport_parameters: Vec<u8>,
     ) -> Result<Box<dyn Session>, CryptoError> {
-        let version = quic_version(version)?;
-        let session =
-            TlsSession::choosing_server(self.choose.clone(), version, transport_parameters);
-        Ok(Box::new(session))
+        self.start(version, Some(transport_parameters))
+    }
+
+    fn start_open_session(&self, version: Version) -> Result<Box<dyn Session>, CryptoError> {
+        self.start(version, None)
     }
 }
 

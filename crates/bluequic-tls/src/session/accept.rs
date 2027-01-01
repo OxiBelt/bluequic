@@ -16,11 +16,30 @@ use crate::chooser::{Answer, Choice, Choose, PendingChoice};
 use crate::early_data;
 use crate::error::transport_error;
 
+/// Where the configuration comes from.
+pub(crate) enum Source {
+    Fixed(ServerConfig),
+    Choice(Arc<Choose>),
+}
+
 /// A server that reads the ClientHello.
 pub(super) struct Reading {
     acceptor: Acceptor,
-    choose: Arc<Choose>,
-    params: Vec<u8>,
+    source: Source,
+    /// `None` if they depend on the ClientHello.
+    params: Option<Vec<u8>>,
+}
+
+/// A server that waits for its transport parameters.
+pub(super) struct Undecided {
+    accepted: Accepted,
+    source: Source,
+}
+
+impl Undecided {
+    pub(super) fn client_parameters(&self) -> &[u8] {
+        self.accepted.quic_transport_parameters()
+    }
 }
 
 /// A server that waits for its configuration.
@@ -58,11 +77,16 @@ fn configure(
 }
 
 impl TlsSession {
-    /// A server that asks `choose` for its configuration.
-    pub(crate) fn choosing_server(choose: Arc<Choose>, version: Version, params: Vec<u8>) -> Self {
+    /// A server that reads the ClientHello before it has its configuration, or
+    /// before it has its transport parameters, which are `None` then.
+    pub(crate) fn accepting_server(
+        source: Source,
+        version: Version,
+        params: Option<Vec<u8>>,
+    ) -> Self {
         Self::new(Tls::Reading(Box::new(Reading {
             acceptor: Acceptor::new(version),
-            choose,
+            source,
             params,
         })))
     }
@@ -109,7 +133,7 @@ impl TlsSession {
         let mut reading = match mem::replace(&mut self.tls, Tls::Over) {
             Tls::Reading(reading) => reading,
             // The client has nothing to say before it has an answer.
-            Tls::Choosing(_) => {
+            Tls::Undecided(_) | Tls::Choosing(_) => {
                 let error = violation("handshake data behind the ClientHello");
                 return Err(self.fail(error, None));
             }
@@ -131,7 +155,49 @@ impl TlsSession {
                 return Err(self.fail(error, Some(source)));
             }
         };
-        let Reading { choose, params, .. } = *reading;
+        let Reading { source, params, .. } = *reading;
+        match params {
+            Some(params) => self.configure(accepted, source, params),
+            None => {
+                self.tls = Tls::Undecided(Box::new(Undecided { accepted, source }));
+                Ok(())
+            }
+        }
+    }
+
+    /// Takes the transport parameters of a server that has yet to get them.
+    pub(super) fn take_parameters(&mut self, params: Vec<u8>) -> Result<(), TransportError> {
+        match mem::replace(&mut self.tls, Tls::Over) {
+            Tls::Reading(mut reading) => {
+                reading.params = Some(params);
+                self.tls = Tls::Reading(reading);
+                Ok(())
+            }
+            Tls::Undecided(undecided) => {
+                let Undecided { accepted, source } = *undecided;
+                self.configure(accepted, source, params)
+            }
+            tls @ (Tls::Choosing(_) | Tls::Running(_) | Tls::Over) => {
+                self.tls = tls;
+                Err(TransportError::new(
+                    TransportErrorCode::INTERNAL_ERROR,
+                    "TLS has its transport parameters already",
+                ))
+            }
+        }
+    }
+
+    /// Goes on with the configuration, or waits until it is chosen.
+    fn configure(
+        &mut self,
+        accepted: Accepted,
+        source: Source,
+        params: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        let choose = match source {
+            Source::Fixed(config) => return self.go_on(accepted, Ok(config), params),
+            Source::Choice(choose) => choose,
+        };
         match choose(accepted.client_hello()) {
             Answer::Now(choice) => self.go_on(accepted, choice, params),
             Answer::Later(choice) => {

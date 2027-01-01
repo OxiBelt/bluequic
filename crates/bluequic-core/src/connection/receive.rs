@@ -5,7 +5,7 @@ use core::time::Duration;
 use super::close::State;
 use super::handshake::token_to_keep;
 use super::path::Addresses;
-use super::{Connection, ConnectionError, Datagram, Event, ToEndpoint, Undecryptable};
+use super::{Connection, ConnectionError, Datagram, Event, Role, ToEndpoint, Undecryptable};
 use crate::cid::{ConnectionId, ResetToken};
 use crate::crypto::{EncryptionLevel, OpenError};
 use crate::datagram::EcnCodepoint;
@@ -75,7 +75,7 @@ impl Connection {
         if let Ok(header @ InvariantHeader::Long { version, .. }) = InvariantHeader::parse(&data)
             && version == Version::NEGOTIATION
         {
-            self.on_version_negotiation(header);
+            self.on_version_negotiation(now, header);
             return false;
         }
         // Opening packets changes them.
@@ -145,19 +145,32 @@ impl Connection {
         packet: &Packet,
         bytes: &mut [u8],
     ) -> Result<bool, TransportError> {
+        let mut initial_version = None;
         let src_id = match &packet.kind {
-            PacketKind::Retry { version, .. } | PacketKind::Long { version, .. }
-                if *version != self.version =>
-            {
-                return Ok(false);
-            }
-            PacketKind::Retry { src_cid, token, .. } => {
+            PacketKind::Retry {
+                version,
+                src_cid,
+                token,
+            } => {
+                if !self.versions.accepts_retry(*version) {
+                    return Ok(false);
+                }
                 self.on_retry(now, *src_cid, bytes, &bytes[token.clone()])?;
                 return Ok(false);
             }
             PacketKind::Long {
-                ty, src_cid, token, ..
+                version,
+                ty,
+                src_cid,
+                token,
+                ..
             } => {
+                if !self.versions.accepts(self.side, *ty, *version) {
+                    return Ok(false);
+                }
+                if *ty == LongType::Initial {
+                    initial_version = Some(*version);
+                }
                 let is_initial = *ty == LongType::Initial;
                 let is_too_small = self.side.is_server() && meta.datagram_len < 1200;
                 let has_token = self.side.is_client() && !token.is_empty();
@@ -175,13 +188,22 @@ impl Connection {
             return Ok(false);
         };
         let space = Space::from(level);
+        // Each version has Initial keys of its own.
+        let other_version = initial_version.filter(|version| *version != self.versions.current());
+        if other_version.is_some_and(|version| !self.prepare_version(version)) {
+            return Ok(false);
+        }
         let received = &self.spaces[space as usize].received;
 
         let pto = self.pto();
         let number_offset = packet.number_offset();
-        let header = self
-            .protection
-            .unprotect_header(level, bytes, number_offset);
+        let header = if other_version.is_some() {
+            self.protection
+                .unprotect_other_initial_header(bytes, number_offset)
+        } else {
+            self.protection
+                .unprotect_header(level, bytes, number_offset)
+        };
         let opened = header.and_then(|header| {
             let (number, len) = (header.truncated_packet_number(), header.packet_number_len());
             let number = PacketNumber::from_truncated(number, len).expand(received.largest());
@@ -223,6 +245,12 @@ impl Connection {
         {
             self.peer_src_id = Some(src_id);
             self.remote_ids.set_handshake_id(src_id);
+            if let Role::Client { restart, .. } = &mut self.role {
+                *restart = None;
+            }
+        }
+        if let Some(version) = initial_version {
+            self.on_initial_version(version)?;
         }
         if level == EncryptionLevel::Handshake && self.side.is_server() {
             // Only who got the Initial packets has these keys (§8.1).
@@ -372,12 +400,15 @@ impl Connection {
         };
         match frame {
             Frame::Ack(ack) => self.on_ack(now, meta.waited, packet, ack),
-            Frame::Crypto { offset, data } => self.on_crypto(space, *offset, data),
+            Frame::Crypto { offset, data } => {
+                self.settle_version();
+                self.on_crypto(space, *offset, data)
+            }
             Frame::NewToken { token } => {
                 if self.side.is_server() {
                     return not_for_server(ty::NEW_TOKEN);
                 }
-                let token = token_to_keep(self.version, token);
+                let token = token_to_keep(self.versions.current(), token);
                 self.events.push_back(Event::NewToken(token));
                 Ok(())
             }

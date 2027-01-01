@@ -134,7 +134,7 @@ impl Connection {
         self.streams.write_data(out, limit, None, frames);
     }
 
-    fn wake_datagram_sender(&mut self) {
+    pub(super) fn wake_datagram_sender(&mut self) {
         if self.datagrams.wake_sender() {
             self.events.push_back(Event::DatagramsWritable);
         }
