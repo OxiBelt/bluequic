@@ -226,6 +226,11 @@ task of its own.
   datagram brings the number of its socket, and a `Transmit` names the one to
   send from, so an answer leaves from the address that the peer knows. Two
   sockets are two paths.
+- **Multiple paths.** If both sides allow it (`TransportConfig::max_paths`), the
+  client can open more paths with `Connection::open_path`, and either side can
+  abandon one or make it a backup. `Connection` holds the state of the current
+  path, and `connection/multipath.rs` that of the others; every call selects the
+  path that it is about, so the rest of the connection knows only one.
 - **Connection IDs** are random, or come from the `ConnectionIdGenerator` of the
   application, for a load balancer that reads them. All of one endpoint have the
   same length. `Endpoint::renew_ids` has a connection replace those that it
@@ -247,7 +252,12 @@ Decisions that the RFCs leave open:
 
 | Subject | Decision |
 |---|---|
-| Paths | One path in use and one more, which is validated or kept to go back to. A connection uses no two paths at once. |
+| Paths without RFC 10069 | One path in use and one more, which is validated or kept to go back to. |
+| Paths with RFC 10069 | Each has its own connection IDs, packet numbers, RTT, congestion control and MTU. At most 64 at a time, whatever `max_paths` says. |
+| Choice between paths | The path with the lowest RTT whose window has room carries stream data, then the next. One that is a backup for either side, or whose probe timeout expired, carries none while there is a better one. |
+| Failing paths | The first probe timeout sends all that a path has in flight over another one, if a better one exists. The application decides when to abandon a path that once worked; one that never works is abandoned. |
+| Abandoned paths | Their unacknowledged data moves to other paths after one probe timeout, or at once if they seem broken. A connection does not abandon its last path that works. |
+| Extensions on several paths | A request of ACK Frequency suits the path with the lowest RTT, the smallest window and the least reordering. A datagram of the application waits for a path that carries it, and is dropped if none of those in use does. Receive timestamps are reported per path, in PATH_ACK_RECEIVE_TIMESTAMPS frames. |
 | Versions of QUIC | Version 1 by default. `ServerConfig::versions` has the three sets of RFC 9368 §5; a client names its versions and the one it starts in. |
 | Changing the version | A server goes on in the first version of its `acceptable` ones that the client offers and that is compatible (RFC 9368 §2.3). If the server does not have the client's version, the client starts again in its best common one, in the same `Connection`. |
 | Second attempt after a Version Negotiation packet | It sends no 0-RTT data, so an application hears at most once that its early data is gone |
@@ -490,7 +500,7 @@ contradiction.
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
 | Connection IDs from a generator, and replacing them | Implemented; tested on a simulated network |
 | Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included |
-| Multiple paths (RFC 10069) | The interface, the frames, the transport parameter and packet protection per path: `TransportConfig::max_paths` has no effect yet |
+| Multiple paths (RFC 10069) | Implemented in `bluequic-core`; tested on a simulated network with the `testing` session. No effect with browntls yet, which has no way to build the nonce of RFC 10069 §2.4 |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |

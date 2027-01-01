@@ -666,6 +666,38 @@ impl Recovery {
         frames
     }
 
+    /// How many probe timeouts passed since the last acknowledgment.
+    pub(crate) fn pto_count(&self) -> u32 {
+        self.pto_count
+    }
+
+    /// What all packets in flight carry, to send it on another path (RFC 10069
+    /// §5.7). The packets are not lost yet, so that late acknowledgments still
+    /// count.
+    pub(crate) fn frames_in_flight(&self) -> Vec<SentFrame> {
+        let packets = self.spaces[Space::Data as usize].packets.values();
+        packets.flat_map(|packet| packet.frames.clone()).collect()
+    }
+
+    /// Declares all 1-RTT packets lost, because nothing is sent on the path any
+    /// more, and returns what they carried.
+    pub(crate) fn give_up(&mut self, now: Instant) -> Vec<SentFrame> {
+        let sent = &mut self.spaces[Space::Data as usize];
+        let mut frames = Vec::new();
+        for (number, packet) in core::mem::take(&mut sent.packets) {
+            frames.extend(packet.frames.iter().cloned());
+            let lost = LostPacket {
+                since: now,
+                event: None,
+                packet,
+            };
+            sent.lost.insert(number, lost);
+        }
+        sent.ack_eliciting = 0;
+        sent.loss_time = None;
+        frames
+    }
+
     /// Lets the timers start anew for a new path (RFC 9000 §9.4).
     pub(crate) fn reset_backoff(&mut self) {
         self.pto_count = 0;

@@ -99,11 +99,9 @@ fn parse_body<'a>(r: &mut Reader<'a>, ty: u64) -> Result<Frame<'a>, Malformed> {
         ty::PING => Frame::Ping,
         ty::ACK | ty::ACK_ECN => Frame::Ack(ack(r, ty == ty::ACK_ECN)?),
         #[cfg(feature = "receive-timestamps")]
-        ty::ACK_RECEIVE_TIMESTAMPS | ty::ACK_RECEIVE_TIMESTAMPS_ECN => {
-            let mut ack = ack(r, ty == ty::ACK_RECEIVE_TIMESTAMPS_ECN)?;
-            ack.timestamps = Some(timestamps(r, ack.largest)?);
-            Frame::Ack(ack)
-        }
+        ty::ACK_RECEIVE_TIMESTAMPS | ty::ACK_RECEIVE_TIMESTAMPS_ECN => Frame::Ack(
+            ack_with_timestamps(r, ty == ty::ACK_RECEIVE_TIMESTAMPS_ECN)?,
+        ),
         ty::RESET_STREAM => Frame::ResetStream {
             id: stream_id(r)?,
             error_code: error_code(r)?,
@@ -233,6 +231,11 @@ fn path_frame<'a>(r: &mut Reader<'a>, ty: u64) -> Result<PathFrame<'a>, Malforme
             path,
             ack: ack(r, ty == ty::PATH_ACK_ECN)?,
         },
+        #[cfg(feature = "receive-timestamps")]
+        ty::PATH_ACK_RECEIVE_TIMESTAMPS | ty::PATH_ACK_RECEIVE_TIMESTAMPS_ECN => {
+            let ack = ack_with_timestamps(r, ty == ty::PATH_ACK_RECEIVE_TIMESTAMPS_ECN)?;
+            PathFrame::Ack { path, ack }
+        }
         ty::PATH_ABANDON => PathFrame::Abandon {
             path,
             error_code: transport_code(r)?,
@@ -280,6 +283,13 @@ fn ack<'a>(r: &mut Reader<'a>, has_ecn: bool) -> Result<Ack<'a>, Malformed> {
     };
     Ack::new(largest, delay, first_range, ranges, ecn)
         .map_err(|_| Malformed::encoding("ACK range below packet number zero"))
+}
+
+#[cfg(feature = "receive-timestamps")]
+fn ack_with_timestamps<'a>(r: &mut Reader<'a>, has_ecn: bool) -> Result<Ack<'a>, Malformed> {
+    let mut ack = ack(r, has_ecn)?;
+    ack.timestamps = Some(timestamps(r, ack.largest)?);
+    Ok(ack)
 }
 
 /// The Receive Timestamps fields (draft-ietf-quic-receive-ts-04 §4.1).

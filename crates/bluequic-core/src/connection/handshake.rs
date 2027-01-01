@@ -201,6 +201,14 @@ impl Connection {
         if peer.grease_quic_bit && self.config.grease_quic_bit {
             self.quic_bit.grease();
         }
+        // RFC 10069 §2.1. Without the extension the parameter is an unknown one.
+        let has_empty_id = self.peer_src_id.is_some_and(|id| id.is_empty());
+        if self.local_max_path_id.is_some() && peer.initial_max_path_id.is_some() && has_empty_id {
+            return Err(TransportError::new(
+                TransportErrorCode::PROTOCOL_VIOLATION,
+                "multiple paths without connection IDs",
+            ));
+        }
         self.path.mtu.set_peer_max(peer.max_udp_payload_size);
         self.local_ids.set_limit(peer.active_connection_id_limit);
         if let Some(token) = peer.stateless_reset_token {
@@ -215,12 +223,11 @@ impl Connection {
             let (id, token) = (preferred.connection_id, preferred.stateless_reset_token);
             self.remote_ids.add_preferred(id, token);
         }
-        #[cfg(feature = "receive-timestamps")]
-        if self.config.report_receive_timestamps {
-            let reporter = crate::receive_timestamps::Reporter::new(&peer, self.timestamp_basis);
-            self.spaces[Space::Data as usize].received.reporter = reporter;
-        }
         self.peer = peer;
+        #[cfg(feature = "receive-timestamps")]
+        {
+            self.spaces[Space::Data as usize].received.reporter = self.new_reporter();
+        }
         self.has_peer_parameters = true;
         if self.side.is_server() {
             self.apply_peer_limits();
@@ -274,6 +281,7 @@ impl Connection {
             self.apply_peer_limits();
         }
         self.events.push_back(Event::Connected);
+        self.start_multipath();
         self.request_ids();
         if self.side.is_server() {
             // A server confirms the handshake by completing it.

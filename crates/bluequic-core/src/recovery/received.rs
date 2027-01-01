@@ -210,9 +210,11 @@ impl ReceivedPackets {
 
     /// Writes an ACK frame if `out` stays shorter than `limit`, leaving out the
     /// oldest ranges if necessary. The byte that stays is for a PING frame.
+    /// With a `path`, it is a PATH_ACK frame.
     pub(crate) fn write_ack(
         &mut self,
         out: &mut Vec<u8>,
+        path: Option<u32>,
         limit: usize,
         now: Instant,
         delay_exponent: u8,
@@ -231,8 +233,8 @@ impl ReceivedPackets {
         let all = self.numbers.range_count();
         let mut count = all;
         while count > 0 {
-            if count < all || !self.write_timestamps(out, limit, delay, ecn) {
-                write_ack(out, None, self.numbers.descending().take(count), delay, ecn);
+            if count < all || !self.write_timestamps(out, path, limit, delay, ecn) {
+                write_ack(out, path, self.numbers.descending().take(count), delay, ecn);
             }
             if out.len() <= limit {
                 self.on_reported();
@@ -240,7 +242,8 @@ impl ReceivedPackets {
                 // The peer does not know of ranges that were left out, so they
                 // go into later ACK frames whatever becomes of this one.
                 if count == all {
-                    sent.push(SentFrame::Ack { largest });
+                    let path = path.unwrap_or(0);
+                    sent.push(SentFrame::Ack { path, largest });
                     self.unreported = RangeSet::new();
                 } else {
                     for range in self.numbers.descending().take(count) {
@@ -261,6 +264,7 @@ impl ReceivedPackets {
     fn write_timestamps(
         &mut self,
         out: &mut Vec<u8>,
+        path: Option<u32>,
         limit: usize,
         delay: u64,
         ecn: Option<EcnCounts>,
@@ -269,14 +273,21 @@ impl ReceivedPackets {
             return false;
         };
         let (ranges, times) = (self.numbers.descending(), reporter.pending());
-        let count = write_ack_with_timestamps(out, limit, ranges, delay, ecn, times);
+        let count = write_ack_with_timestamps(out, path, limit, ranges, delay, ecn, times);
         reporter.on_written(count);
         count > 0
     }
 
     #[cfg(not(feature = "receive-timestamps"))]
     #[allow(clippy::unused_self, reason = "without the extension there are none")]
-    fn write_timestamps(&self, _: &[u8], _: usize, _: u64, _: Option<EcnCounts>) -> bool {
+    fn write_timestamps(
+        &self,
+        _: &[u8],
+        _: Option<u32>,
+        _: usize,
+        _: u64,
+        _: Option<EcnCounts>,
+    ) -> bool {
         false
     }
 
@@ -359,7 +370,7 @@ mod tests {
     /// The ranges and the delay of the next ACK frame.
     fn ack(received: &mut ReceivedPackets, ms: u64, limit: usize) -> (Vec<(u64, u64)>, u64) {
         let mut out = Vec::new();
-        received.write_ack(&mut out, limit, at(ms), 3, &mut Vec::new());
+        received.write_ack(&mut out, None, limit, at(ms), 3, &mut Vec::new());
         assert!(!received.has_unacknowledged());
         let mut frames = Frames::new(&out, EncryptionLevel::OneRtt).unwrap();
         let Some(Ok(Frame::Ack(ack))) = frames.next() else {
@@ -435,7 +446,7 @@ mod tests {
         ack(&mut received, 0, 100);
         received.on_ack_acked(200);
         let mut out = Vec::new();
-        received.write_ack(&mut out, 100, at(0), 3, &mut Vec::new());
+        received.write_ack(&mut out, None, 100, at(0), 3, &mut Vec::new());
         assert!(out.is_empty());
         assert_eq!(received.deadline(), None);
     }
@@ -663,7 +674,7 @@ mod tests {
                 if random(3) == 0 {
                     let mut out = Vec::new();
                     let limit = 20 + random(60) as usize;
-                    received.write_ack(&mut out, limit, at(ms), 3, &mut sent);
+                    received.write_ack(&mut out, None, limit, at(ms), 3, &mut sent);
                     assert!(out.len() < limit);
                     for frame in Frames::new(&out, EncryptionLevel::OneRtt)
                         .into_iter()
@@ -685,11 +696,11 @@ mod tests {
                     let index = random(sent.len() as u64) as usize;
                     acked.push(sent.swap_remove(index));
                 }
-                if let Some(SentFrame::Ack { largest }) = acked.pop() {
+                if let Some(SentFrame::Ack { largest, .. }) = acked.pop() {
                     received.on_ack_acked(largest);
                 }
             }
-            received.write_ack(&mut Vec::new(), 1200, at(300), 3, &mut sent);
+            received.write_ack(&mut Vec::new(), None, 1200, at(300), 3, &mut sent);
             for range in received.numbers.descending() {
                 acknowledged.insert(*range.start()..range.end() + 1);
             }
@@ -706,9 +717,15 @@ mod tests {
             receive(&mut received, 2 * i, 0);
         }
         let mut sent = Vec::new();
-        received.write_ack(&mut Vec::new(), 50, at(0), 3, &mut sent);
+        received.write_ack(&mut Vec::new(), None, 50, at(0), 3, &mut sent);
         assert_eq!(sent, []);
-        received.write_ack(&mut Vec::new(), 500, at(0), 3, &mut sent);
-        assert_eq!(sent, [SentFrame::Ack { largest: 78 }]);
+        received.write_ack(&mut Vec::new(), None, 500, at(0), 3, &mut sent);
+        assert_eq!(
+            sent,
+            [SentFrame::Ack {
+                path: 0,
+                largest: 78
+            }]
+        );
     }
 }

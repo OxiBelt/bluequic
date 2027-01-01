@@ -1,5 +1,5 @@
-//! The timestamps in ACK_RECEIVE_TIMESTAMPS frames
-//! (draft-ietf-quic-receive-ts-04 §4.1).
+//! The timestamps in ACK_RECEIVE_TIMESTAMPS and PATH_ACK_RECEIVE_TIMESTAMPS
+//! frames (draft-ietf-quic-receive-ts-04 §4.1).
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -62,9 +62,10 @@ impl fmt::Debug for Timestamps<'_> {
     }
 }
 
-/// Appends an ACK_RECEIVE_TIMESTAMPS frame with all of `ranges`, which are as
-/// for [`write_ack`](super::write_ack), and with as many timestamps as fit
-/// into `limit`.
+/// Appends an ACK_RECEIVE_TIMESTAMPS frame, or a PATH_ACK_RECEIVE_TIMESTAMPS
+/// frame of a `path` (§5), with all of `ranges`, which are as for
+/// [`write_ack`](super::write_ack), and with as many timestamps as fit into
+/// `limit`.
 ///
 /// `timestamps` are the packet numbers with the time of each since the basis,
 /// in the unit of the peer. They come in the order of the frame: the time
@@ -73,6 +74,7 @@ impl fmt::Debug for Timestamps<'_> {
 /// is appended.
 pub(crate) fn write_ack_with_timestamps(
     out: &mut Vec<u8>,
+    path: Option<u32>,
     limit: usize,
     ranges: impl ExactSizeIterator<Item = RangeInclusive<u64>> + Clone,
     delay: u64,
@@ -83,11 +85,13 @@ pub(crate) fn write_ack_with_timestamps(
         return 0;
     };
     let start = out.len();
-    let ty = match ecn {
-        Some(_) => ty::ACK_RECEIVE_TIMESTAMPS_ECN,
-        None => ty::ACK_RECEIVE_TIMESTAMPS,
+    let ty = match (path, ecn) {
+        (None, None) => ty::ACK_RECEIVE_TIMESTAMPS,
+        (None, Some(_)) => ty::ACK_RECEIVE_TIMESTAMPS_ECN,
+        (Some(_), None) => ty::PATH_ACK_RECEIVE_TIMESTAMPS,
+        (Some(_), Some(_)) => ty::PATH_ACK_RECEIVE_TIMESTAMPS_ECN,
     };
-    write_ack_as(out, ty, None, ranges, delay, ecn);
+    write_ack_as(out, ty, path, ranges, delay, ecn);
 
     let mut size = Size::default();
     // The deltas of each range.
@@ -201,7 +205,7 @@ mod tests {
     fn write(limit: usize, ranges: &[RangeInclusive<u64>], times: &[(u64, u64)]) -> Vec<u8> {
         let mut out = Vec::new();
         let (ranges, times) = (ranges.iter().cloned(), times.iter().copied());
-        write_ack_with_timestamps(&mut out, limit, ranges, 0, None, times);
+        write_ack_with_timestamps(&mut out, None, limit, ranges, 0, None, times);
         out
     }
 
@@ -301,8 +305,15 @@ mod tests {
         };
         let mut out = vec![];
         let ranges = [7..=7].into_iter();
-        let count =
-            write_ack_with_timestamps(&mut out, 100, ranges, 9, Some(ecn), [(7, 5)].into_iter());
+        let count = write_ack_with_timestamps(
+            &mut out,
+            None,
+            100,
+            ranges,
+            9,
+            Some(ecn),
+            [(7, 5)].into_iter(),
+        );
         assert_eq!(count, 1);
         let expected = [
             &[0x83, 0x17, 0x83, 0x08, 7, 9, 0, 0][..],

@@ -148,6 +148,7 @@ pub(crate) fn client_setup(
     server_name: String,
     version: Version,
     is_second_attempt: bool,
+    max_path_id: Option<u32>,
     local_id: (ConnectionId, ResetToken),
     remote: SocketAddr,
     local: LocalAddress,
@@ -157,6 +158,7 @@ pub(crate) fn client_setup(
         chosen: version,
         available: config.versions.clone(),
     });
+    params.initial_max_path_id = max_path_id;
     let params = params.encode(Side::Client);
     let params = params.map_err(ConnectError::InvalidConfiguration)?;
     let mut remote_id = [0; INVENTED_ID];
@@ -176,6 +178,7 @@ pub(crate) fn client_setup(
         remote,
         local,
         local_id,
+        max_path_id,
         remote_id,
     })
 }
@@ -395,6 +398,7 @@ impl Connection {
             server_name,
             version,
             true,
+            self.local_max_path_id,
             (self.handshake_id, token),
             addresses.remote,
             addresses.local,
@@ -410,6 +414,7 @@ impl Connection {
         next.events = core::mem::take(&mut self.events);
         next.endpoint_events = core::mem::take(&mut self.endpoint_events);
         next.ping_pending = self.ping_pending;
+        next.wants_path = self.wants_path;
         core::mem::swap(&mut next.streams, &mut self.streams);
         next.streams.start_again();
         core::mem::swap(&mut next.datagrams, &mut self.datagrams);

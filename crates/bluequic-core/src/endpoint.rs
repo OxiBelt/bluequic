@@ -139,8 +139,8 @@ struct Entry {
     /// The server of a client without connection IDs.
     address: Option<SocketAddr>,
     tokens: Vec<(SocketAddr, HiddenToken)>,
-    /// Where the connection sends to, and the peer's connection ID.
-    remote_id: Option<(SocketAddr, ConnectionId)>,
+    /// Where the connection sends to, and the peer's connection IDs.
+    remote_ids: Vec<(SocketAddr, ConnectionId)>,
     /// The size of the datagrams that wait in the connection until its
     /// handshake starts.
     starting: Option<usize>,
@@ -438,6 +438,10 @@ impl Endpoint {
         params.stateless_reset_token = Some(local_id.1);
         params.disable_active_migration = !server.migration || !self.has_spare_ids();
         params.original_destination_connection_id = Some(incoming.dst_id);
+        if !incoming.src_id.is_empty() {
+            params.initial_max_path_id = self.max_path_id(&server.transport, &*server.crypto);
+        }
+        let max_path_id = params.initial_max_path_id;
         if let Validation::Retry { original_dst_id } = incoming.validation {
             params.original_destination_connection_id = Some(original_dst_id);
             params.retry_source_connection_id = Some(incoming.dst_id);
@@ -479,6 +483,7 @@ impl Endpoint {
             remote: incoming.remote,
             local: incoming.local,
             local_id,
+            max_path_id,
             remote_id: incoming.src_id,
         };
         let mut connection = Connection::new(setup, incoming.dst_id, now)?;
@@ -574,12 +579,14 @@ impl Endpoint {
         }
         let local_id = self.new_id()?;
         let version = config.first_version;
+        let max_path_id = self.max_path_id(&config.transport, &*config.crypto);
         let setup = client_setup(
             &self.config,
             config,
             server_name.into(),
             version,
             false,
+            max_path_id,
             local_id,
             remote,
             LocalAddress { socket, ip: None },
@@ -608,8 +615,12 @@ impl Endpoint {
         event: EndpointEvent,
     ) -> Option<ConnectionEvent> {
         match event.0 {
-            ToEndpoint::NeedIds { count, has_any } => {
-                return self.issue_ids(handle, count, has_any);
+            ToEndpoint::NeedIds {
+                path,
+                count,
+                has_any,
+            } => {
+                return self.issue_ids(handle, path, count, has_any);
             }
             ToEndpoint::Retired(id) => {
                 if let Some(entry) = self.connections.get_mut(&handle)
@@ -631,11 +642,12 @@ impl Endpoint {
                     self.reset_tokens.insert(key, handle);
                 }
             }
-            ToEndpoint::RemoteId(remote, id) => {
+            ToEndpoint::RemoteIds(ids) => {
                 let entry = self.connections.get_mut(&handle)?;
-                let old = entry.remote_id.replace((remote, id));
-                self.forget_remote_id(handle, old);
-                self.remote_ids.insert((remote, id), handle);
+                let old = core::mem::replace(&mut entry.remote_ids, ids.clone());
+                self.forget_remote_ids(handle, &old);
+                self.remote_ids
+                    .extend(ids.into_iter().map(|key| (key, handle)));
             }
             ToEndpoint::Started => self.on_started(handle),
             ToEndpoint::Drained => {
@@ -647,7 +659,7 @@ impl Endpoint {
                 for key in &entry.tokens {
                     self.reset_tokens.remove(key);
                 }
-                self.forget_remote_id(handle, entry.remote_id);
+                self.forget_remote_ids(handle, &entry.remote_ids);
                 if let Some(initial) = entry.initial {
                     self.initial_ids.remove(&initial);
                 }
@@ -659,17 +671,13 @@ impl Endpoint {
         None
     }
 
-    /// Forgets the peer's connection ID that a connection used, unless another
+    /// Forgets the peer's connection IDs that a connection used, unless another
     /// connection has the same one now.
-    fn forget_remote_id(
-        &mut self,
-        handle: ConnectionHandle,
-        key: Option<(SocketAddr, ConnectionId)>,
-    ) {
-        if let Some(key) = key
-            && self.remote_ids.get(&key) == Some(&handle)
-        {
-            self.remote_ids.remove(&key);
+    fn forget_remote_ids(&mut self, handle: ConnectionHandle, ids: &[(SocketAddr, ConnectionId)]) {
+        for key in ids {
+            if self.remote_ids.get(key) == Some(&handle) {
+                self.remote_ids.remove(key);
+            }
         }
     }
 

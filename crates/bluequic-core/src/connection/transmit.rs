@@ -26,6 +26,8 @@ const ACK_ONLY_LIMIT: u32 = 20;
 /// The exponent of the ACK Delay field: the default that the transport
 /// parameters of this endpoint leave.
 const ACK_DELAY_EXPONENT: u8 = 3;
+/// For how many addresses besides that of the current path a token is good.
+const MAX_TOKEN_ADDRESSES: usize = 7;
 /// How much longer than the connection ID a short header packet is at least,
 /// so that it looks like a stateless reset (RFC 9000 §10.3).
 const RESET_MARGIN: usize = 22;
@@ -102,30 +104,41 @@ impl Connection {
         mut limit: impl FnMut(SocketId) -> usize,
     ) -> Option<Transmit> {
         out.clear();
-        self.paced_until = None;
+        #[cfg(feature = "extended-key-update")]
+        if matches!(self.state, State::Active) {
+            // After an error the connection is closing.
+            let _ = self.start_due_exchange(now);
+        }
         let transmit = match self.state {
             // An acknowledgment alone would waste a datagram.
             State::Active if self.is_waiting_to_start() => None,
-            State::Active => self.poll_active(now, out, &mut limit),
+            State::Active => self.poll_paths(now, out, &mut limit),
             State::Closing {
                 is_pending: true, ..
-            } if limit(self.local_socket()) > 0 => self.write_close(now, out),
+            } => {
+                if let Some((id, _)) = self.schedule().into_iter().find(|(_, is_best)| *is_best) {
+                    self.select(id);
+                }
+                (limit(self.local_socket()) > 0)
+                    .then(|| self.write_close(now, out))
+                    .flatten()
+            }
             _ => None,
         };
+        self.select_first();
+        self.check_wanted_path();
         self.update_reset_tokens();
         transmit
     }
 
-    fn poll_active(
+    /// Writes the next datagrams of the current path.
+    pub(super) fn poll_active(
         &mut self,
         now: Instant,
         out: &mut Vec<u8>,
         limit: &mut dyn FnMut(SocketId) -> usize,
     ) -> Option<Transmit> {
-        #[cfg(feature = "extended-key-update")]
-        if self.start_due_exchange(now).is_err() {
-            return self.write_close(now, out);
-        }
+        self.paced_until = None;
         let other = self.other.as_ref().map(|other| other.addresses.local);
         if other.is_none_or(|local| limit(local.socket) > 0)
             && let Some(transmit) = self.write_to_other_path(now, out)
@@ -287,17 +300,17 @@ impl Connection {
             EncryptionLevel::Initial | EncryptionLevel::Handshake => has_crypto,
             EncryptionLevel::ZeroRtt => self.streams.has_pending() || self.datagrams.has_pending(),
             EncryptionLevel::OneRtt => {
-                has_crypto
-                    || self.handshake_done_pending
-                    || self.ping_pending
-                    || self.is_immediate_ack_pending()
-                    || self.tokens_pending > 0
-                    || self.local_ids.has_pending()
-                    || self.remote_ids.has_pending()
-                    || self.path.challenge.is_some_and(|c| c.is_pending)
+                self.path.challenge.is_some_and(|c| c.is_pending)
                     || self.has_response()
-                    || self.streams.has_pending()
-                    || self.datagrams.has_pending()
+                    || (self.carries_data
+                        && (has_crypto
+                            || self.handshake_done_pending
+                            || self.ping_pending
+                            || self.is_immediate_ack_pending()
+                            || self.tokens_pending > 0
+                            || self.has_multipath_frames()
+                            || self.streams.has_pending()
+                            || self.datagrams.has_pending()))
             }
         }
     }
@@ -330,9 +343,13 @@ impl Connection {
         let is_probe = self.recovery.probes(space) > 0;
         let received = &self.spaces[space as usize].received;
         let carries_acks = level != EncryptionLevel::ZeroRtt;
-        let is_ack_due = carries_acks && received.deadline().is_some_and(|at| at <= now);
+        let is_due = |deadline: Option<Instant>| deadline.is_some_and(|at| at <= now);
+        let is_ack_due = carries_acks && is_due(received.deadline());
+        let is_closing_ack_due = self.carries_data
+            && level == EncryptionLevel::OneRtt
+            && is_due(self.closing_ack_deadline());
         let sends_data = is_probe || (permit == Permit::Data && self.has_data(level));
-        if !is_ack_due && !sends_data {
+        if !is_ack_due && !is_closing_ack_due && !sends_data {
             return None;
         }
 
@@ -342,18 +359,27 @@ impl Connection {
         let payload = out.len();
         let waits = level == EncryptionLevel::OneRtt
             && sends_data
-            && self.acknowledgment_waits(limit.saturating_sub(payload), is_ack_due);
+            && self.carries_data
+            && self.acknowledgment_waits(
+                limit.saturating_sub(payload),
+                is_ack_due || is_closing_ack_due,
+            );
         let received = &mut self.spaces[space as usize].received;
+        let exponent = ACK_DELAY_EXPONENT;
         if carries_acks && !waits && (is_ack_due || received.has_unacknowledged()) {
-            let exponent = ACK_DELAY_EXPONENT;
-            received.write_ack(out, limit, now, exponent, &mut packet.frames);
+            let is_named = self.multipath.is_some() && level == EncryptionLevel::OneRtt;
+            let path_id = is_named.then_some(self.control.id);
+            received.write_ack(out, path_id, limit, now, exponent, &mut packet.frames);
+        }
+        if self.carries_data && !waits && level == EncryptionLevel::OneRtt {
+            self.write_closing_acks(now, out, limit, exponent, &mut packet.frames);
         }
         let acks_end = out.len();
         if sends_data {
             self.write_data_frames(now, level, out, limit, payload, &mut packet);
         }
         let wants_ping = level == EncryptionLevel::OneRtt
-            && ((self.ping_pending && sends_data)
+            && ((self.ping_pending && self.carries_data && sends_data)
                 || (self.ack_only >= ACK_ONLY_LIMIT && permit == Permit::Data));
         // An ACK frame leaves room for this in any datagram. Without it, a probe
         // may carry only frames that do not tell where a client is now (RFC
@@ -363,7 +389,7 @@ impl Connection {
             Frame::Ping.write(out);
         }
         packet.is_ack_eliciting = out.len() > acks_end;
-        if packet.is_ack_eliciting && level == EncryptionLevel::OneRtt {
+        if packet.is_ack_eliciting && self.carries_data && level == EncryptionLevel::OneRtt {
             self.ping_pending = false;
         }
         if out.len() == payload {
@@ -392,10 +418,17 @@ impl Connection {
             self.write_application_data(out, limit, None, &mut packet.frames);
             return;
         }
-        self.write_crypto(Space::from(level), out, limit, &mut packet.frames);
         if level != EncryptionLevel::OneRtt {
+            self.write_crypto(Space::from(level), out, limit, &mut packet.frames);
             return;
         }
+        if !self.carries_data {
+            #[cfg(feature = "ack-frequency")]
+            self.write_immediate_ack(out, limit);
+            self.write_path_frames(out, limit, self.path.addresses, packet);
+            return;
+        }
+        self.write_crypto(Space::Data, out, limit, &mut packet.frames);
         if self.handshake_done_pending && Frame::HandshakeDone.write_within(out, limit) {
             self.handshake_done_pending = false;
             packet.frames.push(SentFrame::HandshakeDone);
@@ -404,8 +437,7 @@ impl Connection {
         let frames = &mut packet.frames;
         #[cfg(feature = "ack-frequency")]
         self.write_ack_frequency(now, out, limit, frames);
-        self.remote_ids.write_frames(out, limit, frames);
-        self.local_ids.write_frames(out, limit, frames);
+        self.write_multipath_frames(out, limit, frames);
         self.write_tokens(now, out, limit, frames);
         let whole = (out.len() == acks_end).then_some(limit - payload);
         self.write_application_data(out, limit, whole, frames);
@@ -481,11 +513,20 @@ impl Connection {
         let config: &ServerConfig = config;
         while self.tokens_pending > 0 {
             let ip = self.path.addresses.remote.ip();
+            // RFC 10069 §3.1.3: whichever address the client comes back from.
+            let paths = self.open_views().map(|view| view.path);
+            let others = paths.filter(|path| path.is_validated);
+            let mut others: Vec<_> = others.map(|path| path.addresses.remote.ip()).collect();
+            others.retain(|other| *other != ip);
+            others.sort_unstable();
+            others.dedup();
+            others.truncate(MAX_TOKEN_ADDRESSES);
             let token = token::for_later(
                 config,
                 self.versions.current(),
                 &*self.endpoint.random,
                 ip,
+                &others,
                 now,
             );
             let Ok(token) = token else {
@@ -504,7 +545,7 @@ impl Connection {
     /// Writes a packet that finds out whether a larger datagram gets through
     /// (RFC 9000 §14.4). Returns its size, zero if none is due.
     fn write_mtu_probe(&mut self, now: Instant, out: &mut Vec<u8>) -> usize {
-        if !self.is_confirmed || !self.path.is_validated {
+        if !self.is_confirmed || !self.path.is_validated || !self.control.is_open {
             return 0;
         }
         let Some(size) = self.path.mtu.next_probe(now) else {
@@ -746,12 +787,14 @@ impl Connection {
         if packet.level != EncryptionLevel::OneRtt {
             LongHeader::set_length(out, packet.number_offset);
         }
-        let result = self.protection.seal(
-            packet.level,
-            packet.number,
-            &mut out[packet.start..],
-            packet.number_offset - packet.start,
-        );
+        let offset = packet.number_offset - packet.start;
+        let (number, out) = (packet.number, &mut out[packet.start..]);
+        let result = if packet.level == EncryptionLevel::OneRtt {
+            let path = self.control.id;
+            self.protection.seal_on_path(path, number, out, offset)
+        } else {
+            self.protection.seal(packet.level, number, out, offset)
+        };
         let error = match result {
             Ok(()) => return true,
             Err(SealError::LimitReached) => TransportError::new(

@@ -1,16 +1,22 @@
 //! The extensions together, and with each way to the version of QUIC.
 
+use core::num::NonZeroU32;
+
 use super::loss::Rng;
 use super::*;
 use crate::ack_frequency::AckFrequencyConfig;
 use crate::config::ServerVersions;
 use crate::receive_timestamps::ReceiveTimestampsConfig;
 
+/// The address of the client's second socket.
+const SECOND: &str = "203.0.113.7:40000";
+
 const V1: Version = Version::V1;
 const V2: Version = Version::V2;
 
 fn everything(config: &mut TransportConfig) {
     config.datagram_receive_buffer = 1 << 20;
+    config.max_paths = NonZeroU32::new(4);
     config.extended_key_update_spacing = Duration::ZERO;
     config.receive_timestamps = Some(ReceiveTimestampsConfig {
         max_per_ack: 64,
@@ -31,6 +37,7 @@ fn connect(of_server: &[Version], decision: Decision) -> Network {
     client.versions = vec![V1, V2];
     client.transport = transport(everything);
     network.connect(client);
+    network.client_sockets = vec![address(SECOND)];
     // Before the client hears from the server, and maybe starts again.
     let config = AckFrequencyConfig {
         ack_eliciting_threshold: 20,
@@ -40,8 +47,15 @@ fn connect(of_server: &[Version], decision: Decision) -> Network {
     network
 }
 
-/// Uses each extension once in both directions.
+/// Uses each extension once in both directions, and then a second path.
 fn exchange(network: &mut Network, version: Version) {
+    let (now, remote) = (network.now, address(SERVER));
+    let socket = LocalAddress {
+        socket: SocketId(1),
+        ip: None,
+    };
+    let path = network.client.conn().open_path(now, socket, remote);
+    let path = path.unwrap();
     let id = network.client.conn().open(Dir::Bidi).unwrap();
     network.client.send(id, pattern(300_000));
     for host in [&mut network.client, &mut network.server] {
@@ -63,6 +77,9 @@ fn exchange(network: &mut Network, version: Version) {
         let connection = host.conn();
         assert_eq!(connection.version(), version);
         assert_eq!(connection.key_generation(), 1);
+        let mut paths = connection.paths();
+        assert!(paths.any(|info| info.id == path && info.is_validated));
+        drop(paths);
         assert!(connection.poll_receive_timestamp().is_some());
     }
     assert!(network.client.conn().ack_frequency.has_asked());

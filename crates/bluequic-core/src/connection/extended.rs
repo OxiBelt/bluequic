@@ -62,7 +62,7 @@ impl Connection {
     pub(super) fn start_exchange(&mut self, now: Instant) -> Result<bool, Failed> {
         let permitted_at = self
             .protection
-            .extended_key_update_permitted_at(self.pto())
+            .extended_key_update_permitted_at(self.largest_pto())
             .filter(|_| !self.is_closed() && !self.extended.is_requested);
         if permitted_at.is_none_or(|at| at > now)
             || self.session.start_extended_key_update().is_err()
@@ -90,7 +90,7 @@ impl Connection {
     fn interval_ends(&self) -> Option<Instant> {
         let interval = self.config.extended_key_update_interval?;
         // If TLS refuses, this is also the time until the next attempt.
-        Some(self.extended.since? + interval.max(self.pto()))
+        Some(self.extended.since? + interval.max(self.largest_pto()))
     }
 
     /// Starts an exchange if the keys are old or nearly used up.
@@ -117,7 +117,7 @@ impl Connection {
         let due = self.interval_ends()?;
         let permitted_at = self
             .protection
-            .extended_key_update_permitted_at(self.pto())?;
+            .extended_key_update_permitted_at(self.largest_pto())?;
         Some(due.max(permitted_at))
     }
 

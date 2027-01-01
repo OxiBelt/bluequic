@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use super::{Connection, Event};
+use super::{Connection, Event, LaneView};
 use crate::cid::MAX_CID_LEN;
 use crate::config::TransportConfig;
 use crate::crypto::{EncryptionLevel, TAG_LEN};
@@ -34,8 +34,8 @@ impl Connection {
     /// before data of streams with the same or a lower one. Those with the
     /// same priority are sent in order.
     ///
-    /// One that no longer fits when its turn comes, because the path carries
-    /// less than before, is dropped.
+    /// One that no longer fits when its turn comes, because all paths that
+    /// carry data take less than before, is dropped.
     pub fn send_datagram(&mut self, data: &[u8], priority: i32) -> Result<(), SendDatagramError> {
         if self.is_closed() {
             return Err(SendDatagramError::Closed);
@@ -56,21 +56,19 @@ impl Connection {
     }
 
     /// The largest datagram that [`Self::send_datagram`] takes now, or `None`
-    /// if the peer receives none. It changes with the path.
+    /// if the peer receives none. It changes with the path. With several, it
+    /// is what each of them can carry, so a new path may lower it for a while.
     pub fn max_datagram_payload(&self) -> Option<usize> {
-        datagrams::largest_payload(self.max_sent_frame())
+        let paths = self.open_views().filter(|view| view.control.is_open);
+        let smallest = paths.map(|view| self.max_sent_frame(&view)).min();
+        datagrams::largest_payload(smallest.unwrap_or_else(|| self.max_sent_frame(&self.view())))
     }
 
-    /// The largest DATAGRAM frame that can be sent on the path in use.
-    fn max_sent_frame(&self) -> usize {
-        let peer = usize::try_from(self.max_datagram_frame).unwrap_or(usize::MAX);
-        peer.min(self.datagram_frame_room(self.path.mtu.current().into()))
-    }
-
-    /// The largest frame in a packet that has a UDP datagram of `size` bytes
-    /// for itself, whatever its packet number.
-    fn datagram_frame_room(&self, size: usize) -> usize {
-        let remote_id = self.remote_ids.get(self.path.remote_id);
+    /// The largest DATAGRAM frame that can be sent on a path, in a packet that
+    /// has a UDP datagram for itself, whatever its packet number.
+    fn max_sent_frame(&self, on: &LaneView<'_>) -> usize {
+        let size = usize::from(on.path.mtu.current());
+        let remote_id = on.remote_ids.get(on.path.remote_id);
         let id_len = remote_id.map_or(MAX_CID_LEN, |remote| remote.id.len());
         let mut header = 1 + id_len + MAX_NUMBER_LEN;
         if self.protection.can_seal(EncryptionLevel::ZeroRtt)
@@ -80,7 +78,20 @@ impl Connection {
             // IDs, the one of this endpoint, and its length (RFC 9000 §17.2.3).
             header += 4 + 2 + self.handshake_id.len() + 2;
         }
-        size.saturating_sub(header + TAG_LEN)
+        let peer = usize::try_from(self.max_datagram_frame).unwrap_or(usize::MAX);
+        peer.min(size.saturating_sub(header + TAG_LEN))
+    }
+
+    /// Whether another path that may carry data now has room for a frame of
+    /// `size` bytes.
+    fn fits_elsewhere(&self, size: usize) -> bool {
+        let best = self.schedule();
+        let mut best = best.iter().filter(|(_, is_best)| *is_best);
+        best.any(|(id, _)| {
+            let mut views = self.open_views();
+            let view = views.find(|view| view.control.id == *id && *id != self.control.id);
+            view.is_some_and(|view| size <= self.max_sent_frame(&view))
+        })
     }
 
     /// Whether an acknowledgment should wait for the packet after the next one,
@@ -88,10 +99,15 @@ impl Connection {
     /// if the last one already took the place of the datagram, so the two take
     /// turns. An MTU probe may go between them.
     pub(super) fn acknowledgment_waits(&mut self, room: usize, is_due: bool) -> bool {
+        let max = self.max_sent_frame(&self.view());
+        let next = self.datagrams.next().map(|(_, frame)| frame);
+        if next.is_some_and(|frame| frame > max) {
+            // It may be the turn of another path.
+            return false;
+        }
         let is_postponed = core::mem::take(&mut self.datagrams.is_postponed);
-        let room = room.min(self.max_sent_frame());
-        let next = self.datagrams.next().filter(|(_, frame)| *frame <= room);
-        next.is_some_and(|(_, frame)| is_postponed || (!is_due && frame + ACK_ROOM >= room))
+        let next = next.filter(|frame| *frame <= room);
+        next.is_some_and(|frame| is_postponed || (!is_due && frame + ACK_ROOM >= room.min(max)))
     }
 
     /// Fills a packet with datagrams and what streams have to send, up to a
@@ -108,10 +124,13 @@ impl Connection {
         if !self.streams.write_control_frames(out, limit, frames) {
             return;
         }
-        let max = self.max_sent_frame();
+        let max = self.max_sent_frame(&self.view());
         while let Some((priority, size)) = self.datagrams.next() {
             if size > max {
-                // The path carries less than when it was queued.
+                if self.fits_elsewhere(size) {
+                    break;
+                }
+                // The paths carry less than when it was queued.
                 self.datagrams.pop();
                 continue;
             }

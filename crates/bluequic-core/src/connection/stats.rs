@@ -46,7 +46,8 @@ pub struct PathStats {
 }
 
 impl Connection {
-    /// The state of the path in use.
+    /// The state of the path in use. If there are several, this is the open one
+    /// with the lowest ID.
     pub fn path_stats(&self) -> PathStats {
         let state = &self.path.state;
         let (rtt, congestion) = (&state.rtt, &state.congestion);

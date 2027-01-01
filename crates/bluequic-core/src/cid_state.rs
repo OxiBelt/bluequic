@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use crate::cid::{ConnectionId, ResetToken};
 use crate::error::{TransportError, TransportErrorCode};
-use crate::frame::{Frame, NewConnectionId, SentFrame, ty};
+use crate::frame::{Frame, NewConnectionId, PathFrame, SentFrame, ty};
 use crate::range_set::RangeSet;
 
 fn violation(reason: &'static str) -> TransportError {
@@ -65,6 +65,41 @@ impl LocalIds {
             limit: 1,
             pending: BTreeSet::new(),
         }
+    }
+
+    /// Starts without any, for a path ID that no path uses yet.
+    pub(crate) fn unused(limit: u64) -> Self {
+        let mut ids = Self {
+            active: BTreeMap::new(),
+            next_sequence: 0,
+            outdated: 0,
+            renew_again: false,
+            first_unsent: 0,
+            limit: 0,
+            pending: BTreeSet::new(),
+        };
+        ids.set_limit(limit);
+        ids
+    }
+
+    /// Whether the peer may send packets to this connection ID.
+    pub(crate) fn contains(&self, id: &[u8]) -> bool {
+        self.active.values().any(|local| local.id.as_slice() == id)
+    }
+
+    /// All that the peer did not retire.
+    pub(crate) fn all(&self) -> impl Iterator<Item = ConnectionId> + '_ {
+        self.active.values().map(|local| local.id)
+    }
+
+    /// The sequence number of the next one.
+    pub(crate) fn next_sequence(&self) -> u64 {
+        self.next_sequence
+    }
+
+    /// Whether the peer may know of one that it can use.
+    pub(crate) fn has_sent(&self) -> bool {
+        self.active.range(..self.first_unsent).next().is_some()
     }
 
     /// Whether the endpoint uses zero-length connection IDs, of which there is
@@ -176,24 +211,32 @@ impl LocalIds {
         !self.pending.is_empty()
     }
 
+    /// Writes the frames that are pending. With a `path`, they are those of
+    /// multiple paths and name it (RFC 10069 §3.2).
     pub(crate) fn write_frames(
         &mut self,
         out: &mut Vec<u8>,
         limit: usize,
+        path: Option<u32>,
         sent: &mut Vec<SentFrame>,
     ) {
         while let Some(sequence) = self.pending.first().copied() {
             if let Some(local) = self.active.get(&sequence) {
-                let frame = Frame::NewConnectionId(NewConnectionId {
+                let new = NewConnectionId {
                     sequence,
                     retire_prior_to: local.retire_prior_to,
                     id: local.id,
                     reset_token: local.token,
-                });
+                };
+                let frame = match path.map(u64::from) {
+                    Some(path) => Frame::Multipath(PathFrame::NewConnectionId { path, new }),
+                    None => Frame::NewConnectionId(new),
+                };
                 if !frame.write_within(out, limit) {
                     return;
                 }
-                sent.push(SentFrame::NewConnectionId { sequence });
+                let path = path.unwrap_or(0);
+                sent.push(SentFrame::NewConnectionId { path, sequence });
                 self.first_unsent = self.first_unsent.max(sequence + 1);
             }
             self.pending.pop_first();
@@ -253,6 +296,30 @@ impl RemoteIds {
             pending: BTreeSet::new(),
             unacknowledged: BTreeSet::new(),
         }
+    }
+
+    /// Starts without any, for a path ID that no path uses yet.
+    pub(crate) fn unused(limit: usize) -> Self {
+        Self {
+            unused: BTreeMap::new(),
+            used: BTreeMap::new(),
+            limit,
+            retire_prior_to: 0,
+            retired: RangeSet::new(),
+            pending: BTreeSet::new(),
+            unacknowledged: BTreeSet::new(),
+        }
+    }
+
+    /// Whether [`Self::take`] has one to give.
+    pub(crate) fn has_unused(&self) -> bool {
+        !self.unused.is_empty() || self.is_zero_length()
+    }
+
+    /// The sequence number after the highest one that arrived.
+    pub(crate) fn next_sequence(&self) -> u64 {
+        let known = self.known().map(|(sequence, ..)| sequence + 1).max();
+        known.unwrap_or(0).max(self.retire_prior_to)
     }
 
     /// The connection ID with this sequence number, if a path uses it.
@@ -388,17 +455,24 @@ impl RemoteIds {
         !self.pending.is_empty()
     }
 
+    /// Writes the frames that are pending, as [`LocalIds::write_frames`] does.
     pub(crate) fn write_frames(
         &mut self,
         out: &mut Vec<u8>,
         limit: usize,
+        path: Option<u32>,
         sent: &mut Vec<SentFrame>,
     ) {
         while let Some(sequence) = self.pending.first().copied() {
-            if !(Frame::RetireConnectionId { sequence }).write_within(out, limit) {
+            let frame = match path.map(u64::from) {
+                Some(path) => Frame::Multipath(PathFrame::RetireConnectionId { path, sequence }),
+                None => Frame::RetireConnectionId { sequence },
+            };
+            if !frame.write_within(out, limit) {
                 return;
             }
-            sent.push(SentFrame::RetireConnectionId { sequence });
+            let path = path.unwrap_or(0);
+            sent.push(SentFrame::RetireConnectionId { path, sequence });
             self.pending.pop_first();
             self.unacknowledged.insert(sequence);
         }

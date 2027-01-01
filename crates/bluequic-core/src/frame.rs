@@ -63,6 +63,10 @@ pub(crate) mod ty {
     pub(crate) const ACK_RECEIVE_TIMESTAMPS: u64 = 0x0317_8307;
     #[cfg(feature = "receive-timestamps")]
     pub(crate) const ACK_RECEIVE_TIMESTAMPS_ECN: u64 = 0x0317_8308;
+    #[cfg(feature = "receive-timestamps")]
+    pub(crate) const PATH_ACK_RECEIVE_TIMESTAMPS: u64 = 0x0317_8309;
+    #[cfg(feature = "receive-timestamps")]
+    pub(crate) const PATH_ACK_RECEIVE_TIMESTAMPS_ECN: u64 = 0x0317_830a;
     /// draft-ietf-quic-reliable-stream-reset §4.
     pub(crate) const RESET_STREAM_AT: u64 = 0x24;
     /// RFC 9221 §4. The data extends to the end of the packet.
@@ -82,12 +86,15 @@ pub(crate) mod ty {
     pub(crate) const PATH_CIDS_BLOCKED: u64 = 0x3e7c;
 }
 
-/// The frame types of connections with multiple paths (RFC 10069 §4).
+/// The frame types of connections with multiple paths (RFC 10069 §4,
+/// draft-ietf-quic-receive-ts-04 §5).
 pub(crate) const fn is_multipath(ty: u64) -> bool {
-    matches!(
-        ty,
-        ty::PATH_ACK | ty::PATH_ACK_ECN | ty::PATH_ABANDON..=ty::PATH_CIDS_BLOCKED
-    )
+    match ty {
+        ty::PATH_ACK | ty::PATH_ACK_ECN | ty::PATH_ABANDON..=ty::PATH_CIDS_BLOCKED => true,
+        #[cfg(feature = "receive-timestamps")]
+        ty::PATH_ACK_RECEIVE_TIMESTAMPS | ty::PATH_ACK_RECEIVE_TIMESTAMPS_ECN => true,
+        _ => false,
+    }
 }
 
 /// A frame, borrowing its data from the packet.
@@ -233,6 +240,11 @@ impl PathFrame<'_> {
     /// The type on the wire.
     pub(crate) const fn ty(&self) -> u64 {
         match self {
+            #[cfg(feature = "receive-timestamps")]
+            Self::Ack { ack, .. } if ack.timestamps.is_some() => match ack.ecn {
+                Some(_) => ty::PATH_ACK_RECEIVE_TIMESTAMPS_ECN,
+                None => ty::PATH_ACK_RECEIVE_TIMESTAMPS,
+            },
             Self::Ack { ack, .. } if ack.ecn.is_some() => ty::PATH_ACK_ECN,
             Self::Ack { .. } => ty::PATH_ACK,
             Self::Abandon { .. } => ty::PATH_ABANDON,

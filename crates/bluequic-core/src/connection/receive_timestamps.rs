@@ -1,9 +1,9 @@
 //! The calls of the Receive Timestamps extension.
 
-use super::{Connection, ConnectionEvent, ToConnection};
+use super::{Connection, ConnectionEvent, PathId, ToConnection};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{Ack, ty};
-use crate::receive_timestamps::ReceiveTimestamp;
+use crate::receive_timestamps::{ReceiveTimestamp, Reporter};
 use crate::recovery::Outcome;
 use crate::time::Instant;
 
@@ -32,7 +32,17 @@ impl Connection {
         self.receive_timestamps.poll()
     }
 
-    /// Processes the timestamps that came with an ACK frame.
+    /// What to tell the peer of the packets on one path, if it wants that. All
+    /// paths have the same basis (§6.1 of the draft).
+    pub(super) fn new_reporter(&self) -> Option<Reporter> {
+        let reports = self.config.report_receive_timestamps;
+        reports
+            .then(|| Reporter::new(&self.peer, self.timestamp_basis))
+            .flatten()
+    }
+
+    /// Processes the timestamps that came with an ACK frame for the current
+    /// path.
     pub(super) fn on_receive_timestamps(
         &mut self,
         now: Instant,
@@ -50,12 +60,13 @@ impl Connection {
                 None => Ok(()),
             };
         };
+        let path = PathId(self.control.id);
         let reader = &mut self.receive_timestamps;
-        reader.on_delivered(now, &outcome.delivered);
+        reader.on_delivered(now, path, &outcome.delivered);
         let Some(timestamps) = &ack.timestamps else {
             return Ok(());
         };
-        let result = reader.on_frame(timestamps, config);
+        let result = reader.on_frame(path, timestamps, config);
         result.map_err(|error| error.with_frame_type(ty::ACK_RECEIVE_TIMESTAMPS))
     }
 }

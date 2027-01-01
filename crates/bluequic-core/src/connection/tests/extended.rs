@@ -141,6 +141,58 @@ fn keys_change_on_a_lossy_network() {
     assert!(network.client.received[&to_client] == (pattern(2_000_000), true));
 }
 
+/// RFC 10069 §2.4: all paths share the keys, but not the packet numbers.
+#[test]
+fn keys_change_for_all_paths() {
+    let several = |config: &mut TransportConfig| {
+        eager(config);
+        config.max_paths = core::num::NonZeroU32::new(4);
+    };
+    let mut network = Network::connected(server(20, several), client(30, several));
+    let second = address("203.0.113.7:40000");
+    network.client_sockets = vec![second];
+    let (now, local) = (
+        network.now,
+        LocalAddress {
+            socket: SocketId(1),
+            ip: None,
+        },
+    );
+    let path = network.client.conn().open_path(now, local, address(SERVER));
+    assert!(path.is_ok());
+    network.run(ms(200));
+
+    let to_server = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(to_server, pattern(2_000_000));
+    let to_client = network.server.conn().open(Dir::Uni).unwrap();
+    network.server.send(to_client, pattern(2_000_000));
+    let (mut count, mut started) = (0_u32, 0);
+    let mut used = [0_u32; 2];
+    for round in 0..200 {
+        started += u32::from(update(&mut network, round % 3 == 0));
+        network.run_with(ms(50), &mut |packet| {
+            count = count.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let random = count >> 16;
+            let is_second = packet.from == second || packet.to == second;
+            used[usize::from(is_second)] += 1;
+            // The second path is four times as slow, and both lose packets.
+            packet.arrives += ms(if is_second { 30 } else { 0 });
+            random % 20 != 0
+        });
+    }
+    network.run(ms(5_000));
+    assert!(started > 20, "{started}");
+    assert!(used.iter().all(|count| *count > 500), "{used:?}");
+    let generation = network.client.conn().key_generation();
+    assert_generation(&mut network, generation);
+    assert!(generation > 20, "{generation}");
+    assert!(network.server.received[&to_server] == (pattern(2_000_000), true));
+    assert!(network.client.received[&to_client] == (pattern(2_000_000), true));
+    for host in [&mut network.client, &mut network.server] {
+        assert_eq!(host.conn().paths().count(), 2);
+    }
+}
+
 #[test]
 fn keys_are_replaced_at_the_interval() {
     let interval = |config: &mut TransportConfig| {

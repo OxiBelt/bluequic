@@ -88,13 +88,14 @@ pub(crate) fn for_retry(
     Ok(token)
 }
 
-/// A token for later connections from `ip` in the same version. The port of a client is another
-/// one each time (RFC 9000 §8.1.3).
+/// A token for later connections in the same version, from `ip` or one of
+/// `others`. The port of a client is another one each time (RFC 9000 §8.1.3).
 pub(crate) fn for_later(
     config: &ServerConfig,
     version: Version,
     random: &dyn RandomSource,
     ip: IpAddr,
+    others: &[IpAddr],
     now: Instant,
 ) -> Result<Vec<u8>, CryptoError> {
     let mut plaintext = plaintext(LATER, config, version, now);
@@ -102,6 +103,9 @@ pub(crate) fn for_later(
     let mut id = TokenId::default();
     random.fill(&mut id)?;
     plaintext.extend_from_slice(&id);
+    for ip in others {
+        put_ip(&mut plaintext, *ip);
+    }
     let mut token = Vec::new();
     config.token_key.seal(&plaintext, CONTEXT, &mut token)?;
     Ok(token)
@@ -147,13 +151,16 @@ fn parse(
     } else {
         config.token_lifetime
     };
-    let is_valid = issued_in == version
-        && ip == *expected_ip
+    let is_usable = issued_in == version
         && issued <= now.saturating_add(CLOCK_SKEW)
         && now <= issued.saturating_add(lifetime);
+    let mut is_valid = is_usable && ip == *expected_ip;
 
     if kind == LATER {
         let id = reader.array().ok()?;
+        while let Ok(other) = reader.array::<16>() {
+            is_valid |= is_usable && other == *expected_ip;
+        }
         return is_valid.then_some(Validation::Earlier(id));
     }
     let port = u16::from_be_bytes(reader.array().ok()?);
@@ -246,7 +253,7 @@ mod tests {
 
         let random = TestCrypto::new(3);
         let ip = remote(REMOTE).ip();
-        let token = for_later(&config, version, &random, ip, at(100)).unwrap();
+        let token = for_later(&config, version, &random, ip, &[], at(100)).unwrap();
         assert!(matches!(check(&token, version), Validation::Earlier(_)));
         assert_eq!(check(&token, Version::V1), Validation::None);
     }
@@ -255,8 +262,9 @@ mod tests {
     fn a_token_for_later_is_good_for_any_port() {
         let config = server_config(1);
         let random = TestCrypto::new(3);
-        let token = for_later(&config, Version::V1, &random, remote(REMOTE).ip(), at(100)).unwrap();
-        let again = for_later(&config, Version::V1, &random, remote(REMOTE).ip(), at(100)).unwrap();
+        let ip = remote(REMOTE).ip();
+        let token = for_later(&config, Version::V1, &random, ip, &[], at(100)).unwrap();
+        let again = for_later(&config, Version::V1, &random, ip, &[], at(100)).unwrap();
         assert_ne!(token, again);
         let check = |token: &[u8], address, secs| {
             validate(
@@ -275,6 +283,16 @@ mod tests {
         assert_eq!(check(&token, REMOTE, 700_000), Validation::None);
         assert_eq!(check(&token[1..], REMOTE, 100), Validation::None);
         assert_eq!(check(&[], REMOTE, 100), Validation::None);
+        // One for several paths (RFC 10069 §3.1.3).
+        let others = ["192.0.2.9", "2001:db8::9"].map(|ip| ip.parse().unwrap());
+        let ip = remote(REMOTE).ip();
+        let several = for_later(&config, Version::V1, &random, ip, &others, at(100)).unwrap();
+        for address in ["192.0.2.1:7", "192.0.2.9:7", "[2001:db8::9]:7"] {
+            let result = check(&several, address, 1000);
+            assert!(matches!(result, Validation::Earlier(_)), "{address}");
+            assert_eq!(check(&several, address, 700_000), Validation::None);
+        }
+        assert_eq!(check(&several, "192.0.2.2:7", 1000), Validation::None);
 
         let mut other = server_config(2);
         assert_eq!(

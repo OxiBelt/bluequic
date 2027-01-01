@@ -30,6 +30,7 @@ mod hostile;
 mod ids;
 mod loss;
 mod migration;
+mod multipath;
 mod network;
 mod partial;
 mod quic_bit;

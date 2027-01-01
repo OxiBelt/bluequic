@@ -4,11 +4,11 @@ use alloc::vec::Vec;
 use core::net::SocketAddr;
 
 use super::path::{Addresses, Path};
-use super::{Connection, ConnectionError, Role, ToEndpoint};
+use super::{Connection, Role, ToEndpoint};
 use crate::cid::ConnectionId;
 use crate::datagram::{LocalAddress, SocketId};
 use crate::error::TransportError;
-use crate::recovery::Space;
+use crate::recovery::{Fingerprint, Space};
 use crate::time::Instant;
 use crate::transport_parameters::PreferredAddress;
 
@@ -71,7 +71,12 @@ impl Connection {
         }
     }
 
-    fn new_path(&mut self, addresses: Addresses, remote_id: u64, is_validated: bool) -> Path {
+    pub(super) fn new_path(
+        &mut self,
+        addresses: Addresses,
+        remote_id: u64,
+        is_validated: bool,
+    ) -> Path {
         let generation = self.next_generation;
         self.next_generation += 1;
         let mut path = Path::new(&self.config, addresses, remote_id, generation, is_validated);
@@ -264,7 +269,9 @@ impl Connection {
             if !was_validated {
                 self.issue_tokens();
             }
-            self.expand_validation(now, true)?;
+            if self.expand_validation(now, true)? {
+                self.on_path_works();
+            }
         } else if self.other.as_ref().is_some_and(answers) {
             if let Some(other) = &mut self.other {
                 other.is_validated = true;
@@ -321,8 +328,10 @@ impl Connection {
         }
         if self.path.is_validation_over(now) {
             self.path.challenge = None;
-            if !self.path.is_validated {
-                self.return_to_earlier_path();
+            if !self.control.is_open {
+                self.on_path_failed(now);
+            } else if !self.path.is_validated {
+                self.return_to_earlier_path(now);
             }
         } else if self.path.needs_challenge(now) {
             self.path.renew_challenge(self.random_u64()?.to_ne_bytes());
@@ -332,9 +341,9 @@ impl Connection {
 
     /// The peer does not answer at its new address: go on with the last one
     /// that was validated (RFC 9000 §9.3.2).
-    fn return_to_earlier_path(&mut self) {
+    fn return_to_earlier_path(&mut self, now: Instant) {
         let Some(mut path) = self.other.take_if(|other| other.is_validated) else {
-            self.abandon(ConnectionError::TimedOut);
+            self.on_path_failed(now);
             return;
         };
         path.restart(self.next_generation);
@@ -394,10 +403,13 @@ impl Connection {
 
     /// Tells the endpoint which reset tokens count (RFC 9000 §10.3.1).
     pub(super) fn update_reset_tokens(&mut self) {
-        let paths = core::iter::once(&self.path).chain(&self.other);
+        let paths = self.open_views().flat_map(|view| {
+            let paths = core::iter::once(view.path).chain(view.other);
+            paths.map(move |path| (path, view.remote_ids))
+        });
         let tokens: Vec<_> = paths
-            .filter_map(|path| {
-                let token = self.remote_ids.get(path.remote_id)?.token?;
+            .filter_map(|(path, ids)| {
+                let token = ids.get(path.remote_id)?.token?;
                 Some((path.addresses.remote, token))
             })
             .collect();
@@ -406,24 +418,48 @@ impl Connection {
             self.endpoint_events
                 .push_back(ToEndpoint::ResetTokens(tokens));
         }
-        self.announce_remote_id();
+        self.announce_remote_ids();
     }
 
-    /// Tells the endpoint which connection ID a datagram of this connection
-    /// carries, to recognise one that a router dropped.
-    fn announce_remote_id(&mut self) {
+    /// Tells the endpoint which connection IDs the datagrams of this connection
+    /// carry, to recognise one that a router dropped.
+    fn announce_remote_ids(&mut self) {
         // Without larger datagrams than the minimum, nothing follows.
         if self.config.mtu_discovery.is_none() || !self.is_confirmed || self.is_closed() {
             return;
         }
-        let Some(id) = self.remote_ids.get(self.path.remote_id) else {
-            return;
-        };
-        let (remote, id) = (self.path.addresses.remote, id.id);
-        if self.announced_id != Some((remote, id)) {
-            self.announced_id = Some((remote, id));
-            let event = ToEndpoint::RemoteId(remote, id);
-            self.endpoint_events.push_back(event);
+        let ids: Vec<_> = self
+            .open_views()
+            .filter_map(|view| {
+                let id = view.remote_ids.get(view.path.remote_id)?.id;
+                Some((view.path.addresses.remote, id))
+            })
+            .collect();
+        if ids != self.announced_ids {
+            self.announced_ids.clone_from(&ids);
+            self.endpoint_events.push_back(ToEndpoint::RemoteIds(ids));
+        }
+    }
+
+    /// Learns that a router dropped a datagram to `remote`, if one of the
+    /// packets in flight is the one that it quotes.
+    pub(super) fn on_packet_too_big(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        limit: u16,
+        fingerprint: &Fingerprint,
+    ) {
+        let paths = self.open_views();
+        let paths = paths.filter(|view| view.path.addresses.remote == remote);
+        let paths: Vec<_> = paths.map(|view| view.control.id).collect();
+        for id in paths {
+            self.with_path(id, |connection| {
+                let path = &mut connection.path;
+                if let Some(size) = connection.recovery.find_size(fingerprint, &path.state) {
+                    path.on_packet_too_big(now, size, limit);
+                }
+            });
         }
     }
 

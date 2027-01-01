@@ -198,7 +198,8 @@ pub struct TransportConfig {
     pub grease_quic_bit: bool,
     /// How many paths the connection may have at a time (RFC 10069). `None`,
     /// the default, keeps to one path and does not offer the extension to the
-    /// peer; `Some(1)` offers it, so that the peer can prepare for more.
+    /// peer; `Some(1)` offers it, so that the peer can prepare for more. More
+    /// than 64 count as 64.
     ///
     /// This endpoint keeps separate packet numbers, connection IDs and
     /// congestion control for each path, so the number bounds the memory that a
