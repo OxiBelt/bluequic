@@ -127,3 +127,11 @@ pub(crate) async fn echo(connection: Connection) {
         });
     }
 }
+
+/// Has `len` bytes echoed on a new stream.
+pub(crate) async fn exchange(client: &Connection, len: usize) {
+    let (mut send, mut recv) = client.open_bi().await.unwrap();
+    let data = pattern(len);
+    let ((), received) = tokio::join!(send_all(&mut send, &data), read_all(&mut recv));
+    assert!(received == data);
+}

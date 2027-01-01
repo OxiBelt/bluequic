@@ -403,12 +403,18 @@ lock that nobody holds while waiting.
   is not used: someone set the clock. Datagrams that the kernel coalesced have
   one time.
 
-An endpoint follows peers that move, and has sockets of three kinds:
+- **Connection IDs.** `Endpoint::set_connection_ids` replaces the generator of a
+  running endpoint, for example when the configuration of the load balancer
+  changes. The endpoint's task then has its connections renew theirs, 32 every
+  10 ms.
+
+An endpoint follows peers that move, and has sockets of four kinds:
 
 | Socket | Receives for | Closes |
 |---|---|---|
 | Main | All connections; new ones start and arrive here | When `Endpoint::rebind` puts another one in its place, it becomes an old one |
-| Added (`EndpointBuilder::add_socket`) | A server's preferred address; clients can connect here too | With the endpoint |
+| Built in (`EndpointBuilder::add_socket`) | A server's preferred address; clients can connect here too | With the endpoint |
+| Added (`Endpoint::add_socket`) | Connections that start or arrive here, for example over a second network of the device | When it fails; `LocalSocket::retire` makes it an old one |
 | Old | The connections and undecided attempts that still need it; new attempts are refused | When none is left |
 
 - **Moving.** After `rebind`, connections that this side started go on from the
@@ -416,9 +422,11 @@ An endpoint follows peers that move, and has sockets of three kinds:
   them until something arrives at the new one. Connections that this side
   accepted stay, because the address of a server does not change (RFC 9000 §9),
   and so do those to a server that forbids moving or has no connection IDs.
-- **Failure.** If the main or an added socket keeps failing, the endpoint ends.
-  If an old one does, only the connections that cannot move away from it are
-  lost, by their idle timeout.
+  Connections from an added socket (`Endpoint::connect_from`) stay there, unless
+  it was closed.
+- **Failure.** If the main or a built-in socket keeps failing, the endpoint ends.
+  If an added or old one does, only the connections that cannot move away from it
+  are lost, by their idle timeout.
 - **Preferred address.** The application names it in
   `ServerConfig::preferred_address`, because the endpoint cannot tell the
   public address of a socket. One socket will do if it receives for both
@@ -499,7 +507,7 @@ contradiction.
 | Packet protection state (`PacketProtection`) | Implemented |
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
 | Connection IDs from a generator, and replacing them | Implemented; tested on a simulated network |
-| Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included |
+| Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included; a test simulates one with two Tokio servers |
 | Multiple paths (RFC 10069) | Implemented in `bluequic-core`; tested on a simulated network with the `testing` session. No effect with browntls yet, which has no way to build the nonce of RFC 10069 §2.4 |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
@@ -508,7 +516,7 @@ contradiction.
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |
 | Congestion control and datagram size with Tokio's timers and sockets | Implemented; tested on a simulated network, and by hand between Linux network namespaces with a small MTU and a slow link |
-| Moving an endpoint to another socket, a socket for the preferred address | Implemented; tested on a simulated network and on loopback |
+| Moving an endpoint to another socket, a socket for the preferred address, sockets added while the endpoint runs | Implemented; tested on a simulated network and on loopback |
 | Tokio endpoints, connections and streams | Implemented; tested on a simulated network and on loopback, there also by hand against quinn 0.11 |
 | Certificate status lookups (`ocsp`) | Implemented; tested in [Docker](../tests/e2e/README.md) against the OCSP responders of OpenSSL and cfssl |
 | TLS failures and session data in `bluequic-tokio` | Implemented |

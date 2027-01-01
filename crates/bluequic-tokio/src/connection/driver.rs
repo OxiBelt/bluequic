@@ -5,23 +5,23 @@ use std::future::Future;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bluequic_core::{
-    Connection as Transport, ConnectionEvent, ConnectionHandle, EndpointEvent, Instant, SocketId,
-    Transmit, VarInt,
+    Connection as Transport, ConnectionEvent, ConnectionHandle, EndpointEvent, Instant, Transmit,
+    VarInt,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Sleep, sleep_until};
 
 use super::Shared;
 use crate::clock::Clock;
-use crate::endpoint::{InUse, Links};
+use crate::endpoint::{InUse, Links, SocketLink};
 use crate::error::ConnectionError;
 use crate::session::SessionDriver;
-use crate::socket::{DatagramSocket, DatagramTooLarge, Writable};
+use crate::socket::{DatagramTooLarge, Writable};
 
 /// The most datagrams handled, and the most send operations made, before the
 /// task lets others run.
@@ -58,8 +58,8 @@ pub(crate) enum ReportKind {
 #[derive(Debug)]
 pub(crate) enum Answer {
     Transport(ConnectionEvent),
-    /// The endpoint moved to this socket.
-    Socket(SocketId, Weak<dyn DatagramSocket>),
+    /// The endpoint moved to this socket or got it in addition.
+    Socket(SocketLink),
 }
 
 /// What the endpoint's task sends to a connection's task.
@@ -112,7 +112,7 @@ impl ConnectionDriver {
     ) -> Self {
         Self {
             in_use: InUse {
-                current: transport.local_socket(),
+                current: vec![transport.local_socket()],
                 last_heard: sockets.last_main(),
             },
             shared: Shared::new(transport, clock),
@@ -145,12 +145,12 @@ impl ConnectionDriver {
                 Poll::Ready(Some(Answer::Transport(event))) => {
                     state.transport.handle_event(self.clock.now(), event);
                 }
-                Poll::Ready(Some(Answer::Socket(id, socket))) => {
-                    self.sockets.add_main(id, socket);
+                Poll::Ready(Some(Answer::Socket(link))) => {
+                    self.wants_move |= link.is_main && state.transport.side().is_client();
+                    self.sockets.add(link);
                     if self.sockets.may_fragment() {
                         state.transport.disable_mtu_discovery();
                     }
-                    self.wants_move = state.transport.side().is_client();
                 }
                 Poll::Ready(None) => return Err(ConnectionError::EndpointStopped),
                 Poll::Pending => break,
@@ -202,6 +202,10 @@ impl ConnectionDriver {
             return;
         }
         let state = &mut *self.shared.lock();
+        if !self.sockets.follows_main(state.transport.local_socket()) {
+            self.wants_move = false;
+            return;
+        }
         let (now, socket) = (self.clock.now(), self.sockets.last_main());
         if state.transport.change_local_address(now, socket) {
             self.wants_move = false;
@@ -213,13 +217,14 @@ impl ConnectionDriver {
 
     /// Tells the endpoint which sockets are in use, if that changed.
     fn report_sockets(&mut self) {
-        let in_use = InUse {
-            current: self.shared.lock().transport.local_socket(),
-            last_heard: self.sockets.last_main(),
-        };
-        if in_use != self.in_use {
-            self.in_use = in_use;
-            let report = ReportKind::Sockets(in_use);
+        let current = self.shared.lock().transport.local_socket();
+        let last_heard = self.sockets.last_main();
+        if self.in_use.current != [current] || self.in_use.last_heard != last_heard {
+            self.in_use = InUse {
+                current: vec![current],
+                last_heard,
+            };
+            let report = ReportKind::Sockets(self.in_use.clone());
             let _ = self.outbox.send((self.handle, report));
         }
     }

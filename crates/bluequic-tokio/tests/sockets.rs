@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use bluequic_tokio::bluequic::{ConnectionError as Lost, TransportErrorCode, VarInt};
 use bluequic_tokio::socket::{DatagramSocket, UdpSocket};
-use bluequic_tokio::{Connection, ConnectionError, Endpoint};
+use bluequic_tokio::{ConnectionError, Endpoint};
 use network::{Conditions, Network};
 use peers::*;
 use tokio::time::{sleep, timeout};
@@ -35,14 +35,6 @@ fn preferring(preferred: SocketAddr) -> bluequic_tokio::bluequic::ServerConfig {
     let mut config = server_config();
     config.preferred_address = (Some(preferred), None);
     config
-}
-
-/// Has `len` bytes echoed on a new stream.
-async fn exchange(client: &Connection, len: usize) {
-    let (mut send, mut recv) = client.open_bi().await.unwrap();
-    let data = pattern(len);
-    let ((), received) = tokio::join!(send_all(&mut send, &data), read_all(&mut recv));
-    assert!(received == data);
 }
 
 fn is_refusal(error: &ConnectionError) -> bool {
