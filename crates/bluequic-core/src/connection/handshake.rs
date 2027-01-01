@@ -53,6 +53,7 @@ pub(crate) fn local_parameters(
         #[cfg(feature = "receive-timestamps")]
         receive_timestamps_exponent: (config.receive_timestamps.as_ref())
             .map_or(0, |config| config.exponent()),
+        grease_quic_bit: config.grease_quic_bit,
         ..TransportParameters::default()
     }
 }
@@ -197,6 +198,9 @@ impl Connection {
         let peer = TransportParameters::decode(!self.side, encoded)?;
         self.check_peer_ids(&peer)?;
         self.check_versions(&peer)?;
+        if peer.grease_quic_bit && self.config.grease_quic_bit {
+            self.quic_bit.grease();
+        }
         self.path.mtu.set_peer_max(peer.max_udp_payload_size);
         self.local_ids.set_limit(peer.active_connection_id_limit);
         if let Some(token) = peer.stateless_reset_token {

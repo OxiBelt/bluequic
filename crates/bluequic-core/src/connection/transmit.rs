@@ -11,7 +11,7 @@ use crate::crypto::{EncryptionLevel, SealError, TAG_LEN};
 use crate::datagram::Transmit;
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{Frame, SentFrame};
-use crate::packet::{LongHeader, LongType, PacketNumber, ShortHeader};
+use crate::packet::{FIXED_BIT, LongHeader, LongType, PacketNumber, ShortHeader};
 use crate::recovery::{Fingerprint, SentPacket, Snapshot, Space};
 use crate::time::Instant;
 use crate::token;
@@ -652,6 +652,9 @@ impl Connection {
         if out.len() + MIN_ROOM + TAG_LEN > end {
             out.truncate(start);
             return None;
+        }
+        if self.quic_bit.is_cleared(&*self.endpoint.random) {
+            out[start] &= !FIXED_BIT;
         }
         Some(OpenPacket {
             level,

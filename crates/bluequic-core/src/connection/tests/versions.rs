@@ -28,7 +28,7 @@ fn client(versions: &[Version]) -> ClientConfig {
 /// The types and versions of the packets with long headers in a datagram.
 fn packets_in(mut datagram: &[u8]) -> Vec<(Option<LongType>, Version)> {
     let mut packets = Vec::new();
-    while let Ok(packet) = Packet::parse(datagram, 8) {
+    while let Ok(packet) = Packet::parse(datagram, 8, true) {
         match packet.kind {
             PacketKind::Long { ty, version, .. } => packets.push((Some(ty), version)),
             PacketKind::Retry { version, .. } => packets.push((None, version)),

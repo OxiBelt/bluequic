@@ -19,12 +19,19 @@ mod closing;
 mod datagrams;
 #[cfg(feature = "extended-key-update")]
 mod extended;
+#[cfg(all(
+    feature = "ack-frequency",
+    feature = "extended-key-update",
+    feature = "receive-timestamps"
+))]
+mod extensions;
 mod handshake;
 mod hostile;
 mod loss;
 mod migration;
 mod network;
 mod partial;
+mod quic_bit;
 #[cfg(feature = "receive-timestamps")]
 mod receive_timestamps;
 mod versions;

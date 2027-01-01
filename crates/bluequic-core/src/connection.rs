@@ -38,6 +38,7 @@ mod handshake;
 mod migration;
 mod mtu;
 mod path;
+mod quic_bit;
 mod receive;
 #[cfg(feature = "receive-timestamps")]
 mod receive_timestamps;
@@ -52,6 +53,7 @@ pub use error::{ConnectError, ConnectionError};
 pub(crate) use handshake::local_parameters;
 pub(crate) use mtu::MIN_MTU;
 use path::{Addresses, Path};
+use quic_bit::QuicBit;
 pub use stats::PathStats;
 pub(crate) use versions::client_setup;
 use versions::{Restart, Versions};
@@ -258,6 +260,7 @@ pub(crate) enum SetupRole {
 pub struct Connection {
     side: Side,
     versions: Versions,
+    quic_bit: QuicBit,
     endpoint: Arc<EndpointConfig>,
     config: Arc<TransportConfig>,
     role: Role,
@@ -413,6 +416,7 @@ impl Connection {
         let mut connection = Self {
             side,
             versions,
+            quic_bit: QuicBit::default(),
             path: Path::new(&config, addresses, 0, 0, is_validated),
             first_local: setup.local,
             streams: Streams::new(side, stream_config(&config)),

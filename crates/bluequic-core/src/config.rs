@@ -182,6 +182,16 @@ pub struct TransportConfig {
     ///
     /// [`ReadError::Reset`]: crate::ReadError::Reset
     pub reset_stream_at: bool,
+    /// Whether to take packets with any value of the QUIC bit, the second
+    /// highest bit of the first byte, and to send them to a peer that takes
+    /// them too (RFC 9287). Otherwise the bit is always 1. The default is
+    /// `true`.
+    ///
+    /// It has to be `false` if something tells QUIC from other protocols by
+    /// this bit, such as an application that uses the same socket for several.
+    /// A server that turns it off may miss packets of clients that still
+    /// remember it, for up to seven days.
+    pub grease_quic_bit: bool,
 }
 
 impl Default for TransportConfig {
@@ -213,6 +223,7 @@ impl Default for TransportConfig {
             datagram_receive_buffer: 0,
             datagram_send_buffer: 1 << 20,
             reset_stream_at: true,
+            grease_quic_bit: true,
         }
     }
 }

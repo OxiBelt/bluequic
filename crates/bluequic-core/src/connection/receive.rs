@@ -84,7 +84,8 @@ impl Connection {
         let mut rest = data.as_mut_slice();
         let mut first_dst_id = None;
         let mut is_genuine = false;
-        while let Ok(packet) = Packet::parse(rest, self.endpoint.connection_id_len) {
+        let id_len = self.endpoint.connection_id_len;
+        while let Ok(packet) = Packet::parse(rest, id_len, self.config.grease_quic_bit) {
             let (bytes, next) = rest.split_at_mut(packet.len);
             rest = next;
             // RFC 9000 §12.2: other packets do not belong to the connection.
@@ -129,7 +130,7 @@ impl Connection {
                 received_at: waiting.received_at,
             };
             let id_len = self.endpoint.connection_id_len;
-            if let Ok(packet) = Packet::parse(&waiting.packet, id_len)
+            if let Ok(packet) = Packet::parse(&waiting.packet, id_len, self.config.grease_quic_bit)
                 && let Err(error) = self.on_packet(now, meta, &packet, &mut waiting.packet)
             {
                 self.fail(now, error);
