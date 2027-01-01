@@ -29,7 +29,7 @@ class MarkdownLinksTests(unittest.TestCase):
     def write(self, name, text, *, track=True):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
         if track:
             subprocess.run(
                 ["git", "-C", str(self.root), "add", "--", name], check=True
