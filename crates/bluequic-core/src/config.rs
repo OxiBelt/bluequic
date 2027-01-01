@@ -62,6 +62,11 @@ pub enum CongestionControl {
     /// and is as fast as NewReno on others. It is the default.
     #[default]
     Cubic,
+    /// BBR version 3 (draft-ietf-ccwg-bbr-07), an experiment. It estimates the
+    /// rate of the network and sends that fast. The queues that it causes are
+    /// short, and random losses slow it down less than the others.
+    #[cfg(feature = "bbr")]
+    Bbr,
 }
 
 /// How connections behave. Both sides have one; most values are this

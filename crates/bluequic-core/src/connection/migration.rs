@@ -76,6 +76,10 @@ impl Connection {
         self.next_generation += 1;
         let mut path = Path::new(&self.config, addresses, remote_id, generation, is_validated);
         path.mtu.set_peer_max(self.peer.max_udp_payload_size);
+        // Without a random number, the next one that matters fails.
+        if let Ok(seed) = self.random_u64() {
+            path.state.congestion.set_seed(seed);
+        }
         path
     }
 

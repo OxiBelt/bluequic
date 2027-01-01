@@ -22,5 +22,9 @@ extended-key-update = []
 # the facade does not offer it.
 testing = []
 
+# BBR congestion control (`CongestionControl::Bbr`), an experiment: its
+# specification is a draft.
+bbr = []
+
 [lints]
 workspace = true

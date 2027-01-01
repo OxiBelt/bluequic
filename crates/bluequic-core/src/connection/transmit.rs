@@ -12,7 +12,7 @@ use crate::datagram::Transmit;
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{Frame, SentFrame};
 use crate::packet::{LongHeader, LongType, PacketNumber, ShortHeader};
-use crate::recovery::{Fingerprint, SentPacket, Space};
+use crate::recovery::{Fingerprint, SentPacket, Snapshot, Space};
 use crate::time::Instant;
 use crate::token;
 
@@ -762,6 +762,7 @@ impl Connection {
             zero_rtt: packet.level == EncryptionLevel::ZeroRtt,
             path: self.path.state.generation,
             fingerprint: packet.fingerprint,
+            snapshot: Snapshot::default(),
             frames: packet.frames,
         });
         let space = Space::from(packet.level);

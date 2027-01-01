@@ -58,6 +58,7 @@ impl Fixture {
             zero_rtt: false,
             path: self.path.generation,
             fingerprint: number.to_be_bytes(),
+            snapshot: Snapshot::default(),
             frames: vec![SentFrame::Crypto(number..number + 1)],
         };
         self.recovery
@@ -381,7 +382,7 @@ fn late_packets_do_not_undo_a_mark() {
         f.send(Space::Data, 0);
     }
     f.ack(Space::Data, &[4..=11], 100).unwrap();
-    f.path.congestion.on_mark(at(101), at(0), &f.path.rtt);
+    f.path.congestion.on_marks(at(101), at(0), 1, &f.path.rtt);
     f.ack(Space::Data, &[0..=11], 102).unwrap();
     assert_eq!(f.path.congestion.window(), 8400);
 }

@@ -26,7 +26,7 @@ bluequic          the crate applications depend on; no code of its own
 
 | Crate | Standards | I/O |
 |---|---|---|
-| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406 and RFC 9438 | None: time, randomness and datagrams come from the caller |
+| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406, RFC 9438 and draft-ietf-ccwg-bbr-07 | None: time, randomness and datagrams come from the caller |
 | `bluequic-tls` | RFC 9001 and RFC 9846, through browntls | None |
 | `bluequic-tokio` | The I/O of the same standards | Sockets and timers at the root; files and network for TLS in `tls` |
 | `bluequic` | None of its own | None |
@@ -47,6 +47,7 @@ to the facade in the change that adds it to one of those crates;
 |---|---|---|
 | `std` (default) | all but `bluequic-tokio`, which needs `std` | Links the standard library |
 | `alloc` | `bluequic-core`, `bluequic-tls` | Gates nothing: `alloc` is always used |
+| `bbr` | `bluequic-core` | BBR congestion control (`CongestionControl::Bbr`), an experiment because its specification is a draft |
 | `tls` (default) | facade, `bluequic-tokio` | `bluequic::tls`, and the I/O crate's `tls` module |
 | `tokio` | facade | `bluequic::tokio` |
 | `ocsp` | `bluequic-tokio` | Certificate status lookups through an HTTP callback of the application; turns on `tls` and, in the facade, `tokio` |
@@ -246,8 +247,9 @@ Decisions that the RFCs leave open:
 | Preferred address | A client probes it once the handshake is confirmed and moves there when it answers. If the client moves meanwhile, it starts the probe again from its new address. |
 | `disable_active_migration` | It covers the address of the handshake only (RFC 9000 §18.2): at the preferred address, a client may change its address, and a server accepts it from any. |
 | Clients that move | `Connection::change_local_address` moves at once, without a probe first, because the old path may be gone. |
-| Congestion control | `TransportConfig::congestion_control` chooses the algorithm: CUBIC (RFC 9438), the default, or NewReno (RFC 9002). All of them pace, and up to 2 ms of sending may leave at once, so that timers do not limit the rate. |
+| Congestion control | `TransportConfig::congestion_control` chooses the algorithm: CUBIC (RFC 9438), the default, NewReno (RFC 9002) or, with the feature `bbr`, BBR (draft-ietf-ccwg-bbr-07). All of them pace, and up to 2 ms of sending may leave at once, so that timers do not limit the rate. |
 | CUBIC | HyStart++ (RFC 9406) ends the first slow start. Time in which the application has too little to send does not let the window grow (RFC 9438 §4.2). If all packets whose loss reduced the window arrive after all, the window comes back (RFC 9438 §4.9.2). |
+| BBR | As the draft says, except for these: ECN-CE marks count as lost packets, which the draft leaves open. State is saved for late packets once for each recovery period, as the text of §5.5.11 says and not the pseudocode. Data that waits for flow control counts as too little data, like that of a slow application. Up to 2 ms of sending may leave at once, or ten datagrams if that is more, instead of 1 ms or two datagrams. A cycle without a sample of the rate keeps the old one. Networks that hold less than four datagrams are probed as if they held four. |
 | ECN | Packets are marked ECT(0) until validation fails (RFC 9000 §13.4). A CE mark counts as a sign of congestion like a loss, but nothing is sent again. |
 
 ## The Tokio I/O layer
@@ -375,6 +377,7 @@ contradiction.
 | Streams, flow control, connection IDs | Implemented |
 | Loss detection, pacing, ECN validation, ACK generation | Implemented |
 | CUBIC with HyStart++, NewReno | Implemented; tested on a simulated link that queues, drops and marks datagrams |
+| BBR (`bbr`) | Implemented as an experiment; tested like CUBIC, with one connection on the link |
 | Packet protection state (`PacketProtection`) | Implemented |
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |

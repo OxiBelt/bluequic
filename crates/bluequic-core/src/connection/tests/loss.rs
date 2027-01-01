@@ -1,6 +1,7 @@
 //! Networks that lose, reorder and change datagrams.
 
 use super::*;
+use crate::config::CongestionControl;
 
 /// A generator of numbers that look random.
 pub(super) struct Rng(u64);
@@ -93,6 +94,24 @@ fn small_windows_do_not_stop_the_data() {
         server.transport = small.clone();
         client.transport = small.clone();
         survive(seed, server, client, false);
+    }
+}
+
+#[test]
+fn data_arrives_with_every_congestion_controller() {
+    let algorithms = [
+        CongestionControl::NewReno,
+        #[cfg(feature = "bbr")]
+        CongestionControl::Bbr,
+    ];
+    for algorithm in algorithms {
+        let config = transport(|config| config.congestion_control = algorithm);
+        for seed in 200..220 {
+            let (mut server, mut client) = (server_config(), client_config());
+            server.transport = config.clone();
+            client.transport = config.clone();
+            survive(seed, server, client, false);
+        }
     }
 }
 

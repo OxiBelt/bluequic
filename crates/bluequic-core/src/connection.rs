@@ -392,6 +392,7 @@ impl Connection {
         };
         let random = connection.random_u64()?;
         connection.path.spin = random & 1 == 1;
+        connection.path.state.congestion.set_seed(random);
         connection.skip_at = 1 + (random >> 1) % 64;
         if side.is_client() {
             connection.offer_zero_rtt()?;
