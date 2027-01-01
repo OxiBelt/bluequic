@@ -51,6 +51,12 @@ pub(crate) fn local_parameters(
         }),
         #[cfg(feature = "ack-frequency")]
         min_ack_delay: crate::ack_frequency::min_ack_delay(config),
+        #[cfg(feature = "receive-timestamps")]
+        max_receive_timestamps_per_ack: (config.receive_timestamps.as_ref())
+            .map_or(0, |config| config.max_per_ack.into()),
+        #[cfg(feature = "receive-timestamps")]
+        receive_timestamps_exponent: (config.receive_timestamps.as_ref())
+            .map_or(0, |config| config.exponent()),
         ..TransportParameters::default()
     }
 }
@@ -203,6 +209,11 @@ impl Connection {
             }
             let (id, token) = (preferred.connection_id, preferred.stateless_reset_token);
             self.remote_ids.add_preferred(id, token);
+        }
+        #[cfg(feature = "receive-timestamps")]
+        if self.config.report_receive_timestamps {
+            let reporter = crate::receive_timestamps::Reporter::new(&peer, self.timestamp_basis);
+            self.spaces[Space::Data as usize].received.reporter = reporter;
         }
         self.peer = peer;
         self.has_peer_parameters = true;

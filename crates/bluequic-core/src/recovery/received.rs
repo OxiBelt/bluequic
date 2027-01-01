@@ -1,10 +1,13 @@
 //! Received packets and when to acknowledge them (RFC 9000 §13.2).
 
 use alloc::vec::Vec;
+use core::ops::Range;
 use core::time::Duration;
 
 use super::Space;
 use crate::datagram::EcnCodepoint;
+#[cfg(feature = "receive-timestamps")]
+use crate::frame::write_ack_with_timestamps;
 use crate::frame::{EcnCounts, SentFrame, write_ack};
 use crate::range_set::RangeSet;
 use crate::time::Instant;
@@ -53,6 +56,9 @@ pub(crate) struct Arrival {
     pub(crate) ecn: Option<EcnCodepoint>,
     /// Whether the peer asked to acknowledge it at once.
     pub(crate) immediate: bool,
+    /// What to tell a peer that asks when it arrived.
+    #[cfg(feature = "receive-timestamps")]
+    pub(crate) timestamp: Instant,
 }
 
 /// The packets received in one packet number space.
@@ -60,6 +66,8 @@ pub(crate) struct Arrival {
 pub(crate) struct ReceivedPackets {
     /// What to acknowledge.
     numbers: RangeSet,
+    /// Those that no ACK frame had yet.
+    unreported: RangeSet,
     /// Packets below this number are not accepted any more, because their
     /// ranges are forgotten.
     floor: u64,
@@ -77,6 +85,9 @@ pub(crate) struct ReceivedPackets {
     reported: Option<(u64, Instant)>,
     /// When to send an ACK frame at the latest.
     deadline: Option<Instant>,
+    /// What the peer should know of the times when packets arrived.
+    #[cfg(feature = "receive-timestamps")]
+    pub(crate) reporter: Option<crate::receive_timestamps::Reporter>,
 }
 
 impl ReceivedPackets {
@@ -101,11 +112,14 @@ impl ReceivedPackets {
         } = arrival;
         let ranges = self.numbers.range_count();
         self.numbers.insert(number..number + 1);
+        self.unreported.insert(number..number + 1);
         self.new_ranges += usize::from(self.numbers.range_count() > ranges);
-        if self.numbers.range_count() > MAX_RANGES
-            && let Some(range) = self.numbers.pop_first()
+        self.forget_old_ranges();
+        // Late packets that fill many gaps between two ACK frames.
+        if self.unreported.range_count() > MAX_RANGES
+            && let Some(range) = self.unreported.pop_first()
         {
-            self.floor = self.floor.max(range.end);
+            self.forget_unreported(range);
         }
         if self.largest.is_none_or(|(largest, _)| largest < number) {
             self.largest = Some((number, received));
@@ -123,6 +137,13 @@ impl ReceivedPackets {
             return;
         }
         self.is_marked = is_marked;
+        // The peer may not remember other packets.
+        #[cfg(feature = "receive-timestamps")]
+        if self.numbers.contains(number)
+            && let Some(reporter) = &mut self.reporter
+        {
+            reporter.on_received(number, arrival.timestamp);
+        }
 
         let is_first = self.unacknowledged == 0;
         self.unacknowledged += 1;
@@ -187,8 +208,8 @@ impl ReceivedPackets {
         self.unacknowledged > 0
     }
 
-    /// Writes an ACK frame if `out` does not become longer than `limit`,
-    /// leaving out the oldest ranges if necessary.
+    /// Writes an ACK frame if `out` stays shorter than `limit`, leaving out the
+    /// oldest ranges if necessary. The byte that stays is for a PING frame.
     pub(crate) fn write_ack(
         &mut self,
         out: &mut Vec<u8>,
@@ -202,6 +223,7 @@ impl ReceivedPackets {
             self.on_reported();
             return;
         };
+        let limit = limit.saturating_sub(1);
         let delay = now.saturating_duration_since(received).as_micros() >> delay_exponent;
         let delay = u64::try_from(delay).unwrap_or(u64::MAX).min((1 << 62) - 1);
         let ecn = Some(self.counts).filter(|counts| *counts != EcnCounts::default());
@@ -209,7 +231,9 @@ impl ReceivedPackets {
         let all = self.numbers.range_count();
         let mut count = all;
         while count > 0 {
-            write_ack(out, self.numbers.descending().take(count), delay, ecn);
+            if count < all || !self.write_timestamps(out, limit, delay, ecn) {
+                write_ack(out, self.numbers.descending().take(count), delay, ecn);
+            }
             if out.len() <= limit {
                 self.on_reported();
                 self.reported = Some((largest, now));
@@ -217,6 +241,11 @@ impl ReceivedPackets {
                 // go into later ACK frames whatever becomes of this one.
                 if count == all {
                     sent.push(SentFrame::Ack { largest });
+                    self.unreported = RangeSet::new();
+                } else {
+                    for range in self.numbers.descending().take(count) {
+                        self.unreported.remove(*range.start()..range.end() + 1);
+                    }
                 }
                 return;
             }
@@ -225,17 +254,75 @@ impl ReceivedPackets {
         }
     }
 
+    /// Writes an ACK frame with timestamps instead of a usual one, if there are
+    /// any and it has room for at least one. The peer gets all ranges, so each
+    /// packet with a timestamp was acknowledged now or before.
+    #[cfg(feature = "receive-timestamps")]
+    fn write_timestamps(
+        &mut self,
+        out: &mut Vec<u8>,
+        limit: usize,
+        delay: u64,
+        ecn: Option<EcnCounts>,
+    ) -> bool {
+        let Some(reporter) = &mut self.reporter else {
+            return false;
+        };
+        let (ranges, times) = (self.numbers.descending(), reporter.pending());
+        let count = write_ack_with_timestamps(out, limit, ranges, delay, ecn, times);
+        reporter.on_written(count);
+        count > 0
+    }
+
+    #[cfg(not(feature = "receive-timestamps"))]
+    #[allow(clippy::unused_self, reason = "without the extension there are none")]
+    fn write_timestamps(&self, _: &[u8], _: usize, _: u64, _: Option<EcnCounts>) -> bool {
+        false
+    }
+
     fn on_reported(&mut self) {
         self.unacknowledged = 0;
         self.new_ranges = 0;
         self.deadline = None;
     }
 
+    fn forget_old_ranges(&mut self) {
+        while self.numbers.range_count() > MAX_RANGES
+            && let Some(range) = self.numbers.pop_first()
+        {
+            self.floor = self.floor.max(range.end);
+            self.forget_unreported(range);
+        }
+    }
+
+    /// Gives up on reporting packets, for which there are too many ranges.
+    fn forget_unreported(&mut self, range: Range<u64>) {
+        #[cfg(feature = "receive-timestamps")]
+        if let Some(reporter) = &mut self.reporter {
+            reporter.forget(&range);
+        }
+        self.unreported.remove(range);
+    }
+
     /// Stops acknowledging what an acknowledged ACK frame covered (RFC 9000
-    /// §13.2.4).
+    /// §13.2.4). Its largest number was this one.
     pub(crate) fn on_ack_acked(&mut self, largest: u64) {
         self.numbers.remove(0..largest + 1);
         self.floor = self.floor.max(largest + 1);
+        // Packets that arrived after the frame was sent were not in it.
+        let late = self.unreported.overlapping(0..largest + 1);
+        for range in late {
+            self.numbers.insert(range);
+        }
+        // The ACK Delay belongs to the largest number that arrived, so this one
+        // must stay the largest in the next frame. The peer takes no sample
+        // of the round-trip time from it again.
+        if !self.numbers.is_empty()
+            && let Some((largest, _)) = self.largest
+        {
+            self.numbers.insert(largest..largest + 1);
+        }
+        self.forget_old_ranges();
     }
 }
 
@@ -264,6 +351,8 @@ mod tests {
             ack_eliciting: true,
             ecn: None,
             immediate: false,
+            #[cfg(feature = "receive-timestamps")]
+            timestamp: at(ms),
         }
     }
 
@@ -336,12 +425,14 @@ mod tests {
         let (ranges, _) = ack(&mut received, 0, 50);
         assert_eq!((ranges[0], ranges.len()), ((198, 198), 16));
 
+        ack(&mut received, 0, 1000);
         received.on_ack_acked(190);
         assert!(received.is_duplicate(189));
         assert_eq!(ack(&mut received, 0, 100).0.len(), 4);
         assert_eq!(received.largest(), Some(198));
 
         receive(&mut received, 200, 0);
+        ack(&mut received, 0, 100);
         received.on_ack_acked(200);
         let mut out = Vec::new();
         received.write_ack(&mut out, 100, at(0), 3, &mut Vec::new());
@@ -506,6 +597,106 @@ mod tests {
             }
         }
         assert!(reported.range_count() >= 500 - MAX_NEW_RANGES);
+    }
+
+    /// Also if they belong below the numbers of an ACK frame that the peer has.
+    #[test]
+    fn late_packets_are_reported() {
+        let mut received = ReceivedPackets::default();
+        #[cfg(feature = "receive-timestamps")]
+        {
+            let peer = crate::TransportParameters {
+                max_receive_timestamps_per_ack: 9,
+                ..crate::TransportParameters::default()
+            };
+            received.reporter = crate::receive_timestamps::Reporter::new(&peer, at(0));
+        }
+        for number in 1..=5 {
+            receive(&mut received, number, 1);
+        }
+        assert_eq!(ack(&mut received, 1, 100).0, [(1, 5)]);
+        receive(&mut received, 0, 2);
+        received.on_ack_acked(5);
+        assert_eq!(received.deadline(), Some(at(2)));
+        // The delay is that of packet 5.
+        assert_eq!(
+            ack(&mut received, 9, 100),
+            (alloc::vec![(5, 5), (0, 0)], 1000)
+        );
+        received.on_ack_acked(5);
+        assert!(received.numbers.is_empty() && received.is_duplicate(3));
+        receive(&mut received, 6, 10);
+        assert_eq!(ack(&mut received, 10, 100).0, [(6, 6)]);
+    }
+
+    /// Whatever the order of events, a packet is acknowledged before it is
+    /// forgotten and before the peer learns when it arrived.
+    #[test]
+    fn nothing_is_forgotten_before_it_was_acknowledged() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) % below
+        };
+        for _ in 0..200 {
+            let mut received = ReceivedPackets::default();
+            #[cfg(feature = "receive-timestamps")]
+            {
+                let peer = crate::TransportParameters {
+                    max_receive_timestamps_per_ack: 1 + random(20),
+                    ..crate::TransportParameters::default()
+                };
+                received.reporter = crate::receive_timestamps::Reporter::new(&peer, at(0));
+            }
+            let mut acknowledged = RangeSet::new();
+            let mut arrived = Vec::new();
+            let mut sent = Vec::new();
+            let mut acked = Vec::new();
+            for ms in 0..300 {
+                let number = (ms / 2 + random(20)).saturating_sub(10);
+                if !received.is_duplicate(number) {
+                    receive(&mut received, number, ms);
+                    arrived.push(number);
+                }
+                if random(3) == 0 {
+                    let mut out = Vec::new();
+                    let limit = 20 + random(60) as usize;
+                    received.write_ack(&mut out, limit, at(ms), 3, &mut sent);
+                    assert!(out.len() < limit);
+                    for frame in Frames::new(&out, EncryptionLevel::OneRtt)
+                        .into_iter()
+                        .flatten()
+                    {
+                        let Ok(Frame::Ack(ack)) = frame else {
+                            panic!("{frame:?}");
+                        };
+                        for range in ack.ranges() {
+                            acknowledged.insert(*range.start()..range.end() + 1);
+                        }
+                        #[cfg(feature = "receive-timestamps")]
+                        for (number, _) in ack.timestamps.iter().flat_map(|t| t.deltas()) {
+                            assert!(acknowledged.contains(number), "{number}");
+                        }
+                    }
+                }
+                if random(4) == 0 && !sent.is_empty() {
+                    let index = random(sent.len() as u64) as usize;
+                    acked.push(sent.swap_remove(index));
+                }
+                if let Some(SentFrame::Ack { largest }) = acked.pop() {
+                    received.on_ack_acked(largest);
+                }
+            }
+            received.write_ack(&mut Vec::new(), 1200, at(300), 3, &mut sent);
+            for range in received.numbers.descending() {
+                acknowledged.insert(*range.start()..range.end() + 1);
+            }
+            for number in arrived {
+                assert!(acknowledged.contains(number), "{number}");
+            }
+        }
     }
 
     #[test]

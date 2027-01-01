@@ -98,6 +98,12 @@ fn parse_body<'a>(r: &mut Reader<'a>, ty: u64) -> Result<Frame<'a>, Malformed> {
         }
         ty::PING => Frame::Ping,
         ty::ACK | ty::ACK_ECN => Frame::Ack(ack(r, ty == ty::ACK_ECN)?),
+        #[cfg(feature = "receive-timestamps")]
+        ty::ACK_RECEIVE_TIMESTAMPS | ty::ACK_RECEIVE_TIMESTAMPS_ECN => {
+            let mut ack = ack(r, ty == ty::ACK_RECEIVE_TIMESTAMPS_ECN)?;
+            ack.timestamps = Some(timestamps(r, ack.largest)?);
+            Frame::Ack(ack)
+        }
         ty::RESET_STREAM => Frame::ResetStream {
             id: stream_id(r)?,
             error_code: error_code(r)?,
@@ -208,6 +214,29 @@ fn ack<'a>(r: &mut Reader<'a>, has_ecn: bool) -> Result<Ack<'a>, Malformed> {
     };
     Ack::new(largest, delay, first_range, ranges, ecn)
         .map_err(|_| Malformed::encoding("ACK range below packet number zero"))
+}
+
+/// The Receive Timestamps fields (draft-ietf-quic-receive-ts-04 §4.1).
+#[cfg(feature = "receive-timestamps")]
+fn timestamps<'a>(r: &mut Reader<'a>, largest: u64) -> Result<super::Timestamps<'a>, Malformed> {
+    let ranges = r.varint()?;
+    let start = *r;
+    let mut count = 0;
+    // Counts larger than the packet fail at the end of the input.
+    for _ in 0..ranges {
+        let first = largest.checked_sub(r.varint()?);
+        let more = r.varint()?;
+        if first.and_then(|first| first.checked_sub(more)).is_none() {
+            return Err(Malformed::encoding(
+                "timestamp of a packet number below zero",
+            ));
+        }
+        for _ in 0..=more {
+            r.varint()?;
+            count += 1;
+        }
+    }
+    Ok(super::Timestamps::new(largest, count, start.until(r)))
 }
 
 fn new_connection_id(r: &mut Reader<'_>) -> Result<NewConnectionId, Malformed> {

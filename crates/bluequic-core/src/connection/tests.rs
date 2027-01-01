@@ -23,6 +23,8 @@ mod hostile;
 mod loss;
 mod migration;
 mod network;
+#[cfg(feature = "receive-timestamps")]
+mod receive_timestamps;
 
 use network::{Decision, Network, bidi, uni};
 

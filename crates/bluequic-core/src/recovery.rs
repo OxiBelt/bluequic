@@ -128,6 +128,15 @@ impl SentPacket {
             snapshot: self.snapshot,
         }
     }
+
+    #[cfg(feature = "receive-timestamps")]
+    fn delivered(&self, number: u64) -> crate::receive_timestamps::Delivered {
+        crate::receive_timestamps::Delivered {
+            number,
+            size: self.size,
+            sent: self.time,
+        }
+    }
 }
 
 /// The bytes of a protected packet from its packet number on.
@@ -186,6 +195,9 @@ pub(crate) struct Outcome {
     pub(crate) lost: Vec<SentFrame>,
     /// Whether the frame acknowledged a packet for the first time.
     pub(crate) is_new: bool,
+    /// The packets that arrived, as far as this is news.
+    #[cfg(feature = "receive-timestamps")]
+    pub(crate) delivered: Vec<crate::receive_timestamps::Delivered>,
     /// The sizes of MTU probes that arrived and that were lost.
     pub(crate) acked_probe: Option<u16>,
     pub(crate) lost_probe: Option<u16>,
@@ -331,6 +343,8 @@ impl Recovery {
                     continue;
                 };
                 outcome.is_new = true;
+                #[cfg(feature = "receive-timestamps")]
+                outcome.delivered.push(packet.delivered(number));
                 any_ack_eliciting |= packet.ack_eliciting;
                 if newest.is_none_or(|(newest, ..)| newest < number) {
                     newest = Some((number, packet.time, packet.path));
@@ -351,6 +365,8 @@ impl Recovery {
                 let Some(LostPacket { packet, event, .. }) = sent.lost.remove(&number) else {
                     continue;
                 };
+                #[cfg(feature = "receive-timestamps")]
+                outcome.delivered.push(packet.delivered(number));
                 if packet.path == path.generation {
                     // The path reorders this much. A number that was left out
                     // did not overtake anything.

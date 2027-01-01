@@ -11,10 +11,14 @@ use crate::types::{Dir, StreamId};
 mod ack;
 mod parse;
 mod sent;
+#[cfg(feature = "receive-timestamps")]
+mod timestamps;
 
 pub(crate) use ack::{Ack, EcnCounts, write_ack};
 pub(crate) use parse::Frames;
 pub(crate) use sent::SentFrame;
+#[cfg(feature = "receive-timestamps")]
+pub(crate) use timestamps::{MAX_TIMESTAMP, Timestamps, write_ack_with_timestamps};
 
 /// Frame types (RFC 9000 §12.4, Table 3).
 pub(crate) mod ty {
@@ -52,6 +56,11 @@ pub(crate) mod ty {
     pub(crate) const IMMEDIATE_ACK: u64 = 0x1f;
     #[cfg(feature = "ack-frequency")]
     pub(crate) const ACK_FREQUENCY: u64 = 0xaf;
+    /// draft-ietf-quic-receive-ts-04 §4. ACK frames with receive timestamps.
+    #[cfg(feature = "receive-timestamps")]
+    pub(crate) const ACK_RECEIVE_TIMESTAMPS: u64 = 0x0317_8307;
+    #[cfg(feature = "receive-timestamps")]
+    pub(crate) const ACK_RECEIVE_TIMESTAMPS_ECN: u64 = 0x0317_8308;
 }
 
 /// A frame, borrowing its data from the packet.
@@ -348,6 +357,8 @@ pub(crate) const fn is_known(ty: u64) -> bool {
         0..=ty::HANDSHAKE_DONE => true,
         #[cfg(feature = "ack-frequency")]
         ty::IMMEDIATE_ACK | ty::ACK_FREQUENCY => true,
+        #[cfg(feature = "receive-timestamps")]
+        ty::ACK_RECEIVE_TIMESTAMPS | ty::ACK_RECEIVE_TIMESTAMPS_ECN => true,
         _ => false,
     }
 }
@@ -372,6 +383,8 @@ pub(crate) const fn is_permitted(ty: u64, level: EncryptionLevel) -> bool {
             // The client cannot know yet that the server supports them.
             #[cfg(feature = "ack-frequency")]
             ty::IMMEDIATE_ACK | ty::ACK_FREQUENCY => false,
+            #[cfg(feature = "receive-timestamps")]
+            ty::ACK_RECEIVE_TIMESTAMPS | ty::ACK_RECEIVE_TIMESTAMPS_ECN => false,
             _ => true,
         },
     }

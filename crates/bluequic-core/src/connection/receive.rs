@@ -29,6 +29,9 @@ struct Meta {
     datagram_len: usize,
     /// How long it waited for its keys.
     waited: Duration,
+    /// When it arrived, for the peer.
+    #[cfg(feature = "receive-timestamps")]
+    received_at: Instant,
 }
 
 /// An opened packet that is being processed.
@@ -51,6 +54,8 @@ impl Connection {
             ecn: datagram.ecn,
             datagram_len: datagram.data.len(),
             waited: Duration::ZERO,
+            #[cfg(feature = "receive-timestamps")]
+            received_at: datagram.received_at.min(now),
         };
         if matches!(self.state, State::Draining { .. } | State::Drained)
             || !self.accepts_from(&meta.addresses)
@@ -119,6 +124,8 @@ impl Connection {
                 ecn: waiting.ecn,
                 datagram_len: waiting.datagram_len,
                 waited: now.saturating_duration_since(waiting.since),
+                #[cfg(feature = "receive-timestamps")]
+                received_at: waiting.received_at,
             };
             let id_len = self.endpoint.connection_id_len;
             if let Ok(packet) = Packet::parse(&waiting.packet, id_len)
@@ -184,6 +191,8 @@ impl Connection {
                         ecn: meta.ecn,
                         datagram_len: meta.datagram_len,
                         since: now - meta.waited,
+                        #[cfg(feature = "receive-timestamps")]
+                        received_at: meta.received_at,
                         packet: bytes.to_vec(),
                     });
                 }
@@ -265,6 +274,8 @@ impl Connection {
                 number: packet.number,
                 // The delay to report includes the wait for the keys (§13.2.5).
                 received: now - meta.waited,
+                #[cfg(feature = "receive-timestamps")]
+                timestamp: meta.received_at,
                 ack_eliciting: is_ack_eliciting,
                 ecn: meta.ecn,
                 immediate: is_immediate,
@@ -431,6 +442,10 @@ impl Connection {
         if packet.level == EncryptionLevel::OneRtt {
             let (largest, generation) = (ack.largest, packet.key_generation);
             self.protection.on_ack_received(largest, generation, now)?;
+        }
+        #[cfg(feature = "receive-timestamps")]
+        if space == Space::Data {
+            self.on_receive_timestamps(now, ack, &outcome)?;
         }
         self.on_outcome(now, space, &outcome);
         Ok(())
