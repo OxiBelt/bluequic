@@ -170,7 +170,8 @@ packets, an application protocol, and a permitted 0-RTT limit.
   the browntls error from the session.
 - **0-RTT.** A server stores its transport parameters with each ticket. It
   refuses 0-RTT if one went down that the client may have relied on (RFC 9000
-  §7.4.1).
+  §7.4.1), or if the ticket names an extension that it does not know, because
+  a later version of bluequic made it.
 - **Choice of the configuration.** With a `ServerConfigChooser` in place of
   the `ServerConfig`, the application chooses one for each connection by its
   ClientHello, or refuses the client with an alert. The choice is immediate or a
@@ -442,6 +443,7 @@ contradiction.
 | Crate layout, features, `crypto` traits, `testing` session | Implemented |
 | Packets, frames, transport parameters | Codecs implemented |
 | Streams, flow control, connection IDs | Implemented |
+| Datagrams (RFC 9221) and stream resets with partial delivery (draft-ietf-quic-reliable-stream-reset) | Frames, transport parameters and the interface of `bluequic-core`; no endpoint announces them yet |
 | Loss detection, pacing, ECN validation, ACK generation | Implemented |
 | CUBIC with HyStart++, NewReno | Implemented; tested on a simulated link that queues, drops and marks datagrams |
 | BBR (`bbr`) | Implemented as an experiment; tested like CUBIC, with one connection on the link |

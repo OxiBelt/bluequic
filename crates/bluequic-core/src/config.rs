@@ -160,6 +160,27 @@ pub struct TransportConfig {
     /// packets. The default is `true`.
     #[cfg(feature = "receive-timestamps")]
     pub report_receive_timestamps: bool,
+    /// How many bytes of received datagrams may wait for the application
+    /// (RFC 9221), or zero to receive none. Nothing slows down the peer: if
+    /// they are more, the oldest are dropped, but never the newest one. Each
+    /// counts 32 bytes more than its content. The peer learns this size as
+    /// the limit for a whole frame, so a datagram can be a few bytes less,
+    /// and at most what fits into a packet. The default is zero.
+    ///
+    /// Sending does not need it; there the configuration of the peer counts.
+    pub datagram_receive_buffer: usize,
+    /// How many bytes of datagrams may wait to be sent, counted in the same
+    /// way. The default is 1 MiB.
+    pub datagram_send_buffer: usize,
+    /// Whether the peer may reset a stream and still have its beginning
+    /// delivered (draft-ietf-quic-reliable-stream-reset). Reading such a
+    /// stream gives that part before [`ReadError::Reset`]. The default is
+    /// `true`.
+    ///
+    /// Sending does not need it; there the configuration of the peer counts.
+    ///
+    /// [`ReadError::Reset`]: crate::ReadError::Reset
+    pub reset_stream_at: bool,
 }
 
 impl Default for TransportConfig {
@@ -188,6 +209,9 @@ impl Default for TransportConfig {
             receive_timestamps: None,
             #[cfg(feature = "receive-timestamps")]
             report_receive_timestamps: true,
+            datagram_receive_buffer: 0,
+            datagram_send_buffer: 1 << 20,
+            reset_stream_at: true,
         }
     }
 }

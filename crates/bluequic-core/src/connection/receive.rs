@@ -404,6 +404,9 @@ impl Connection {
             Frame::AckFrequency(frame) => self.on_ack_frequency(frame),
             #[cfg(feature = "ack-frequency")]
             Frame::ImmediateAck => self.check_ack_frequency_offered(ty::IMMEDIATE_ACK),
+            Frame::Datagram { data, frame_size } => self
+                .on_datagram_frame(data, *frame_size)
+                .map_err(|error| error.with_frame_type(ty::DATAGRAM)),
             frame => self.streams.on_frame(frame),
         }
     }

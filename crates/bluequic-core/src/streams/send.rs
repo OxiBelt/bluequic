@@ -1,5 +1,6 @@
 //! The sending part of a stream (RFC 9000 §3.1).
 
+use core::fmt;
 use core::ops::Range;
 
 use super::send_buffer::SendBuffer;
@@ -19,6 +20,36 @@ pub enum WriteError {
     /// never existed.
     Closed,
 }
+
+/// Why a stream was not reset with a part to deliver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResetAtError {
+    /// The peer does not know such resets, or its transport parameters are not
+    /// known yet.
+    Unsupported,
+    /// The part is larger than what was written, or than an earlier reset
+    /// said.
+    InvalidSize,
+    /// An earlier reset had another error code.
+    CodeChanged,
+    /// There is no such stream to reset: it was delivered, reset without a
+    /// part to deliver, or never existed.
+    Closed,
+}
+
+impl fmt::Display for ResetAtError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported => "the peer does not support resets with partial delivery",
+            Self::InvalidSize => "the part to deliver is larger than it can be",
+            Self::CodeChanged => "the error code of a reset cannot change",
+            Self::Closed => "the stream is closed",
+        })
+    }
+}
+
+impl core::error::Error for ResetAtError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {

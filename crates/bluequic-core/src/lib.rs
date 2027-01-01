@@ -16,6 +16,8 @@
 //! * [`Connection`]: one connection with its streams.
 //! * [`crypto`]: the mount point of the TLS session and of the packet
 //!   protection keys (RFC 9001). `bluequic-tls` implements it with browntls.
+//! * [`Connection::send_datagram`]: data that is sent once, without a stream
+//!   (RFC 9221).
 //! * [`Instant`]: a point on the caller's clock.
 //! * [`Transmit`] and [`EcnCodepoint`]: what the I/O layer exchanges with the
 //!   transport next to the datagram bytes.
@@ -46,6 +48,7 @@ mod config;
 mod connection;
 pub mod crypto;
 mod datagram;
+mod datagrams;
 mod endpoint;
 mod error;
 mod frame;
@@ -73,11 +76,12 @@ pub use crate::connection::{
     ConnectError, Connection, ConnectionError, ConnectionEvent, EndpointEvent, Event, PathStats,
 };
 pub use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
+pub use crate::datagrams::SendDatagramError;
 pub use crate::endpoint::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 pub use crate::error::{TransportError, TransportErrorCode};
 #[cfg(feature = "receive-timestamps")]
 pub use crate::receive_timestamps::{ReceiveTimestamp, ReceiveTimestampsConfig};
-pub use crate::streams::{ReadError, StreamEvent, WriteError};
+pub use crate::streams::{ReadError, ResetAtError, StreamEvent, WriteError};
 pub use crate::time::Instant;
 pub use crate::transport_parameters::{
     InvalidTransportParameters, PreferredAddress, TransportParameters, VersionInformation,

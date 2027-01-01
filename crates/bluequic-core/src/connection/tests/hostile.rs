@@ -105,6 +105,14 @@ fn invalid_frames_close_the_connection() {
             vec![0x06, 0x80, 0x01, 0x00, 0x00, 0x01, 0],
             Some(Code::CRYPTO_BUFFER_EXCEEDED),
         ),
+        // Extensions that the server did not announce (RFC 9221 §3).
+        (true, vec![0x30], violation),
+        (true, vec![0x31, 1, 0], violation),
+        (
+            true,
+            vec![0x24, 0, 0, 0, 0],
+            Some(Code::FRAME_ENCODING_ERROR),
+        ),
         // An answer to a challenge that nobody sent.
         (true, frame(&Frame::PathResponse([3; 8])), None),
     ];

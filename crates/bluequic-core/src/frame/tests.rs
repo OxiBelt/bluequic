@@ -37,6 +37,12 @@ fn samples() -> Vec<Frame<'static>> {
             error_code: code,
             final_size: 1 << 40,
         },
+        Frame::ResetStreamAt {
+            id: id(4),
+            error_code: code,
+            final_size: 1 << 40,
+            reliable_size: 1 << 40,
+        },
         Frame::StopSending {
             id: id(9),
             error_code: code,
@@ -100,6 +106,14 @@ fn samples() -> Vec<Frame<'static>> {
             reason: b"bye",
         },
         Frame::HandshakeDone,
+        Frame::Datagram {
+            data: b"",
+            frame_size: 2,
+        },
+        Frame::Datagram {
+            data: &[7; 100],
+            frame_size: 103,
+        },
     ];
     #[cfg(feature = "ack-frequency")]
     frames.extend([
@@ -153,6 +167,43 @@ fn stream_data_without_a_length_fills_the_packet() {
         fin: true,
     };
     assert_eq!(parse(&bytes).unwrap(), [expected]);
+}
+
+/// RFC 9221 §3, §4.
+#[test]
+fn datagrams_come_with_and_without_a_length() {
+    let datagram = |data, frame_size| Frame::Datagram { data, frame_size };
+    assert_eq!(parse(&[0x30]).unwrap(), [datagram(b"", 1)]);
+    // PADDING and PING would follow if there were a length.
+    let bytes = [0x30, 0, 1];
+    assert_eq!(parse(&bytes).unwrap(), [datagram(&[0, 1], 3)]);
+    let bytes = [0x31, 1, 9, 1];
+    assert_eq!(parse(&bytes).unwrap(), [datagram(&[9], 3), Frame::Ping]);
+    // The limit counts the length as it was sent.
+    let bytes = [0x31, 0x40, 1, 9];
+    assert_eq!(parse(&bytes).unwrap(), [datagram(&[9], 4)]);
+    let error = parse_error(&[0x31, 2, 9]);
+    assert_eq!(error, TransportErrorCode::FRAME_ENCODING_ERROR);
+}
+
+/// draft-ietf-quic-reliable-stream-reset §4.
+#[test]
+fn a_reliable_size_above_the_final_size_is_refused() {
+    let frame = |reliable_size| {
+        let mut bytes = Vec::new();
+        let frame = Frame::ResetStreamAt {
+            id: id(4),
+            error_code: VarInt::from_u32(1),
+            final_size: 10,
+            reliable_size,
+        };
+        frame.write(&mut bytes);
+        bytes
+    };
+    assert!(parse(&frame(10)).is_ok());
+    let error = parse(&frame(11)).unwrap_err();
+    assert_eq!(error.code, TransportErrorCode::FRAME_ENCODING_ERROR);
+    assert_eq!(error.frame_type, Some(ty::RESET_STREAM_AT));
 }
 
 #[test]
@@ -339,6 +390,21 @@ fn frames_are_limited_to_their_packet_types() {
     assert_eq!(error.frame_type, Some(ty::HANDSHAKE_DONE));
 }
 
+/// RFC 9221 §5, draft-ietf-quic-reliable-stream-reset §4.
+#[test]
+fn extensions_are_for_application_data() {
+    for ty in [ty::RESET_STREAM_AT, ty::DATAGRAM, ty::DATAGRAM_LEN] {
+        assert_eq!(
+            LEVELS.map(|level| is_permitted(ty, level)),
+            [false, true, false, true]
+        );
+        let bytes = [ty as u8, 0, 0, 0, 0];
+        let mut frames = Frames::new(&bytes, EncryptionLevel::Initial).unwrap();
+        let error = frames.next().unwrap().unwrap_err();
+        assert_eq!(error.code, TransportErrorCode::PROTOCOL_VIOLATION);
+    }
+}
+
 #[test]
 fn only_some_frames_elicit_acknowledgments() {
     let quiet = samples().iter().filter(|f| !f.is_ack_eliciting()).count();
@@ -359,6 +425,10 @@ fn corrupted_frames_parse_or_fail_cleanly() {
         for frame in Frames::new(bytes, EncryptionLevel::OneRtt).unwrap() {
             match frame {
                 Ok(Frame::Ack(ack)) => assert!(ack.ranges().all(|r| r.start() <= r.end())),
+                // Its size depends on how it was encoded.
+                Ok(Frame::Datagram { data, frame_size }) => {
+                    assert!((1..=9).contains(&(frame_size - data.len())));
+                }
                 Ok(frame) => {
                     let mut written = Vec::new();
                     frame.write(&mut written);
