@@ -5,6 +5,7 @@ use alloc::vec;
 use core::ops::RangeInclusive;
 
 use super::*;
+use crate::config::CongestionControl;
 use crate::frame::{Frame, Frames, write_ack};
 
 const CONFIRMED: TimerContext = TimerContext {
@@ -27,16 +28,15 @@ struct Fixture {
 
 impl Fixture {
     fn new(context: TimerContext) -> Self {
-        let mut congestion = Congestion::new(1200);
-        congestion.app_limited = false;
+        let config = TransportConfig {
+            congestion_control: CongestionControl::NewReno,
+            ..TransportConfig::default()
+        };
+        let mut path = PathState::new(0, &config, 1200);
+        path.congestion.set_app_limited(false);
         Self {
             recovery: Recovery::default(),
-            path: PathState {
-                generation: 0,
-                rtt: Rtt::new(None),
-                congestion,
-                ecn: Ecn::new(true),
-            },
+            path,
             context,
         }
     }
@@ -44,13 +44,17 @@ impl Fixture {
     /// Sends an ack-eliciting packet, which a frame with its number stands
     /// for.
     fn send(&mut self, space: Space, ms: u64) -> u64 {
+        self.send_packet(space, ms, false)
+    }
+
+    fn send_packet(&mut self, space: Space, ms: u64, mtu_probe: bool) -> u64 {
         let number = self.recovery.next_number(space);
         let packet = SentPacket {
             time: at(ms),
             size: 1000,
             ack_eliciting: true,
             marked: false,
-            mtu_probe: false,
+            mtu_probe,
             zero_rtt: false,
             path: self.path.generation,
             frames: vec![SentFrame::Crypto(number..number + 1)],
@@ -255,6 +259,30 @@ fn losses_over_a_long_time_are_persistent_congestion() {
         let window = f.path.congestion.window();
         // The minimum, and slow start for the packet that arrived.
         assert_eq!(window == 2400 + 1000, expected, "{window}");
+    }
+}
+
+/// Neither alone nor as the start of a longer time (RFC 9000 §14.4).
+#[test]
+fn a_lost_mtu_probe_is_no_congestion() {
+    for (acked, lost) in [(4, vec![1]), (5, vec![1, 2])] {
+        let mut f = Fixture::new(CONFIRMED);
+        f.send(Space::Data, 0);
+        f.ack(Space::Data, &[0..=0], 100).unwrap();
+        // Persistent congestion takes 3 * (100 + 200 + 25) = 975 ms or less.
+        f.send_packet(Space::Data, 1000, true);
+        for ms in [2000, 2001, 2002, 2003] {
+            f.send(Space::Data, ms);
+        }
+        let outcome = f.ack(Space::Data, &[acked..=acked], 2101).unwrap();
+        assert_eq!(numbers(&outcome.lost), lost);
+        assert_eq!(outcome.lost_probe, Some(1000));
+        assert!(!outcome.persistent_congestion);
+        // Only the other packet counts.
+        let others = lost.len() as u64 - 1;
+        assert_eq!(outcome.largest_lost.is_some(), others == 1);
+        assert_eq!(f.path.lost_packets, others);
+        assert_eq!(f.path.congestion.events(), others);
     }
 }
 

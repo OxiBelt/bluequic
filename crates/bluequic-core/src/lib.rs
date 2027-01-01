@@ -53,9 +53,11 @@ mod types;
 
 pub use crate::cid::{ConnectionId, ConnectionIdTooLong, MAX_CID_LEN, ResetToken};
 pub use crate::codec::VarInt;
-pub use crate::config::{ClientConfig, EndpointConfig, ServerConfig, TransportConfig};
+pub use crate::config::{
+    ClientConfig, CongestionControl, EndpointConfig, ServerConfig, TransportConfig,
+};
 pub use crate::connection::{
-    ConnectError, Connection, ConnectionError, ConnectionEvent, EndpointEvent, Event,
+    ConnectError, Connection, ConnectionError, ConnectionEvent, EndpointEvent, Event, PathStats,
 };
 pub use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
 pub use crate::endpoint::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};

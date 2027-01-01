@@ -8,6 +8,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+use crate::config::TransportConfig;
 use crate::crypto::EncryptionLevel;
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{Ack, EcnCounts, SentFrame, ty};
@@ -69,9 +70,23 @@ pub(crate) struct PathState {
     pub(crate) rtt: Rtt,
     pub(crate) congestion: Congestion,
     pub(crate) ecn: Ecn,
+    /// How many packets the network lost, and their size.
+    pub(crate) lost_packets: u64,
+    pub(crate) lost_bytes: u64,
 }
 
 impl PathState {
+    pub(crate) fn new(generation: u64, config: &TransportConfig, max_datagram_size: u16) -> Self {
+        Self {
+            generation,
+            rtt: Rtt::new(config.initial_rtt),
+            congestion: Congestion::new(config.congestion_control, max_datagram_size),
+            ecn: Ecn::new(config.ecn),
+            lost_packets: 0,
+            lost_bytes: 0,
+        }
+    }
+
     /// Prepares a path that was in use before for being used again, as
     /// `generation`.
     pub(crate) fn restart(&mut self, generation: u64) {
@@ -262,8 +277,6 @@ impl Recovery {
         let mut newly_marked = 0;
         let mut newest: Option<(u64, Instant, u64)> = None;
         let mut any_ack_eliciting = false;
-        // The window grows only after it is known whether there is congestion.
-        let mut growth = Vec::new();
         let first = sent.packets.first_key_value();
         let first = first.map_or(sent.next_number, |(number, _)| *number);
         for range in ack.ranges() {
@@ -279,8 +292,7 @@ impl Recovery {
                 }
                 if packet.path == path.generation {
                     newly_marked += u64::from(packet.marked);
-                    path.congestion.remove(packet.size.into());
-                    growth.push((packet.time, packet.size));
+                    path.congestion.on_acked(packet.time, packet.size.into());
                     outcome.largest_acked = outcome.largest_acked.max(Some(packet.size));
                 }
                 if packet.mtu_probe && packet.path == path.generation {
@@ -314,9 +326,8 @@ impl Recovery {
             }
         }
         self.detect_lost(space, now, path, context.max_ack_delay, &mut outcome);
-        for (time, size) in growth {
-            path.congestion.on_ack(time, size.into());
-        }
+        // The window grows only after it is known whether there is congestion.
+        path.congestion.finish_ack();
         if context.unblock.is_none() {
             self.pto_count = 0;
         }
@@ -371,14 +382,18 @@ impl Recovery {
                 if packet.mtu_probe {
                     outcome.lost_probe = Some(packet.size);
                 } else {
+                    path.lost_packets += 1;
+                    path.lost_bytes += u64::from(packet.size);
                     last_time = Some(packet.time);
                     outcome.largest_lost = outcome.largest_lost.max(Some(packet.size));
                     if packet.marked {
                         path.ecn.on_marked_lost();
                     }
                 }
+                // The loss of an MTU probe says nothing about congestion.
+                let is_sign = packet.ack_eliciting && !packet.mtu_probe;
                 let had_sample = path.rtt.first_sample().is_some_and(|at| at < packet.time);
-                if packet.ack_eliciting && had_sample {
+                if is_sign && had_sample {
                     let (start, _) = run
                         .filter(|(_, last)| {
                             let between = last + 1..number;

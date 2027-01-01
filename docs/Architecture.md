@@ -222,6 +222,8 @@ task of its own.
 - **Sending.** `poll_transmit` fills the caller's buffer and returns a
   `Transmit`, which may describe several datagrams of equal size for
   segmentation offload.
+- **Path state.** `path_stats` describes the path in use: round-trip time,
+  congestion window, pacing rate, datagram size and losses.
 - **Events.** `poll` returns what the application should know. Stream reads and
   writes return at once and report that they would block.
 
@@ -233,7 +235,7 @@ Decisions that the RFCs leave open:
 | Server connection IDs | At least 8 random bytes. Those that clients invent count only together with their address. |
 | Address validation tokens | Encrypted by the application's `AddressTokenKey`. Those from NEW_TOKEN frames work once per endpoint, for the same IP address. A Retry token is bound to address, connection ID and time. |
 | Reset tokens | Looked up through a pseudorandom function, so the time of a lookup tells nothing about them (RFC 9000 §10.3.1). |
-| Datagram size | Starts at 1200 bytes. Once the path is validated, probes look for a larger size up to `mtu_discovery`; repeated loss of only large packets returns to 1200 bytes (RFC 8899). |
+| Datagram size | Starts at 1200 bytes. Once the path is validated, probes look for a larger size up to `mtu_discovery`; repeated loss of only large packets returns to 1200 bytes (RFC 8899). The I/O layer may report sizes that the system refuses to send (`handle_datagram_too_large`). |
 | Packets without keys | 16 are kept until their keys arrive. |
 | Clients waiting for a decision, or accepted and waiting for their handshake to start | `max_incoming` of them, and about 16 MiB of their datagrams |
 | Large datagrams | Dropped if larger than `max_udp_payload_size` (RFC 9000 §18.2). |
@@ -243,7 +245,7 @@ Decisions that the RFCs leave open:
 | Preferred address | A client probes it once the handshake is confirmed and moves there when it answers. If the client moves meanwhile, it starts the probe again from its new address. |
 | `disable_active_migration` | It covers the address of the handshake only (RFC 9000 §18.2): at the preferred address, a client may change its address, and a server accepts it from any. |
 | Clients that move | `Connection::change_local_address` moves at once, without a probe first, because the old path may be gone. |
-| Congestion control | NewReno with pacing (RFC 9002). |
+| Congestion control | `TransportConfig::congestion_control` chooses the algorithm: NewReno (RFC 9002). All of them pace, and up to 2 ms of sending may leave at once, so that timers do not limit the rate. |
 
 ## The Tokio I/O layer
 

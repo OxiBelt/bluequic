@@ -51,6 +51,11 @@ impl Ecn {
         }
     }
 
+    /// Whether the peer confirmed that markings arrive.
+    pub(crate) fn is_capable(&self) -> bool {
+        self.state == State::Capable
+    }
+
     /// Notes a packet sent with a marking.
     pub(super) fn on_marked_sent(&mut self) {
         if let State::Testing { marked, lost } = self.state {

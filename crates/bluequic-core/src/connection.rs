@@ -13,7 +13,7 @@ use crate::cid_state::{LocalIds, RemoteIds};
 use crate::codec::VarInt;
 use crate::config::{EndpointConfig, ServerConfig, TransportConfig};
 use crate::crypto::{ClientCrypto, EncryptionLevel, Keys, PacketProtection, Session};
-use crate::datagram::{EcnCodepoint, LocalAddress, SocketId};
+use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::recovery::{ReceivedPackets, Recovery, Space, TimerContext};
 use crate::streams::{
@@ -33,14 +33,15 @@ mod mtu;
 mod path;
 mod receive;
 mod start;
+mod stats;
 mod timers;
 mod transmit;
 
 use close::State;
 pub use error::{ConnectError, ConnectionError};
 pub(crate) use handshake::local_parameters;
-use mtu::Mtu;
 use path::{Addresses, Path};
+pub use stats::PathStats;
 
 /// Something that happened to a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -482,9 +483,28 @@ impl Connection {
         if self.config.mtu_discovery.is_some() {
             Arc::make_mut(&mut self.config).mtu_discovery = None;
         }
-        self.path.mtu = Mtu::new(None);
+        self.path.disable_mtu_discovery();
         if let Some(other) = &mut self.other {
-            other.mtu = Mtu::new(None);
+            other.disable_mtu_discovery();
+        }
+    }
+
+    /// Notes that the system refused to send a datagram because it is too
+    /// large, which this connection wrote as `transmit`. If that describes
+    /// several datagrams, their size is the one that was refused.
+    ///
+    /// This is for errors like `EMSGSIZE`, which tell the limit of the local
+    /// network interface. What an ICMP message says is no such error, because
+    /// anyone can send one.
+    pub fn handle_datagram_too_large(&mut self, transmit: &Transmit) {
+        let size = transmit.segment_size.unwrap_or(transmit.size);
+        let is_to = |path: &&mut Path| {
+            let addresses = &path.addresses;
+            addresses.remote == transmit.destination && addresses.local.socket == transmit.socket
+        };
+        let mut paths = core::iter::once(&mut self.path).chain(&mut self.other);
+        if let Some(path) = paths.find(is_to) {
+            path.on_too_large(u16::try_from(size).unwrap_or(u16::MAX));
         }
     }
 

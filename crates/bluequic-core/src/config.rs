@@ -52,6 +52,15 @@ impl fmt::Debug for EndpointConfig {
     }
 }
 
+/// How a connection finds out how much the network can carry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CongestionControl {
+    /// The algorithm of RFC 9002 §7, which resembles TCP NewReno.
+    #[default]
+    NewReno,
+}
+
 /// How connections behave. Both sides have one; most values are this
 /// endpoint's own and need not match those of the peer.
 #[derive(Clone, Debug)]
@@ -94,6 +103,8 @@ pub struct TransportConfig {
     /// Whether to mark packets for explicit congestion notification while the
     /// path supports it. The default is `true`.
     pub ecn: bool,
+    /// The congestion control algorithm.
+    pub congestion_control: CongestionControl,
     /// If set, a connection that negotiated Extended Key Update starts an
     /// exchange for new keys once the current ones are this old, and at least
     /// one probe timeout. It starts
@@ -128,6 +139,7 @@ impl Default for TransportConfig {
             initial_rtt: None,
             mtu_discovery: Some(1452),
             ecn: true,
+            congestion_control: CongestionControl::default(),
             #[cfg(feature = "extended-key-update")]
             extended_key_update_interval: None,
             #[cfg(feature = "extended-key-update")]

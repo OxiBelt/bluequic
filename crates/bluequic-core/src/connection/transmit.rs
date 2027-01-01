@@ -144,10 +144,11 @@ impl Connection {
                 return self.write_close(now, out);
             }
             if size == 0 {
-                self.path.state.congestion.app_limited = permit == Permit::Data;
+                let congestion = &mut self.path.state.congestion;
+                congestion.set_app_limited(permit == Permit::Data);
                 break;
             }
-            self.path.state.congestion.app_limited = false;
+            self.path.state.congestion.set_app_limited(false);
             let first = *segment.get_or_insert(size);
             result = Some((out.len(), Some(first)));
             if size < first {
