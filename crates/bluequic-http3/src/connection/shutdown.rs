@@ -7,7 +7,7 @@ use bluequic_core::{Dir, StreamId, VarInt};
 use super::Connection;
 use crate::error::{Error, ErrorCode};
 use crate::event::Event;
-use crate::frame::{put_integer_frame, ty};
+use crate::frame::ty;
 use crate::transport::Transport;
 
 impl Connection {
@@ -48,8 +48,7 @@ impl Connection {
             return;
         }
         self.sent_goaway = Some(id);
-        put_integer_frame(self.control.pending(), ty::GOAWAY, id);
-        self.control.flush(quic);
+        self.control.send_integer(quic, ty::GOAWAY, id);
     }
 
     pub(super) fn on_goaway(&mut self, quic: &mut dyn Transport, id: VarInt) -> Result<(), Error> {

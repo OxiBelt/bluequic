@@ -81,6 +81,10 @@ pub struct Config {
     /// Whoever has a reset token can end the connection. The default is
     /// `false`.
     pub tokens: bool,
+    /// Whether other layers may log what the application sends and receives,
+    /// such as the values of HTTP fields. They hold passwords and cookies. The
+    /// default is `false`.
+    pub application_data: bool,
     /// The event schemas of other layers that add events to the log. Those
     /// of the transport need no mention. The default is none.
     pub event_schemas: Vec<Cow<'static, str>>,
@@ -94,6 +98,7 @@ impl Default for Config {
             max_buffer: 256 * 1024,
             addresses: false,
             tokens: false,
+            application_data: false,
             event_schemas: Vec::new(),
         }
     }

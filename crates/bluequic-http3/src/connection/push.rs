@@ -12,9 +12,10 @@ use super::{Connection, Stream};
 use crate::codec::put_varint;
 use crate::error::{Error, ErrorCode, SendError};
 use crate::event::{Event, PushId, Received};
-use crate::frame::{put_integer_frame, stream_ty, ty};
+use crate::frame::{stream_ty, ty};
 use crate::message::{InvalidMessage, Request, Response, content_length};
 use crate::priority::Priority;
+use crate::qlog::{self, Cause, Element};
 use crate::transport::Transport;
 
 /// How many cancelled pushes to remember whose stream may still come. Only
@@ -149,8 +150,7 @@ impl Connection {
     /// §4.6).
     pub fn allow_pushes(&mut self, quic: &mut dyn Transport, max: PushId) {
         if self.side.is_client() && !self.has_failed && self.pushes.permit(max) {
-            put_integer_frame(self.control.pending(), ty::MAX_PUSH_ID, max.0);
-            self.control.flush(quic);
+            self.control.send_integer(quic, ty::MAX_PUSH_ID, max.0);
         }
     }
 
@@ -198,10 +198,12 @@ impl Connection {
         if self.pushes.check(next).is_err() {
             return Err(SendError::Blocked);
         }
-        let section = self.encode_section(quic, id, request.pseudo(), &request.fields);
+        let mut lines = qlog::Lines::new(quic);
+        let section = self.encode_section(quic, id, request.pseudo(), &request.fields, &mut lines);
         let mut payload = Vec::new();
         put_varint(&mut payload, next);
         payload.extend_from_slice(&section);
+        qlog::section_created(quic, id, Some(next), &lines, payload.len());
         let send = self.sender(id)?;
         let result = send.send_frame(quic, id, ty::PUSH_PROMISE, &payload);
         self.forget_if_sent(id);
@@ -211,6 +213,8 @@ impl Connection {
             priority: Priority::from_fields(&request.fields),
             stream: None,
         };
+        let element = Element::Push(PushId(next));
+        qlog::priority_updated(quic, element, None, promised.priority, Cause::Application);
         self.pushes.promised.insert(self.pushes.next, promised);
         self.pushes.next += 1;
         Ok(PushId(next))
@@ -242,6 +246,7 @@ impl Connection {
         if let Some(promised) = self.pushes.promised.get_mut(&push_id.0.into_u64()) {
             promised.stream = Some(id);
         }
+        qlog::push_stream(quic, id, push_id, true);
         let mut header = Vec::new();
         put_varint(&mut header, VarInt::from_u32(stream_ty::PUSH));
         put_varint(&mut header, push_id.0);
@@ -279,6 +284,9 @@ impl Connection {
         {
             // If the stream is there, stopping it is enough.
             is_told = !known.had_stream;
+            if is_told {
+                qlog::push_resolved(quic, push_id, false);
+            }
             stream = known.stream;
             known.is_cancelled = true;
             known.request = None;
@@ -286,8 +294,7 @@ impl Connection {
             self.pushes.compact();
         }
         if is_told {
-            put_integer_frame(self.control.pending(), ty::CANCEL_PUSH, push_id.0);
-            self.control.flush(quic);
+            self.control.send_integer(quic, ty::CANCEL_PUSH, push_id.0);
         }
         if let Some(id) = stream {
             self.reset(quic, id, ErrorCode::REQUEST_CANCELLED);
@@ -382,6 +389,11 @@ impl Connection {
         {
             if !stream.has_update {
                 stream.priority = Priority::from_fields(&request.fields);
+                let element = Element::Push(PushId(push_id));
+                // A promise can come more than once.
+                if known.request.is_none() {
+                    qlog::priority_updated(quic, element, None, stream.priority, Cause::Other);
+                }
             }
             if let Some(recv) = &mut stream.recv {
                 recv.on_promise(&request);
@@ -401,6 +413,7 @@ impl Connection {
         id: StreamId,
         push_id: VarInt,
     ) -> Result<(), Error> {
+        qlog::push_stream(quic, id, PushId(push_id), false);
         self.pushes.check(push_id)?;
         if self.pushes.cancelled.remove(&push_id.into_u64()) {
             let _ = quic.stop(id, ErrorCode::REQUEST_CANCELLED.into());
@@ -424,6 +437,10 @@ impl Connection {
         let priority = request.map(|request| Priority::from_fields(&request.fields));
         let is_head = request.map(|request| request.method == "HEAD");
         let push_id = PushId(push_id);
+        if let Some(priority) = priority {
+            let element = Element::Push(push_id);
+            qlog::priority_updated(quic, element, None, priority, Cause::Other);
+        }
         let stream = Stream {
             recv: Some(Recv::new(Role::Push { is_head })),
             priority: priority.unwrap_or_default(),
@@ -456,6 +473,7 @@ impl Connection {
     /// its stream, if it has one.
     pub(super) fn on_push_priority(
         &mut self,
+        quic: &mut dyn Transport,
         push_id: VarInt,
         priority: Option<Priority>,
     ) -> Result<Option<StreamId>, Error> {
@@ -465,7 +483,13 @@ impl Connection {
         }
         let promised = self.pushes.promised.get_mut(&push_id.into_u64());
         Ok(promised.and_then(|promised| {
-            promised.priority = priority.unwrap_or(promised.priority);
+            let old = promised.priority;
+            promised.priority = priority.unwrap_or(old);
+            if promised.stream.is_none() && promised.priority != old {
+                let element = Element::Push(PushId(push_id));
+                let new = promised.priority;
+                qlog::priority_updated(quic, element, Some(old), new, Cause::Client);
+            }
             promised.stream
         }))
     }

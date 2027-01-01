@@ -5,6 +5,8 @@ use alloc::vec::Vec;
 use bluequic_core::{Dir, StreamId, VarInt, WriteError};
 
 use crate::codec::put_varint;
+use crate::frame::put_frame;
+use crate::qlog;
 use crate::transport::Transport;
 
 /// The bytes that a stream did not take yet.
@@ -76,9 +78,26 @@ impl Critical {
             && let Some(id) = quic.open(Dir::Uni)
         {
             self.id = Some(id);
+            qlog::critical_stream_opened(quic, id, self.outbox.bytes());
             let _ = quic.set_priority(id, priority);
         }
         self.id.is_some()
+    }
+
+    /// Sends a frame, or keeps it until the stream is open.
+    pub(super) fn send_frame(&mut self, quic: &mut dyn Transport, ty: u64, payload: &[u8]) {
+        put_frame(self.pending(), ty, payload);
+        if let Some(id) = self.id {
+            qlog::control_frame_created(quic, id, ty, payload);
+        }
+        self.flush(quic);
+    }
+
+    /// Sends a frame whose payload is one integer.
+    pub(super) fn send_integer(&mut self, quic: &mut dyn Transport, ty: u64, value: VarInt) {
+        let mut payload = Vec::new();
+        put_varint(&mut payload, value);
+        self.send_frame(quic, ty, &payload);
     }
 
     /// Sends what waits. An error is left to the event that the transport has

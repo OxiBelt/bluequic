@@ -47,6 +47,13 @@ pub trait Transport {
     /// Sets whether a stream shares the bandwidth with others of its
     /// priority, or goes in the order of the stream IDs.
     fn set_incremental(&mut self, id: StreamId, incremental: bool) -> Result<(), WriteError>;
+
+    /// The log of the connection, for the events of HTTP/3. `None`, the
+    /// default, logs nothing.
+    #[cfg(feature = "qlog")]
+    fn qlog(&mut self) -> Option<&mut bluequic_core::qlog::Trace> {
+        None
+    }
 }
 
 impl Transport for Connection {
@@ -92,5 +99,10 @@ impl Transport for Connection {
 
     fn set_incremental(&mut self, id: StreamId, incremental: bool) -> Result<(), WriteError> {
         Self::set_incremental(self, id, incremental)
+    }
+
+    #[cfg(feature = "qlog")]
+    fn qlog(&mut self) -> Option<&mut bluequic_core::qlog::Trace> {
+        self.undated_qlog()
     }
 }

@@ -12,6 +12,7 @@ use crate::fields::{Field, Fields, LINE_OVERHEAD};
 use crate::frame::{put_frame, put_integer_frame, ty};
 use crate::message::{Request, Response, check_trailers};
 use crate::priority::Priority;
+use crate::qlog::{self, Cause, Element};
 use crate::qpack::{Decoder, Encoder};
 use crate::settings::Settings;
 use crate::transport::Transport;
@@ -165,6 +166,10 @@ impl Connection {
     /// Opens the streams that every connection has and sends the settings.
     /// Also takes the streams that the peer opened before.
     pub fn start(&mut self, quic: &mut dyn Transport) {
+        qlog::parameters_set(quic, true, &self.config.settings());
+        if let Some(settings) = &self.config.remembered_settings {
+            qlog::parameters_restored(quic, settings);
+        }
         self.open_critical(quic);
         self.accept_unidirectional(quic);
         self.accept_requests(quic);
@@ -349,6 +354,10 @@ impl Connection {
                 has_update: update.is_some(),
                 ..Stream::default()
             };
+            qlog::request_stream(quic, id, false);
+            if let Some(priority) = update {
+                qlog::priority_updated(quic, Element::Stream(id), None, priority, Cause::Client);
+            }
             stream.schedule(quic, id);
             self.streams.insert(id, stream);
             self.events.push_back(Event::Incoming { id });
@@ -424,11 +433,17 @@ impl Connection {
                 }
                 if !stream.has_update {
                     stream.priority = Priority::from_fields(&request.fields);
+                    let element = Element::Stream(id);
+                    let cause = Cause::of_request(&request.fields, Cause::Client);
+                    qlog::priority_updated(quic, element, None, stream.priority, cause);
                 }
                 stream.schedule(quic, id);
             }
             Received::End => {
                 stream.recv = None;
+                if let Some(push_id) = stream.push_id {
+                    qlog::push_resolved(quic, push_id, true);
+                }
                 self.forget_if_done(id);
             }
             _ => {}
@@ -499,6 +514,9 @@ impl Connection {
             self.decoder.cancel(id);
             // Everything may have arrived already.
             let _ = quic.stop(id, code.into());
+            if let Some(push_id) = stream.push_id {
+                qlog::push_resolved(quic, push_id, false);
+            }
         }
         self.forget_if_done(id);
         self.flush_decoder(quic);
@@ -547,6 +565,10 @@ impl Connection {
             priority: Priority::from_fields(&request.fields),
             ..Stream::default()
         };
+        qlog::request_stream(quic, id, true);
+        let element = Element::Stream(id);
+        let cause = Cause::of_request(&request.fields, Cause::Application);
+        qlog::priority_updated(quic, element, None, stream.priority, cause);
         self.streams.insert(id, stream);
         let sent = self.send_section(quic, id, request.pseudo(), &request.fields);
         if let Err(error) = sent {
@@ -670,7 +692,9 @@ impl Connection {
         pseudo: impl Iterator<Item = (&'static str, &'a str)>,
         fields: &'a Fields,
     ) -> Result<(), SendError> {
-        let section = self.encode_section(quic, id, pseudo, fields);
+        let mut lines = qlog::Lines::new(quic);
+        let section = self.encode_section(quic, id, pseudo, fields, &mut lines);
+        qlog::section_created(quic, id, None, &lines, section.len());
         let result = self.sender(id)?.send_frame(quic, id, ty::HEADERS, &section);
         self.forget_if_sent(id);
         result
@@ -682,6 +706,7 @@ impl Connection {
         id: StreamId,
         pseudo: impl Iterator<Item = (&'static str, &'a str)>,
         fields: &'a Fields,
+        log: &mut qlog::Lines,
     ) -> Vec<u8> {
         let pseudo = pseudo.map(|(name, value)| Field {
             name,
@@ -690,7 +715,9 @@ impl Connection {
         });
         let mut section = Vec::new();
         let budget = self.encoder_stream.writable(quic);
-        let lines = pseudo.chain(fields.iter());
+        let lines = pseudo.chain(fields.iter()).inspect(|line| {
+            log.push(line.name.as_bytes(), line.value, line.sensitive);
+        });
         self.encoder.encode(id, lines, budget, &mut section);
         self.flush_encoder(quic);
         section
