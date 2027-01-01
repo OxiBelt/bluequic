@@ -10,7 +10,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use super::path::{Addresses, Path};
+use super::path::{Addresses, Path, Spin};
 use super::{ACTIVE_ID_LIMIT, Connection, Event, Role, ToEndpoint};
 use super::{PathEvent, PathStatus};
 use crate::cid::ConnectionId;
@@ -655,7 +655,7 @@ impl Connection {
             if let Some(remote) = connection.remote_ids.take() {
                 connection.path.remote_id = remote.sequence;
             }
-            connection.path.spin = random & 1 == 1;
+            connection.path.spin = Spin::new(&connection.config, random);
             connection.local_ids.set_limit(limit);
             let pto = connection.pto();
             connection

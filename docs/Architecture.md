@@ -287,7 +287,8 @@ Decisions that the RFCs leave open:
 | Full congestion window during the handshake | Handshake data that waits for the window gets a probe timeout as if it were in flight, because the peer may be unable to acknowledge 1-RTT packets before it arrives. |
 | Packet numbers | Some 1-RTT numbers are left out to detect acknowledgments of packets that were never sent (RFC 9000 §21.4). |
 | QUIC bit | Random in packets to a peer that takes any value, once its transport parameters are there (RFC 9287). A client does not remember it for a later connection, which RFC 9287 §3.1 permits. `TransportConfig::grease_quic_bit` turns all of this off. |
-| Spin bit | Disabled: a random value per connection ID (RFC 9000 §17.4). |
+| Spin bit | Off unless `spin_bit` turns it on: a random value per connection ID (RFC 9000 §17.4). When on, one path in eight still has a random value (RFC 9312 §3.8.2). |
+| Idle connections | No keep-alive by default. `Connection::idle_timeout` tells the timeout that applies, and `set_keep_alive_interval` changes the keep-alive of one connection (RFC 9308 §3.2, §10). |
 | Preferred address | A client probes it once the handshake is confirmed and moves there when it answers. If the client moves meanwhile, it starts the probe again from its new address, once both sides have a connection ID to spare for it. |
 | `disable_active_migration` | It covers the address of the handshake only (RFC 9000 §18.2): at the preferred address, a client may change its address, and a server accepts it from any. |
 | Clients that move | `Connection::change_local_address` moves at once, without a probe first, because the old path may be gone. It refuses while the server may have no connection ID left to answer with (RFC 9000 §5.1.1), unless the path in use seems dead: three probe timeouts passed. A refusal has an idle path tested with a PING frame. A server whose client replaces its connection IDs gives up the path to fall back to once it does not need it. |
@@ -336,6 +337,25 @@ draft leaves open:
 | Memory | The last 1024 acknowledged packets wait for their timestamps, and 1024 timestamps for the application. |
 
 Congestion control does not use the timestamps.
+
+### Applicability and manageability
+
+RFC 9308 and RFC 9312 set no requirements of their own. They tell applications
+and networks what to expect of QUIC. The transport was checked against them:
+
+| Guidance | In the transport |
+|---|---|
+| 0-RTT data can be replayed (RFC 9308 §3.1) | A client sends it only with a session that offers it. What a server reads while `Connection::is_handshaking` may be a replay; whether to act on it is for the application to decide. |
+| Flow control deadlocks (RFC 9308 §4.4) | What the application reads makes room again, in the stream and in the connection, and the peer learns of it in steps of a quarter of the window. A message larger than `stream_receive_window` must be read in parts. |
+| Graceful termination (RFC 9308 §4.5, §10) | Not part of QUIC. The application protocol needs its own, as HTTP/3 has GOAWAY. |
+| Errors (RFC 9308 §6) | Transport errors, application errors of a connection and those of a stream are kept apart, and a stateless reset is an error without a code. |
+| Source ports (RFC 9308 §8.1) | The I/O layer binds the sockets. |
+| Migration (RFC 9308 §9, RFC 9312 §2.6) | Connection IDs have 8 bytes by default, so a connection survives another NAT binding. An endpoint with an empty connection ID does not. |
+| Linkability (RFC 9308 §11.2) | Each path has another connection ID, unless a NAT changed the address and the client does not know. |
+| Differentiated services (RFC 9308 §12) | One code point for a connection. The transport sets only the ECN field. |
+| Server name (RFC 9312 §3.4) | Visible to the network unless TLS encrypts the ClientHello. |
+| Round-trip time (RFC 9312 §3.8) | Visible in the handshake, and with `spin_bit` later too. |
+| Path MTU (RFC 9312 §4.10) | Probes find it. An ICMP message counts only if it quotes a packet in flight. |
 
 ## Logs of connections
 

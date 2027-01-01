@@ -14,6 +14,7 @@ use crate::testing::TestCrypto;
 mod accepting;
 #[cfg(feature = "ack-frequency")]
 mod ack_frequency;
+mod applicability;
 mod bottleneck;
 mod closing;
 mod datagrams;

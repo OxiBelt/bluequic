@@ -328,4 +328,21 @@ mod tests {
         trace.event("own:short", Importance::Core, |_| {});
         assert_eq!(take(&mut trace).matches("own:short").count(), 1);
     }
+
+    #[test]
+    fn an_event_that_is_too_large_leaves_no_memory_behind() {
+        let mut trace = trace(Config {
+            max_buffer: 1000,
+            ..Config::default()
+        });
+        let long = "x".repeat(100_000);
+        let write = |data: &mut Object<'_>| {
+            data.field("text", long.as_str());
+        };
+        trace.event("own:long", Importance::Core, write);
+        assert!(trace.out.capacity() < 10_000);
+        take(&mut trace);
+        trace.undated_event("own:long", Importance::Core, write);
+        assert!(trace.undated.capacity() < 10_000);
+    }
 }

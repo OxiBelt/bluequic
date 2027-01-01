@@ -8,6 +8,7 @@ use crate::config::TransportConfig;
 use crate::datagram::LocalAddress;
 use crate::recovery::{PathState, Rtt};
 use crate::time::Instant;
+use crate::types::Side;
 
 /// How much larger than what arrived the answer to an address that is not
 /// validated may be (RFC 9000 §8.1).
@@ -47,15 +48,43 @@ pub(super) struct Challenge {
     pub(super) expires: Instant,
 }
 
+/// The spin bit of the packets to send on a path (RFC 9000 §17.4).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Spin {
+    pub(super) value: bool,
+    /// Whether it follows that of the peer.
+    is_used: bool,
+}
+
+impl Spin {
+    /// Starts with a connection ID that is new on the path.
+    pub(super) const fn new(config: &TransportConfig, random: u64) -> Self {
+        // So connections without a spin bit are common, and none stands out
+        // for having no use for it. RFC 9000 wants one in 16, RFC 9312 §3.8.2
+        // one in eight.
+        let is_used = config.spin_bit && random >> 1 & 7 != 0;
+        Self {
+            value: !is_used && random & 1 == 1,
+            is_used,
+        }
+    }
+
+    /// Learns from the newest packet of the peer: a server reflects the bit
+    /// and a client inverts it.
+    pub(super) const fn on_received(&mut self, value: bool, side: Side) {
+        if self.is_used {
+            self.value = value != side.is_client();
+        }
+    }
+}
+
 /// A network path.
 #[derive(Debug)]
 pub(super) struct Path {
     pub(super) addresses: Addresses,
     /// The sequence number of the peer's connection ID that packets carry.
     pub(super) remote_id: u64,
-    /// The spin bit, whose use is disabled: it has a random value for each
-    /// connection ID (RFC 9000 §17.4).
-    pub(super) spin: bool,
+    pub(super) spin: Spin,
     pub(super) state: PathState,
     pub(super) mtu: Mtu,
     /// Whether the peer is known to receive at the address.
@@ -79,7 +108,7 @@ impl Path {
         Self {
             addresses,
             remote_id,
-            spin: false,
+            spin: Spin::default(),
             state: PathState::new(generation, config, MIN_MTU),
             mtu: Mtu::new(config.mtu_discovery),
             is_validated,

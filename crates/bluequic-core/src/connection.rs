@@ -60,7 +60,7 @@ pub(crate) use handshake::local_parameters;
 pub(crate) use mtu::MIN_MTU;
 pub(crate) use multipath::MAX_PATHS;
 use multipath::{LaneView, Multipath, PathControl};
-use path::{Addresses, Path};
+use path::{Addresses, Path, Spin};
 pub use paths::{OpenPathError, PathError, PathEvent, PathId, PathInfo, PathStatus};
 use quic_bit::QuicBit;
 pub use stats::PathStats;
@@ -535,9 +535,9 @@ impl Connection {
             qlog: None,
         };
         let random = connection.random_u64()?;
-        connection.path.spin = random & 1 == 1;
+        connection.path.spin = Spin::new(&connection.config, random);
         connection.path.state.congestion.set_seed(random);
-        connection.skip_at = 1 + (random >> 1) % 64;
+        connection.skip_at = 1 + (random >> 4) % 64;
         if side.is_client() {
             if may_offer_zero_rtt {
                 connection.offer_zero_rtt()?;
@@ -715,6 +715,10 @@ impl Connection {
     }
 
     /// Whether the handshake is not complete yet.
+    ///
+    /// What a server reads until then may be 0-RTT data, which someone else
+    /// can send again (RFC 9308 §3.1). It should have no effect that must not
+    /// happen twice.
     pub fn is_handshaking(&self) -> bool {
         !self.is_complete
     }

@@ -12,7 +12,7 @@ use crate::crypto::{EncryptionLevel, OpenError};
 use crate::datagram::EcnCodepoint;
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{Ack, Frame, Frames, SentFrame, ty};
-use crate::packet::{InvariantHeader, LongType, Packet, PacketKind, PacketNumber};
+use crate::packet::{InvariantHeader, LongType, Packet, PacketKind, PacketNumber, SPIN_BIT};
 use crate::recovery::{AckPolicy, Arrival, Outcome, Space};
 use crate::time::Instant;
 use crate::types::Version;
@@ -44,6 +44,8 @@ pub(super) struct Opened {
     pub(super) number: u64,
     pub(super) dst_id: ConnectionId,
     pub(super) key_generation: u64,
+    /// The spin bit of a 1-RTT packet.
+    spin: bool,
 }
 
 impl Connection {
@@ -333,6 +335,7 @@ impl Connection {
             number,
             dst_id: packet.dst_cid,
             key_generation: opened.key_generation,
+            spin: bytes[0] & SPIN_BIT != 0,
         };
         self.log_received(
             meta.addresses,
@@ -401,6 +404,9 @@ impl Connection {
         self.sent_since_active = false;
         if packet.level == EncryptionLevel::OneRtt {
             self.on_path_activity(now, meta, packet, is_newest && !is_probing)?;
+            if is_newest {
+                self.on_spin(&meta.addresses, packet.spin);
+            }
             self.repeat_probe(now)?;
         }
         self.read_crypto(now, packet.level)
@@ -416,6 +422,15 @@ impl Connection {
             };
         }
         AckPolicy::default()
+    }
+
+    /// Lets the spin bit of a path follow that of the peer's newest packet.
+    fn on_spin(&mut self, addresses: &Addresses, value: bool) {
+        for path in core::iter::once(&mut self.path).chain(&mut self.other) {
+            if path.addresses.matches(addresses) {
+                path.spin.on_received(value, self.side);
+            }
+        }
     }
 
     /// Learns from where the peer sent a 1-RTT packet.

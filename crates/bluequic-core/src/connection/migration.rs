@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::net::SocketAddr;
 
-use super::path::{Addresses, Path};
+use super::path::{Addresses, Path, Spin};
 use super::{Connection, Role, ToEndpoint};
 use crate::cid::ConnectionId;
 use crate::datagram::{LocalAddress, SocketId};
@@ -60,7 +60,7 @@ impl Connection {
             local: LocalAddress { socket, ip: None },
         };
         let mut path = self.new_path(addresses, remote.sequence, true);
-        path.spin = spin & 1 == 1;
+        path.spin = Spin::new(&self.config, spin);
         path.start_validation(now, data.to_ne_bytes(), self.pto());
         let old = core::mem::replace(&mut self.path, path);
         self.retire(old.remote_id);
@@ -182,7 +182,7 @@ impl Connection {
             return Ok(());
         };
         let mut path = self.new_path(addresses, remote.sequence, false);
-        path.spin = data & 1 == 1;
+        path.spin = Spin::new(&self.config, data);
         path.on_received(datagram_len);
         path.start_validation(now, self.random_u64()?.to_ne_bytes(), self.pto());
         self.replace_other(Some(path));
@@ -233,7 +233,11 @@ impl Connection {
         let is_rebound = addresses.remote.ip() == self.path.addresses.remote.ip()
             && addresses.local == self.path.addresses.local;
         let mut path = self.new_path(addresses, remote_id, false);
-        path.spin = self.path.spin ^ (!is_unaware && data[0] & 1 == 1);
+        path.spin = if is_unaware {
+            self.path.spin
+        } else {
+            Spin::new(&self.config, data[0].into())
+        };
         if is_rebound {
             // Only the port changed: it is the same path otherwise (§9.4).
             path.state = self.path.state.clone();
@@ -298,9 +302,14 @@ impl Connection {
             } else {
                 None
             };
+            let random = match remote {
+                Some(_) => self.random_u64()?,
+                None => 0,
+            };
             match (remote, &mut self.other) {
                 (Some(remote), Some(other)) => {
                     other.remote_id = remote.sequence;
+                    other.spin = Spin::new(&self.config, random);
                     is_behind = !is_client && self.path.remote_id < remote.sequence;
                 }
                 _ => self.other = None,
@@ -311,7 +320,7 @@ impl Connection {
         {
             let old = core::mem::replace(&mut self.path.remote_id, remote.sequence);
             self.retire(old);
-            self.path.spin = self.random_u64()? & 1 == 1;
+            self.path.spin = Spin::new(&self.config, self.random_u64()?);
         }
         Ok(())
     }
@@ -461,7 +470,7 @@ impl Connection {
         // challenges until the server answers there (§21.5.3).
         let mut path = self.new_path(addresses, id.sequence, true);
         let random = self.random_u64()?;
-        path.spin = random & 1 == 1;
+        path.spin = Spin::new(&self.config, random);
         path.start_validation(now, self.random_u64()?.to_ne_bytes(), self.pto());
         self.replace_other(Some(path));
         Ok(())
