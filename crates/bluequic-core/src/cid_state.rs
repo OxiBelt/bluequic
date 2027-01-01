@@ -16,11 +16,24 @@ fn violation(reason: &'static str) -> TransportError {
     TransportError::new(TransportErrorCode::PROTOCOL_VIOLATION, reason)
 }
 
+/// A connection ID this endpoint issued.
+#[derive(Clone, Copy, Debug)]
+struct LocalId {
+    id: ConnectionId,
+    token: ResetToken,
+    /// What its NEW_CONNECTION_ID frame has the peer retire.
+    retire_prior_to: u64,
+}
+
 /// The connection IDs this endpoint issued and the peer did not retire.
 #[derive(Debug)]
 pub(crate) struct LocalIds {
-    active: BTreeMap<u64, (ConnectionId, ResetToken)>,
+    active: BTreeMap<u64, LocalId>,
     next_sequence: u64,
+    /// Those below this sequence number are to be replaced.
+    outdated: u64,
+    /// Whether to replace all once more when the peer retired those.
+    renew_again: bool,
     /// The peer cannot know of this sequence number and those above.
     first_unsent: u64,
     /// How many the peer stores.
@@ -37,8 +50,17 @@ impl LocalIds {
     /// if the endpoint puts it into its transport parameters.
     pub(crate) fn new(handshake_id: ConnectionId, token: ResetToken) -> Self {
         Self {
-            active: BTreeMap::from([(0, (handshake_id, token))]),
+            active: BTreeMap::from([(
+                0,
+                LocalId {
+                    id: handshake_id,
+                    token,
+                    retire_prior_to: 0,
+                },
+            )]),
             next_sequence: 1,
+            outdated: 0,
+            renew_again: false,
             first_unsent: 1,
             limit: 1,
             pending: BTreeSet::new(),
@@ -48,7 +70,7 @@ impl LocalIds {
     /// Whether the endpoint uses zero-length connection IDs, of which there is
     /// only one.
     fn is_zero_length(&self) -> bool {
-        self.active.values().any(|(id, _)| id.is_empty())
+        self.active.values().any(|local| local.id.is_empty())
     }
 
     /// Applies the peer's `active_connection_id_limit`.
@@ -61,25 +83,63 @@ impl LocalIds {
         if self.is_zero_length() {
             return 0;
         }
-        self.limit.saturating_sub(self.active.len())
+        self.limit.saturating_sub(self.current().count())
     }
 
-    /// Adds a connection ID and has it sent to the peer.
-    pub(crate) fn issue(&mut self, id: ConnectionId, token: ResetToken) {
-        self.pending.insert(self.next_sequence);
-        self.add(id, token);
+    /// The sequence numbers of those that are not to be replaced.
+    fn current(&self) -> impl Iterator<Item = u64> + '_ {
+        self.active.range(self.outdated..).map(|(seq, _)| *seq)
+    }
+
+    /// Whether the peer has a connection ID that it can keep.
+    pub(crate) fn has_current(&self) -> bool {
+        self.current().next().is_some()
+    }
+
+    /// Has the peer replace all connection IDs, once there are new ones.
+    pub(crate) fn renew(&mut self) {
+        if self.is_zero_length() {
+            return;
+        }
+        // One exchange at a time, or a peer that retires nothing would make
+        // this endpoint keep ever more (RFC 9000 §5.1.2).
+        self.renew_again = self.active.range(..self.outdated).next().is_some();
+        if !self.renew_again {
+            self.outdated = self.next_sequence;
+        }
+    }
+
+    /// Adds connection IDs and has them sent to the peer.
+    pub(crate) fn issue(&mut self, ids: &[(ConnectionId, ResetToken)]) {
+        let is_replacement = !self.has_current();
+        for (index, (id, token)) in ids.iter().enumerate() {
+            // One old connection ID for each new one: a peer may give up paths
+            // that lose theirs and find no other at once (QUIC-LB §6.2).
+            let mut outdated = self.active.range(..self.outdated).map(|(seq, _)| *seq);
+            let retire_prior_to = match outdated.nth(index) {
+                Some(sequence) if is_replacement && index + 1 < ids.len() => sequence + 1,
+                _ => self.outdated,
+            };
+            self.pending.insert(self.next_sequence);
+            self.add(*id, *token, retire_prior_to);
+        }
     }
 
     /// Adds the connection ID that the transport parameter
     /// `preferred_address` carries.
     pub(crate) fn issue_preferred(&mut self, id: ConnectionId, token: ResetToken) {
         debug_assert_eq!(self.next_sequence, 1);
-        self.add(id, token);
+        self.add(id, token, 0);
         self.first_unsent = self.next_sequence;
     }
 
-    fn add(&mut self, id: ConnectionId, token: ResetToken) {
-        self.active.insert(self.next_sequence, (id, token));
+    fn add(&mut self, id: ConnectionId, token: ResetToken, retire_prior_to: u64) {
+        let local = LocalId {
+            id,
+            token,
+            retire_prior_to,
+        };
+        self.active.insert(self.next_sequence, local);
         self.next_sequence += 1;
     }
 
@@ -98,12 +158,16 @@ impl LocalIds {
             return error("retired a connection ID that was not issued");
         }
         match self.active.get(&sequence) {
-            Some((id, _)) if id == packet_id => {
+            Some(local) if local.id == *packet_id => {
                 error("retired the connection ID of the packet itself")
             }
             _ => {
                 self.pending.remove(&sequence);
-                Ok(self.active.remove(&sequence).map(|(id, _)| id))
+                let retired = self.active.remove(&sequence).map(|local| local.id);
+                if self.renew_again {
+                    self.renew();
+                }
+                Ok(retired)
             }
         }
     }
@@ -119,12 +183,12 @@ impl LocalIds {
         sent: &mut Vec<SentFrame>,
     ) {
         while let Some(sequence) = self.pending.first().copied() {
-            if let Some((id, reset_token)) = self.active.get(&sequence) {
+            if let Some(local) = self.active.get(&sequence) {
                 let frame = Frame::NewConnectionId(NewConnectionId {
                     sequence,
-                    retire_prior_to: 0,
-                    id: *id,
-                    reset_token: *reset_token,
+                    retire_prior_to: local.retire_prior_to,
+                    id: local.id,
+                    reset_token: local.token,
                 });
                 if !frame.write_within(out, limit) {
                     return;
@@ -311,7 +375,9 @@ impl RemoteIds {
         Ok(())
     }
 
-    fn known(&self) -> impl Iterator<Item = (u64, ConnectionId, Option<ResetToken>)> + '_ {
+    pub(crate) fn known(
+        &self,
+    ) -> impl Iterator<Item = (u64, ConnectionId, Option<ResetToken>)> + '_ {
         let unused = self.unused.iter();
         let unused = unused.map(|(sequence, (id, token))| (*sequence, *id, Some(*token)));
         let used = self.used.values();

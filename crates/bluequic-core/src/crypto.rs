@@ -185,6 +185,13 @@ pub trait InitialCrypto: Send + Sync {
         original_dst_cid: &ConnectionId,
         retry: &[u8],
     ) -> Result<[u8; TAG_LEN], CryptoError>;
+
+    /// Whether the 1-RTT keys of all sessions work on every path of a
+    /// connection with several (RFC 10069 §2.4), see
+    /// [`PacketKey::seal_in_place_on_path`].
+    fn supports_multipath(&self) -> bool {
+        false
+    }
 }
 
 /// A client's TLS configuration.

@@ -4,6 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::net::{SocketAddrV4, SocketAddrV6};
+use core::num::NonZeroU32;
 use core::time::Duration;
 
 #[cfg(feature = "ack-frequency")]
@@ -24,7 +25,10 @@ pub struct EndpointConfig {
     /// restart, the endpoint can end connections it knows nothing of any more
     /// (RFC 9000 §10.3).
     pub reset_key: Arc<dyn ResetTokenKey>,
-    /// The length of the connection IDs this endpoint issues, at most 20.
+    /// The length of the connection IDs this endpoint issues, at most 20. They
+    /// are random unless [`Endpoint::set_connection_ids`] says otherwise.
+    ///
+    /// [`Endpoint::set_connection_ids`]: crate::Endpoint::set_connection_ids
     ///
     /// With zero, connections are told apart by the address of the peer: an
     /// endpoint has one connection to each server, and the connection does
@@ -192,6 +196,17 @@ pub struct TransportConfig {
     /// A server that turns it off may miss packets of clients that still
     /// remember it, for up to seven days.
     pub grease_quic_bit: bool,
+    /// How many paths the connection may have at a time (RFC 10069). `None`,
+    /// the default, keeps to one path and does not offer the extension to the
+    /// peer; `Some(1)` offers it, so that the peer can prepare for more.
+    ///
+    /// This endpoint keeps separate packet numbers, connection IDs and
+    /// congestion control for each path, so the number bounds the memory that a
+    /// peer can take. The endpoint must use connection IDs. If the TLS
+    /// configuration does not
+    /// [support it](crate::crypto::InitialCrypto::supports_multipath), this has
+    /// no effect.
+    pub max_paths: Option<NonZeroU32>,
 }
 
 impl Default for TransportConfig {
@@ -212,6 +227,7 @@ impl Default for TransportConfig {
             extended_key_update_interval: None,
             #[cfg(feature = "extended-key-update")]
             extended_key_update_spacing: Duration::from_secs(1),
+            max_paths: None,
             #[cfg(feature = "ack-frequency")]
             min_ack_delay: Some(Duration::from_millis(1)),
             #[cfg(feature = "ack-frequency")]

@@ -13,6 +13,8 @@ pub const TAG_LEN: usize = 16;
 /// §5.4.2).
 pub const SAMPLE_LEN: usize = 16;
 
+const NO_MULTIPATH: &str = "the key does not support multiple paths";
+
 /// An AEAD key for one direction and one key phase (RFC 9001 §5.3).
 pub trait PacketKey: Send + Sync {
     /// Encrypts `payload` in place and returns the tag to append.
@@ -38,6 +40,43 @@ pub trait PacketKey: Send + Sync {
         header: &[u8],
         payload: &mut [u8],
     ) -> Result<usize, CryptoError>;
+
+    /// Like [`Self::seal_in_place`], for a packet of one of several paths. Each
+    /// has packet numbers of its own, so the path ID is part of the nonce (RFC
+    /// 10069 §2.4). For path 0 this gives the same as without a path ID.
+    ///
+    /// Implement this and [`Self::open_in_place_on_path`] if
+    /// [`InitialCrypto::supports_multipath`] is true. As provided, they fail
+    /// for other paths than 0.
+    ///
+    /// [`InitialCrypto::supports_multipath`]: super::InitialCrypto::supports_multipath
+    fn seal_in_place_on_path(
+        &self,
+        path_id: u32,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<[u8; TAG_LEN], CryptoError> {
+        if path_id != 0 {
+            return Err(CryptoError::Other(NO_MULTIPATH.into()));
+        }
+        self.seal_in_place(packet_number, header, payload)
+    }
+
+    /// Reverses [`Self::seal_in_place_on_path`], as [`Self::open_in_place`]
+    /// does without a path ID.
+    fn open_in_place_on_path(
+        &self,
+        path_id: u32,
+        packet_number: u64,
+        header: &[u8],
+        payload: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        if path_id != 0 {
+            return Err(CryptoError::Other(NO_MULTIPATH.into()));
+        }
+        self.open_in_place(packet_number, header, payload)
+    }
 
     /// How many packets may be sealed with this key (RFC 9001 §6.6).
     fn confidentiality_limit(&self) -> u64;

@@ -224,11 +224,16 @@ task of its own.
   datagram brings the number of its socket, and a `Transmit` names the one to
   send from, so an answer leaves from the address that the peer knows. Two
   sockets are two paths.
+- **Connection IDs** are random, or come from the `ConnectionIdGenerator` of the
+  application, for a load balancer that reads them. All of one endpoint have the
+  same length. `Endpoint::renew_ids` has a connection replace those that it
+  issued, for example after `Endpoint::set_connection_ids`.
 - **Time** enters as `Instant` with every call. `poll_timeout` returns the next
   deadline and `handle_timeout` acts on it.
 - **Sending.** `poll_transmit` fills the caller's buffer and returns a
   `Transmit`, which may describe several datagrams of equal size for
-  segmentation offload.
+  segmentation offload. With `poll_transmit_with`, the I/O layer says for each
+  socket how much it takes, so a busy one does not hold up the others.
 - **Path state.** `path_stats` describes the path in use: round-trip time,
   congestion window, pacing rate, datagram size and losses.
 - **Events.** `poll` returns what the application should know. Stream reads and
@@ -245,6 +250,7 @@ Decisions that the RFCs leave open:
 | Tokens for a client | The application gets them with the version in front, so it need not store that separately. |
 | Server connection IDs | At least 8 random bytes. Those that clients invent count only together with their address. |
 | Address validation tokens | Encrypted by the application's `AddressTokenKey`. Those from NEW_TOKEN frames work once per endpoint, for the same IP address. A Retry token is bound to address, connection ID and time. |
+| Replacing connection IDs | Each new one retires one old one (Retire Prior To), because a peer may give up a path that finds no other at once. Another renewal starts when the peer retired all of the last. |
 | Reset tokens | Looked up through a pseudorandom function, so the time of a lookup tells nothing about them (RFC 9000 §10.3.1). |
 | Datagram size | Starts at 1200 bytes. Once the path is validated, probes look for a larger size up to `mtu_discovery` (RFC 8899). If only large packets get lost, the size goes back to 1200 bytes, and the search starts again below the old size once a datagram of 1200 bytes arrives. After three such steps, each within 10 minutes of the one before, it waits for 10 minutes. The I/O layer may report sizes that the system refuses to send (`handle_datagram_too_large`). |
 | ICMP messages about the datagram size | Optional: an I/O layer may pass them to `Endpoint::handle_packet_too_big`. They count only if they quote the first bytes of a packet in flight, with 64 bits that are as good as random. They can bound the search or restart it, never raise the size (RFC 8899 §4.6). So who sees the packets of a connection can hold it at 1200 bytes for 10 minutes with one message; losing the large packets would do the same. |
@@ -477,6 +483,8 @@ contradiction.
 | BBR (`bbr`) | Implemented as an experiment; tested like CUBIC, with one connection on the link |
 | Packet protection state (`PacketProtection`) | Implemented |
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
+| Connection IDs from a generator, and replacing them | Implemented; tested on a simulated network |
+| Multiple paths (RFC 10069) | The interface only: `TransportConfig::max_paths` has no effect yet |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |

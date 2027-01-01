@@ -42,6 +42,7 @@ extern crate std;
 #[cfg(feature = "ack-frequency")]
 mod ack_frequency;
 mod cid;
+mod cid_generator;
 mod cid_state;
 mod codec;
 mod config;
@@ -68,16 +69,20 @@ mod types;
 #[cfg(feature = "ack-frequency")]
 pub use crate::ack_frequency::AckFrequencyConfig;
 pub use crate::cid::{ConnectionId, ConnectionIdTooLong, MAX_CID_LEN, ResetToken};
+pub use crate::cid_generator::ConnectionIdGenerator;
 pub use crate::codec::VarInt;
 pub use crate::config::{
     ClientConfig, CongestionControl, EndpointConfig, ServerConfig, ServerVersions, TransportConfig,
 };
 pub use crate::connection::{
-    ConnectError, Connection, ConnectionError, ConnectionEvent, EndpointEvent, Event, PathStats,
+    ConnectError, Connection, ConnectionError, ConnectionEvent, EndpointEvent, Event,
+    OpenPathError, PathError, PathEvent, PathId, PathInfo, PathStats, PathStatus,
 };
 pub use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
 pub use crate::datagrams::SendDatagramError;
-pub use crate::endpoint::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
+pub use crate::endpoint::{
+    ConnectionHandle, DatagramEvent, Endpoint, Incoming, WrongConnectionIdLength,
+};
 pub use crate::error::{TransportError, TransportErrorCode};
 #[cfg(feature = "receive-timestamps")]
 pub use crate::receive_timestamps::{ReceiveTimestamp, ReceiveTimestampsConfig};

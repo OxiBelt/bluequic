@@ -9,6 +9,7 @@ use core::iter;
 use core::net::{IpAddr, SocketAddr};
 
 use crate::cid::{ConnectionId, MAX_CID_LEN, ResetToken};
+use crate::cid_generator::ConnectionIdGenerator;
 use crate::config::{ClientConfig, EndpointConfig, ServerConfig};
 use crate::connection::{
     ConnectError, Connection, ConnectionError, ConnectionEvent, Datagram, EndpointEvent, MIN_MTU,
@@ -23,7 +24,10 @@ use crate::token::{self, TokenId, Validation};
 use crate::transport_parameters::{PreferredAddress, VersionInformation};
 use crate::types::{Side, Version};
 
+mod ids;
 mod response;
+
+pub use ids::WrongConnectionIdLength;
 
 /// The size below which a server ignores the first packet of a client (RFC
 /// 9000 §14.1).
@@ -154,6 +158,8 @@ type HiddenToken = [u8; ResetToken::LEN];
 pub struct Endpoint {
     config: Arc<EndpointConfig>,
     server: Option<Arc<ServerConfig>>,
+    /// Chooses connection IDs; without it they are random.
+    generator: Option<Box<dyn ConnectionIdGenerator>>,
     connections: BTreeMap<ConnectionHandle, Entry>,
     next_key: u64,
     /// The connection IDs this endpoint issued.
@@ -193,6 +199,7 @@ impl Endpoint {
         Self {
             config,
             server,
+            generator: None,
             connections: BTreeMap::new(),
             next_key: 0,
             ids: BTreeMap::new(),
@@ -429,7 +436,7 @@ impl Endpoint {
             available: server.accepted(&server.versions.deployed),
         });
         params.stateless_reset_token = Some(local_id.1);
-        params.disable_active_migration = !server.migration;
+        params.disable_active_migration = !server.migration || !self.has_spare_ids();
         params.original_destination_connection_id = Some(incoming.dst_id);
         if let Validation::Retry { original_dst_id } = incoming.validation {
             params.original_destination_connection_id = Some(original_dst_id);
@@ -601,20 +608,8 @@ impl Endpoint {
         event: EndpointEvent,
     ) -> Option<ConnectionEvent> {
         match event.0 {
-            ToEndpoint::NeedIds(count) => {
-                let mut ids = Vec::new();
-                for _ in 0..count {
-                    // With fewer the peer can move less often, no more.
-                    let Ok(id) = self.new_id() else {
-                        break;
-                    };
-                    let entry = self.connections.get_mut(&handle)?;
-                    self.ids.insert(id.0, handle);
-                    entry.ids.insert(id.0);
-                    ids.push(id);
-                }
-                let requested = count;
-                return Some(ConnectionEvent(ToConnection::Ids { requested, ids }));
+            ToEndpoint::NeedIds { count, has_any } => {
+                return self.issue_ids(handle, count, has_any);
             }
             ToEndpoint::Retired(id) => {
                 if let Some(entry) = self.connections.get_mut(&handle)
@@ -776,19 +771,6 @@ impl Endpoint {
         out[0] = out[0] & 0x3f | 0x40;
         out.extend_from_slice(self.config.reset_key.reset_token(dst_id).as_bytes());
         Some(())
-    }
-
-    /// A connection ID that is not in use, and its reset token.
-    fn new_id(&self) -> Result<(ConnectionId, ResetToken), CryptoError> {
-        let mut bytes = [0; MAX_CID_LEN];
-        let bytes = &mut bytes[..self.config.connection_id_len];
-        loop {
-            self.config.random.fill(bytes)?;
-            let id = ConnectionId::new(bytes).unwrap_or(ConnectionId::EMPTY);
-            if id.is_empty() || !self.ids.contains_key(&id) {
-                return Ok((id, self.config.reset_key.reset_token(&id)));
-            }
-        }
     }
 
     fn new_handle(&mut self) -> ConnectionHandle {
