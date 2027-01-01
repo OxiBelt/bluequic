@@ -40,6 +40,10 @@ mod mtu;
 mod multipath;
 mod path;
 mod paths;
+#[cfg(feature = "qlog")]
+mod qlog;
+#[cfg(not(feature = "qlog"))]
+mod qlog_off;
 mod quic_bit;
 mod receive;
 #[cfg(feature = "receive-timestamps")]
@@ -388,6 +392,8 @@ pub struct Connection {
     /// The time from which the timestamps for the peer count.
     #[cfg(feature = "receive-timestamps")]
     timestamp_basis: Instant,
+    #[cfg(feature = "qlog")]
+    qlog: Option<Box<qlog::Log>>,
 }
 
 /// A packet whose keys may still come.
@@ -525,6 +531,8 @@ impl Connection {
             receive_timestamps: Default::default(),
             #[cfg(feature = "receive-timestamps")]
             timestamp_basis: now,
+            #[cfg(feature = "qlog")]
+            qlog: None,
         };
         let random = connection.random_u64()?;
         connection.path.spin = random & 1 == 1;
@@ -541,6 +549,7 @@ impl Connection {
 
     /// Processes what the endpoint has for this connection.
     pub fn handle_event(&mut self, now: Instant, event: ConnectionEvent) {
+        self.log_start(now);
         match event.0 {
             ToConnection::Datagram(datagram) => {
                 self.start_handshake(now);
@@ -563,6 +572,7 @@ impl Connection {
         self.hand_over();
         self.check_wanted_path();
         self.update_reset_tokens();
+        self.log_changes();
     }
 
     /// The next thing for the endpoint, which must learn all of them.
@@ -583,7 +593,9 @@ impl Connection {
     /// Closes the connection with an error code of the application, unless it
     /// is closed already. Data that was not delivered is lost.
     pub fn close(&mut self, now: Instant, code: VarInt, reason: &[u8]) {
+        self.log_start(now);
         self.close_locally(now, code, reason);
+        self.log_changes();
     }
 
     /// The TLS session. Downcasting it to its type gives access to what only
@@ -605,15 +617,16 @@ impl Connection {
 
     /// Continues a handshake that waited for an answer from outside.
     pub fn resume_handshake(&mut self, now: Instant) {
+        self.log_start(now);
         self.start_handshake(now);
-        if self.is_closed() {
-            return;
+        if !self.is_closed() {
+            match self.drive_handshake(now) {
+                Ok(()) => self.retry_undecryptable(now),
+                Err(error) => self.fail(now, error),
+            }
+            self.update_reset_tokens();
         }
-        match self.drive_handshake(now) {
-            Ok(()) => self.retry_undecryptable(now),
-            Err(error) => self.fail(now, error),
-        }
-        self.update_reset_tokens();
+        self.log_changes();
     }
 
     /// Changes to new packet protection keys (RFC 9001 §6), and returns
@@ -624,12 +637,10 @@ impl Connection {
     /// for new keys and returns whether it did. It does not while one goes on.
     /// `Event::KeysUpdated` tells that the exchange is complete.
     pub fn update_keys(&mut self, now: Instant) -> bool {
-        #[cfg(feature = "extended-key-update")]
-        if self.uses_extended_key_update() {
-            return self.start_exchange(now).unwrap_or(false);
-        }
-        let pto = self.largest_pto();
-        self.protection.update_keys(now, pto)
+        self.log_start(now);
+        let is_possible = self.start_key_update(now);
+        self.log_changes();
+        is_possible
     }
 
     /// Has the peer acknowledge something, to keep the connection alive or to
@@ -851,6 +862,15 @@ impl Connection {
             )
         })?;
         Ok(u64::from_ne_bytes(bytes))
+    }
+
+    fn start_key_update(&mut self, now: Instant) -> bool {
+        #[cfg(feature = "extended-key-update")]
+        if self.uses_extended_key_update() {
+            return self.start_exchange(now).unwrap_or(false);
+        }
+        let pto = self.largest_pto();
+        self.protection.update_keys(now, pto)
     }
 
     /// The longest time by which the peer delays acknowledgments.

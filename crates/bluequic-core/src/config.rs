@@ -38,6 +38,10 @@ pub struct EndpointConfig {
     /// The largest UDP payload the endpoint can receive, at least 1200. The
     /// default is 1472, what fits into an Ethernet frame with IPv4.
     pub max_udp_payload_size: u16,
+    /// Whether and how to log what the connections do, see
+    /// [`qlog`](crate::qlog). The default is `None`.
+    #[cfg(feature = "qlog")]
+    pub qlog: Option<crate::qlog::Config>,
 }
 
 impl EndpointConfig {
@@ -48,6 +52,8 @@ impl EndpointConfig {
             reset_key,
             connection_id_len: 8,
             max_udp_payload_size: 1472,
+            #[cfg(feature = "qlog")]
+            qlog: None,
         }
     }
 }

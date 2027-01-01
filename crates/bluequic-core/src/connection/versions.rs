@@ -15,7 +15,7 @@ use core::net::SocketAddr;
 use super::handshake::local_parameters;
 use super::{ConnectError, Connection, ConnectionError, Event, Role, Setup, SetupRole, ZeroRtt};
 use crate::cid::{ConnectionId, ResetToken};
-use crate::config::{ClientConfig, EndpointConfig, ServerConfig};
+use crate::config::{ClientConfig, EndpointConfig, ServerConfig, TransportConfig};
 use crate::crypto::CryptoError;
 use crate::datagram::LocalAddress;
 use crate::error::{TransportError, TransportErrorCode};
@@ -153,12 +153,9 @@ pub(crate) fn client_setup(
     remote: SocketAddr,
     local: LocalAddress,
 ) -> Result<Setup, ConnectError> {
-    let mut params = local_parameters(endpoint, &config.transport, local_id.0);
-    params.version_information = Some(VersionInformation {
-        chosen: version,
-        available: config.versions.clone(),
-    });
-    params.initial_max_path_id = max_path_id;
+    let transport = &config.transport;
+    let versions = (version, config.versions.as_slice());
+    let params = client_parameters(endpoint, transport, versions, max_path_id, local_id.0);
     let params = params.encode(Side::Client);
     let params = params.map_err(ConnectError::InvalidConfiguration)?;
     let mut remote_id = [0; INVENTED_ID];
@@ -181,6 +178,25 @@ pub(crate) fn client_setup(
         max_path_id,
         remote_id,
     })
+}
+
+/// The transport parameters of a client. `versions` are the one it starts in
+/// and those it can use.
+pub(super) fn client_parameters(
+    endpoint: &EndpointConfig,
+    config: &TransportConfig,
+    (chosen, available): (Version, &[Version]),
+    max_path_id: Option<u32>,
+    local_id: ConnectionId,
+) -> TransportParameters {
+    TransportParameters {
+        version_information: Some(VersionInformation {
+            chosen,
+            available: available.to_vec(),
+        }),
+        initial_max_path_id: max_path_id,
+        ..local_parameters(endpoint, config, local_id)
+    }
 }
 
 /// The version in which a server goes on with a client that started in
@@ -236,6 +252,7 @@ impl Connection {
         if let Some(versions) = &mut params.version_information {
             versions.chosen = version;
         }
+        self.log_decided_version(&params);
         let params = params.encode(Side::Server);
         let params = params.map_err(|_| internal_error("the configuration has invalid values"))?;
         self.session.set_transport_parameters(params)?;
@@ -278,6 +295,7 @@ impl Connection {
         self.protection.switch_initial_keys();
         self.versions.current = version;
         self.versions.is_settled = true;
+        self.log_changed_version();
         Ok(())
     }
 
@@ -367,7 +385,7 @@ impl Connection {
         };
         match select(&self.versions.available, &supported) {
             Some(version) => {
-                if let Err(error) = self.start_again(now, *restart, version) {
+                if let Err(error) = self.start_again(now, *restart, version, &supported) {
                     self.fail(now, error);
                 }
             }
@@ -382,6 +400,7 @@ impl Connection {
         now: Instant,
         restart: Restart,
         version: Version,
+        supported: &[Version],
     ) -> Result<(), TransportError> {
         let Restart {
             mut config,
@@ -422,6 +441,7 @@ impl Connection {
         if matches!(self.zero_rtt, ZeroRtt::Offered(_)) {
             next.events.push_back(Event::ZeroRttRejected);
         }
+        next.log_second_attempt(self, supported);
         *self = next;
         Ok(())
     }

@@ -62,6 +62,12 @@ impl Connection {
 
     /// Does what is due. Afterwards there may be something to send.
     pub fn handle_timeout(&mut self, now: Instant) {
+        self.log_start(now);
+        self.run_timers(now);
+        self.log_changes();
+    }
+
+    fn run_timers(&mut self, now: Instant) {
         match self.state {
             State::Active if self.is_waiting_to_start() => {
                 self.start_handshake(now);
@@ -137,7 +143,7 @@ impl Connection {
     }
 
     /// When the connection is lost for want of an answer (RFC 9000 §10.1).
-    fn idle_deadline(&self) -> Option<Instant> {
+    pub(super) fn idle_deadline(&self) -> Option<Instant> {
         let own = self.config.max_idle_timeout.filter(|own| !own.is_zero());
         let timeout = match (own, self.peer.idle_timeout()) {
             (Some(own), Some(peer)) => own.min(peer),

@@ -104,6 +104,7 @@ impl Connection {
         mut limit: impl FnMut(SocketId) -> usize,
     ) -> Option<Transmit> {
         out.clear();
+        self.log_start(now);
         #[cfg(feature = "extended-key-update")]
         if matches!(self.state, State::Active) {
             // After an error the connection is closing.
@@ -128,6 +129,7 @@ impl Connection {
         self.select_first();
         self.check_wanted_path();
         self.update_reset_tokens();
+        self.log_changes();
         transmit
     }
 

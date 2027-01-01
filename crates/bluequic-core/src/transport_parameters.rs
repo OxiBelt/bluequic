@@ -509,6 +509,14 @@ impl TransportParameters {
         integers
     }
 
+    /// The integer parameters that qlog has no name for, with their IDs.
+    #[cfg(feature = "qlog")]
+    pub(crate) fn unnamed_integers(&self) -> impl Iterator<Item = (u64, u64)> {
+        let max_path_id = self.initial_max_path_id.map(u64::from);
+        let max_path_id = max_path_id.map(|max| (id::INITIAL_MAX_PATH_ID, max));
+        self.extension_integers().chain(max_path_id)
+    }
+
     /// The idle timeout of the sender of these parameters; `None` if it has
     /// none.
     pub fn idle_timeout(&self) -> Option<Duration> {

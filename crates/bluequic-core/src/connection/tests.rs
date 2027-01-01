@@ -33,6 +33,8 @@ mod migration;
 mod multipath;
 mod network;
 mod partial;
+#[cfg(feature = "qlog")]
+mod qlog;
 mod quic_bit;
 #[cfg(feature = "receive-timestamps")]
 mod receive_timestamps;

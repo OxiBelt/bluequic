@@ -461,9 +461,12 @@ impl Endpoint {
         }
         let encoded = params.encode(Side::Server);
         let encoded = encoded.map_err(|_| internal("the configuration has invalid values"))?;
+        let first_dst_id = params.original_destination_connection_id;
+        // It is for whoever decides about the version.
+        let mut params = Some(params);
         let (session, undecided) = if server.may_change_from(version) {
             let session = server.crypto.start_open_session(version);
-            (session, Some(Box::new(params)))
+            (session, params.take().map(Box::new))
         } else {
             (server.crypto.start_session(version, encoded), None)
         };
@@ -487,6 +490,8 @@ impl Endpoint {
             remote_id: incoming.src_id,
         };
         let mut connection = Connection::new(setup, incoming.dst_id, now)?;
+        let first_dst_id = first_dst_id.unwrap_or(incoming.dst_id);
+        connection.start_qlog(now, &first_dst_id, params.as_ref());
 
         let size = size_of_all(&waiting);
         if !connection.accept_client(now, waiting) {
@@ -592,7 +597,9 @@ impl Endpoint {
             LocalAddress { socket, ip: None },
         )?;
         let remote_id = setup.remote_id;
-        let connection = Connection::new(setup, remote_id, now).map_err(ConnectError::Transport)?;
+        let mut connection =
+            Connection::new(setup, remote_id, now).map_err(ConnectError::Transport)?;
+        connection.start_qlog(now, &remote_id, None);
 
         let handle = self.new_handle();
         let mut entry = Entry::default();
