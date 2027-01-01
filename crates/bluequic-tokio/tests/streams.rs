@@ -184,14 +184,7 @@ async fn early_data_arrives_with_the_first_flight() {
 #[tokio::test(start_paused = true)]
 async fn streams_of_refused_early_data_fail_and_new_ones_work() {
     let (pair, config) = resumable(zero_rtt_server()).await;
-    // The same address with a server that does not know the ticket.
-    drop(pair.server);
-    let network = pair.network.clone();
-    let builder = bluequic_tokio::Endpoint::builder(endpoint_config(8)).server(server_config());
-    let pair = Pair {
-        server: builder.start(network.socket(SERVER)).unwrap(),
-        ..pair
-    };
+    let pair = pair.with_other_server();
     let connecting = pair.client.connect(config, SERVER, "localhost").unwrap();
     let (client, completed) = connecting.into_early();
     let (mut early, mut early_recv) = client.open_bi().await.unwrap();

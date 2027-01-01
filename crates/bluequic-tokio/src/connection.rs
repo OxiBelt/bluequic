@@ -20,6 +20,8 @@ use tokio::sync::{Notify, broadcast};
 use crate::clock::Clock;
 use crate::endpoint::EndpointRef;
 use crate::error::ConnectionError;
+#[cfg(feature = "http3")]
+use crate::http3::Http3;
 use crate::stream::{RecvStream, SendStream};
 
 #[cfg(feature = "ack-frequency")]
@@ -53,9 +55,9 @@ pub(crate) struct Shared {
     /// The handshake completed or the connection ended.
     connected: Notify,
     /// Indexed by [`dir_index`]: this side may open a stream.
-    available: [Notify; 2],
+    pub(crate) available: [Notify; 2],
     /// Indexed by [`dir_index`]: the peer opened a stream.
-    opened: [Notify; 2],
+    pub(crate) opened: [Notify; 2],
     /// Something happened to a path, or another one is possible.
     paths: Notify,
     /// A token for a later connection arrived.
@@ -71,6 +73,9 @@ pub(crate) struct Shared {
     datagram_readable: Notify,
     /// The connection ended.
     ended: Notify,
+    /// Something changed for HTTP/3 as a whole, not just for a stream.
+    #[cfg(feature = "http3")]
+    pub(crate) http3_changed: Notify,
 }
 
 /// What the lock protects. Nothing waits or does I/O while holding it.
@@ -97,6 +102,9 @@ pub(crate) struct State {
     path_events: Option<broadcast::Sender<PathEvent>>,
     /// Tokens for later connections, the newest last.
     tokens: VecDeque<Vec<u8>>,
+    /// HTTP/3, if it runs over this connection.
+    #[cfg(feature = "http3")]
+    pub(crate) http3: Option<Box<Http3>>,
 }
 
 /// The sending part of a stream that has a handle.
@@ -121,7 +129,7 @@ impl Sender {
     }
 }
 
-const fn dir_index(dir: Dir) -> usize {
+pub(crate) const fn dir_index(dir: Dir) -> usize {
     match dir {
         Dir::Bidi => 0,
         Dir::Uni => 1,
@@ -130,7 +138,7 @@ const fn dir_index(dir: Dir) -> usize {
 
 impl State {
     /// Whether the peer opened the stream and it was not accepted yet.
-    fn is_unaccepted(&self, id: StreamId) -> bool {
+    pub(crate) fn is_unaccepted(&self, id: StreamId) -> bool {
         id.initiator() != self.transport.side() && id.index() >= self.accepted_bidi
     }
 
@@ -147,6 +155,10 @@ impl State {
         }
         for sender in self.senders.values_mut() {
             sender.wake();
+        }
+        #[cfg(feature = "http3")]
+        if let Some(http3) = &mut self.http3 {
+            http3.wake_streams();
         }
     }
 }
@@ -167,6 +179,8 @@ impl Shared {
                 watched_paths: HashMap::new(),
                 path_events: None,
                 tokens: VecDeque::new(),
+                #[cfg(feature = "http3")]
+                http3: None,
             }),
             clock,
             endpoint,
@@ -182,6 +196,8 @@ impl Shared {
             timestamps: Notify::new(),
             datagram_readable: Notify::new(),
             ended: Notify::new(),
+            #[cfg(feature = "http3")]
+            http3_changed: Notify::new(),
         })
     }
 
@@ -215,10 +231,15 @@ impl Shared {
         self.keys_updated.notify_waiters();
         #[cfg(feature = "receive-timestamps")]
         self.timestamps.notify_waiters();
+        #[cfg(feature = "http3")]
+        self.http3_changed.notify_waiters();
     }
 
     pub(crate) fn close(&self, code: VarInt, reason: &[u8]) {
-        let state = &mut *self.lock();
+        self.close_locked(&mut self.lock(), code, reason);
+    }
+
+    pub(crate) fn close_locked(&self, state: &mut State, code: VarInt, reason: &[u8]) {
         if state.error.is_none() {
             state.transport.close(self.clock.now(), code, reason);
             self.end(state, Lost::ClosedLocally.into());
@@ -282,11 +303,19 @@ impl Shared {
                 state.zero_rtt_rejected = true;
                 state.wake_streams();
                 state.senders.clear();
+                #[cfg(feature = "http3")]
+                self.discard_http3(state);
                 for available in &self.available {
                     available.notify_waiters();
                 }
             }
-            Event::Stream(event) => self.on_stream_event(state, event),
+            Event::Stream(event) => {
+                #[cfg(feature = "http3")]
+                if self.on_http3_event(state, event) {
+                    return;
+                }
+                self.on_stream_event(state, event);
+            }
             Event::Path(event) => {
                 state.on_path_event(event);
                 self.paths.notify_waiters();
@@ -358,8 +387,8 @@ impl fmt::Debug for Shared {
     }
 }
 
-/// A counted reference to a connection. The connection closes with code 0
-/// when the last one goes.
+/// A counted reference to a connection. The connection closes without an
+/// error when the last one goes.
 #[derive(Debug)]
 pub(crate) struct Handle(pub(crate) Arc<Shared>);
 
@@ -379,7 +408,12 @@ impl Clone for Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         if self.0.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.0.close(VarInt::from_u32(0), b"");
+            let state = &mut *self.0.lock();
+            #[cfg(feature = "http3")]
+            let code = state.idle_code();
+            #[cfg(not(feature = "http3"))]
+            let code = VarInt::from_u32(0);
+            self.0.close_locked(state, code, b"");
         }
     }
 }
@@ -392,7 +426,7 @@ impl Drop for Handle {
 /// everything delivered, finish the streams and wait until the peer closes
 /// or confirms ([`SendStream::delivered`]).
 #[derive(Clone, Debug)]
-pub struct Connection(Handle);
+pub struct Connection(pub(crate) Handle);
 
 impl Connection {
     /// Opens a stream in both directions, waiting until the peer permits

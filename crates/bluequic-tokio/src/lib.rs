@@ -2,7 +2,8 @@
 //! (re-exported as [`bluequic`]).
 //!
 //! The crate drives the Sans-IO transport with UDP sockets and timers. The
-//! `tls` feature adds the I/O side of the TLS session.
+//! `tls` feature adds the I/O side of the TLS session, and the `http3` feature
+//! HTTP/3 clients and servers.
 //!
 //! # Layout
 //!
@@ -56,6 +57,8 @@ mod clock;
 mod connection;
 mod endpoint;
 mod error;
+#[cfg(feature = "http3")]
+pub mod http3;
 mod session;
 pub mod socket;
 mod stream;

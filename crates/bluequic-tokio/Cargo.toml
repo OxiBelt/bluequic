@@ -28,8 +28,12 @@ ack-frequency = ["bluequic-core/ack-frequency"]
 # timestamps on Linux.
 receive-timestamps = ["bluequic-core/receive-timestamps"]
 
+# HTTP/3 clients and servers (`bluequic_tokio::http3`).
+http3 = ["dep:bluequic-http3"]
+
 [dependencies]
 bluequic-core = { workspace = true, features = ["std"] }
+bluequic-http3 = { workspace = true, optional = true, features = ["std"] }
 bluequic-tls = { workspace = true, optional = true, features = ["std"] }
 # For its Tokio part, which has the fetcher; TLS itself is behind `bluequic-tls`.
 browntls = { workspace = true, optional = true }
@@ -66,6 +70,10 @@ required-features = ["extended-key-update", "tls"]
 [[test]]
 name = "ack_extensions"
 required-features = ["ack-frequency", "receive-timestamps"]
+
+[[test]]
+name = "http3"
+required-features = ["http3"]
 
 [[test]]
 name = "revocation"

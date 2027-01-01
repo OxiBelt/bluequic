@@ -21,7 +21,7 @@ default = ["std", "tls", "native", "logging"]
 # The browntls session: `bluequic::tls` (`bluequic-tls`).
 tls = ["dep:bluequic-tls", "bluequic-tokio?/tls"]
 # HTTP/3: `bluequic::http3` (`bluequic-http3`).
-http3 = ["dep:bluequic-http3"]
+http3 = ["dep:bluequic-http3", "bluequic-tokio?/http3"]
 # Asynchronous endpoints for Tokio: `bluequic::tokio` (`bluequic-tokio`).
 tokio = ["std", "dep:bluequic-tokio"]
 

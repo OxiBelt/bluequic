@@ -52,7 +52,7 @@ to the facade in the change that adds it to one of those crates;
 | `alloc` | `bluequic-core`, `bluequic-tls`, `bluequic-http3` | Gates nothing: `alloc` is always used |
 | `bbr` | `bluequic-core` | BBR congestion control (`CongestionControl::Bbr`), an experiment because its specification is a draft |
 | `tls` (default) | facade, `bluequic-tokio` | `bluequic::tls`, and the I/O crate's `tls` module |
-| `http3` | facade | `bluequic::http3` |
+| `http3` | facade, `bluequic-tokio` | `bluequic::http3`, and the I/O crate's `http3` module |
 | `tokio` | facade | `bluequic::tokio` |
 | `ocsp` | `bluequic-tokio` | Certificate status lookups through an HTTP callback of the application; turns on `tls` and, in the facade, `tokio` |
 | `native` (default) | `bluequic-tls` | browntls's own cryptography provider |
@@ -365,10 +365,11 @@ lock that nobody holds while waiting.
   anyone can forge them (RFC 8899 §4.6 leaves them optional): probes and losses
   tell the rest. So a connected socket is refused, for which the system reports
   them as errors.
-- **End.** A connection closes with code 0 when the last handle and stream are
-  dropped. Data not delivered yet is lost then, so an application waits for
-  `SendStream::delivered` or for the peer. `Endpoint::wait_idle` waits until
-  closed connections have answered late packets.
+- **End.** A connection closes with code 0, or H3_NO_ERROR if HTTP/3 runs, when
+  the last handle and stream are dropped. Data not delivered yet is lost then,
+  so an application waits for `SendStream::delivered` or for the peer.
+  `Endpoint::wait_idle` waits until closed connections have answered late
+  packets.
 - **Streams.** A `SendStream` dropped before `finish` is reset, so a cancelled
   sender does not pass for a complete one. A dropped `RecvStream` asks the peer
   to stop.
@@ -453,6 +454,35 @@ An endpoint follows peers that move, and has sockets of four kinds:
   public address of a socket. One socket will do if it receives for both
   addresses. With `ServerConfig::migration` off, it must also tell which of
   them a datagram was sent to, or not report local addresses at all.
+
+### HTTP/3 clients and servers
+
+`bluequic_tokio::http3` runs the state machine of `bluequic-http3` over a
+`Connection`. It has no task of its own: the state machine is behind the lock
+of the connection, whose task passes it the events of streams.
+
+- **Handles.** A `Client` sends requests, a `Server` accepts them. Each exchange
+  has a `MessageSender` and a `MessageReceiver`, which do not depend on each
+  other. They read and write the stream themselves, so a receiver that does not
+  read holds up only its own message.
+- **Accepting.** `Server::accept` returns before the header section arrived. The
+  application receives it in a task of its own, so that a slow client does not
+  hold up its other requests.
+- **Unfinished work.** A dropped sender resets its message, so that it does not
+  pass for complete. A dropped `IncomingRequest` tells the client that nothing
+  was processed (H3_REQUEST_REJECTED). A dropped receiver stops the peer; a
+  server does so without an error, because its response still counts.
+- **End.** `shutdown` announces the end with GOAWAY, waits until every message
+  ended and closes. A server takes requests for two round trips more, as they may
+  have been sent before the announcement arrived. Without `shutdown`, the
+  connection closes with the last handle, and what was not delivered by then is
+  lost.
+- **Streams.** HTTP/3 has every stream that the peer opens. The application can
+  open others for extensions, which HTTP/3 leaves alone.
+- **0-RTT.** If the server refuses it or the client starts again in another
+  version of QUIC, the server has seen nothing of HTTP/3 either. All handles of
+  the `Client` fail then, and the application starts a new one on the same
+  connection.
 
 ### Datagram sockets
 
@@ -596,4 +626,5 @@ contradiction.
 | Certificate status lookups (`ocsp`) | Implemented; tested in [Docker](../tests/e2e/README.md) against the OCSP responders of OpenSSL and cfssl |
 | TLS failures and session data in `bluequic-tokio` | Implemented |
 | Choosing a server's TLS configuration by ClientHello | Implemented; with Encrypted Client Hello the choice sees the outer ClientHello |
-| HTTP/3: requests, responses, QPACK, graceful shutdown, priorities, server push | State machine implemented; tested over a transport in memory and over `bluequic-core` on a simulated network. No I/O yet |
+| HTTP/3: requests, responses, QPACK, graceful shutdown, priorities, server push | State machine implemented; tested over a transport in memory and over `bluequic-core` on a simulated network |
+| HTTP/3 clients and servers on Tokio | Implemented; tested on a simulated network and on loopback, there also by hand against h3 0.0.9 and aioquic 1.10.0, both of which permitted no QPACK dynamic table |
