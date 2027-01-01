@@ -5,6 +5,8 @@ use core::time::Duration;
 use super::hystart::{CSS_GROWTH_DIVISOR, Growth, HyStart};
 use super::pacer::rate_of;
 use super::{Acked, Cause, Controller, MAX_WINDOW, Signal, initial_window, min_window};
+#[cfg(feature = "qlog")]
+use super::{Traits, classic_state};
 use crate::time::Instant;
 
 /// The multiplicative decrease (RFC 9438 §4.6).
@@ -278,6 +280,26 @@ impl Controller for Cubic {
         state.epoch = None;
         state.recovery_start = None;
         state.hystart = None;
+    }
+
+    #[cfg(feature = "qlog")]
+    fn traits(&self) -> Traits {
+        Traits {
+            name: "cubic",
+            min_window: min_window(self.max_datagram_size as u64),
+            loss_reduction: BETA,
+        }
+    }
+
+    #[cfg(feature = "qlog")]
+    fn state_name(&self, newest_acked: Option<Instant>) -> &'static str {
+        let state = &self.state;
+        let is_slow_start = state.window < state.threshold;
+        let hystart = state.hystart.as_ref().filter(|_| is_slow_start);
+        if hystart.is_some_and(HyStart::is_conservative) {
+            return "conservative_slow_start";
+        }
+        classic_state(state.recovery_start, newest_acked, is_slow_start)
     }
 }
 

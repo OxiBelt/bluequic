@@ -99,6 +99,7 @@ impl Trace {
         finish(&mut self.out, name, data);
         if self.size() > self.config.max_buffer {
             self.out.truncate(start);
+            self.out.shrink_to(self.config.max_buffer);
             self.dropped += 1;
         }
     }
@@ -119,10 +120,26 @@ impl Trace {
         finish(&mut self.undated, name, data);
         if self.size() > self.config.max_buffer {
             self.undated.truncate(start);
+            self.undated.shrink_to(self.config.max_buffer);
             self.dropped += 1;
         } else {
             self.undated_ends.push(self.undated.len());
         }
+    }
+
+    /// A place in the log for [`Self::rewind`].
+    pub(crate) fn mark(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Takes back the events since a mark, which nobody has taken yet.
+    pub(crate) fn rewind(&mut self, mark: usize) {
+        self.out.truncate(mark);
+    }
+
+    /// Whether there is no room for more events until the records are taken.
+    pub(crate) fn is_full(&self) -> bool {
+        self.dropped > 0
     }
 
     /// Whether to write an event. Once one had no room, neither have later
@@ -133,6 +150,12 @@ impl Trace {
         }
         self.dropped += u64::from(self.dropped > 0);
         self.dropped == 0
+    }
+
+    /// How much memory the records take.
+    #[cfg(all(test, feature = "testing"))]
+    pub(crate) fn capacity(&self) -> usize {
+        self.out.capacity() + self.undated.capacity()
     }
 
     fn size(&self) -> usize {

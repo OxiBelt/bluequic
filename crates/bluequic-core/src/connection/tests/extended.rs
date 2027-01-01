@@ -3,21 +3,21 @@
 use super::*;
 use crate::testing::TestSession;
 
-fn server(seed: u64, change: impl FnOnce(&mut TransportConfig)) -> ServerConfig {
+pub(super) fn server(seed: u64, change: impl FnOnce(&mut TransportConfig)) -> ServerConfig {
     let crypto = Arc::new(TestCrypto::new(seed).with_extended_key_update());
     let mut config = ServerConfig::new(crypto, super::crypto(21));
     config.transport = transport(change);
     config
 }
 
-fn client(seed: u64, change: impl FnOnce(&mut TransportConfig)) -> ClientConfig {
+pub(super) fn client(seed: u64, change: impl FnOnce(&mut TransportConfig)) -> ClientConfig {
     let mut config = ClientConfig::new(Arc::new(TestCrypto::new(seed).with_extended_key_update()));
     config.transport = transport(change);
     config
 }
 
 /// Requests of the peer need not wait.
-fn eager(config: &mut TransportConfig) {
+pub(super) fn eager(config: &mut TransportConfig) {
     config.extended_key_update_spacing = Duration::ZERO;
 }
 

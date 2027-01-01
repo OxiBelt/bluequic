@@ -51,6 +51,17 @@ impl Ecn {
         }
     }
 
+    /// The state as RFC 9000 A.4 names it.
+    #[cfg(feature = "qlog")]
+    pub(crate) const fn state_name(&self) -> &'static str {
+        match self.state {
+            State::Testing { .. } => "testing",
+            State::Unknown { .. } => "unknown",
+            State::Capable => "capable",
+            State::Failed => "failed",
+        }
+    }
+
     /// Whether the peer confirmed that markings arrive.
     pub(crate) fn is_capable(&self) -> bool {
         self.state == State::Capable

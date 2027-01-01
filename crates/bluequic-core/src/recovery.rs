@@ -31,7 +31,7 @@ pub(crate) use rtt::Rtt;
 pub(crate) const PACKET_THRESHOLD: u64 = 3;
 /// How many probe timeouts of only losses are persistent congestion
 /// (RFC 9002 §7.6.1).
-const PERSISTENT_CONGESTION_THRESHOLD: u32 = 3;
+pub(crate) const PERSISTENT_CONGESTION_THRESHOLD: u32 = 3;
 /// Backoff beyond this is longer than any idle timeout.
 const MAX_BACKOFF: u32 = 16;
 
@@ -206,6 +206,32 @@ pub(crate) struct Outcome {
     pub(crate) largest_acked: Option<u16>,
     pub(crate) largest_lost: Option<u16>,
     pub(crate) persistent_congestion: bool,
+    #[cfg(feature = "qlog")]
+    pub(crate) log: Fates,
+}
+
+/// Which packets an [`Outcome`] is about.
+#[cfg(feature = "qlog")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Fates {
+    /// The numbers of the packets that were acknowledged for the first time.
+    pub(crate) acked: Vec<u64>,
+    /// When the last one of them was sent.
+    pub(crate) last_sent: Option<Instant>,
+    pub(crate) lost: Vec<LostForLog>,
+}
+
+#[cfg(feature = "qlog")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LostForLog {
+    pub(crate) number: u64,
+    /// Whether the time since it was sent is reason enough; otherwise it is
+    /// lost because of later packets that arrived.
+    pub(crate) is_late: bool,
+    pub(crate) mtu_probe: bool,
+    pub(crate) zero_rtt: bool,
+    /// The [`PathState::generation`] of its path.
+    pub(crate) path: u64,
 }
 
 /// What the timers depend on besides sent packets.
@@ -246,6 +272,14 @@ pub(crate) struct Recovery {
 }
 
 impl Recovery {
+    /// How often the probe timeout expired in a row, and how many packets are
+    /// in flight.
+    #[cfg(feature = "qlog")]
+    pub(crate) fn for_log(&self) -> (u32, u64) {
+        let packets: usize = self.spaces.iter().map(|sent| sent.packets.len()).sum();
+        (self.pto_count, packets as u64)
+    }
+
     /// The number of the next packet in a space.
     pub(crate) fn next_number(&self, space: Space) -> u64 {
         self.spaces[space as usize].next_number
@@ -356,6 +390,11 @@ impl Recovery {
                 outcome.is_new = true;
                 #[cfg(feature = "receive-timestamps")]
                 outcome.delivered.push(packet.delivered(number));
+                #[cfg(feature = "qlog")]
+                {
+                    outcome.log.acked.push(number);
+                    outcome.log.last_sent = outcome.log.last_sent.max(Some(packet.time));
+                }
                 any_ack_eliciting |= packet.ack_eliciting;
                 if newest.is_none_or(|(newest, ..)| newest < number) {
                     newest = Some((number, packet.time, packet.path));
@@ -376,6 +415,8 @@ impl Recovery {
                 let Some(LostPacket { packet, event, .. }) = sent.lost.remove(&number) else {
                     continue;
                 };
+                #[cfg(feature = "qlog")]
+                outcome.log.acked.push(number);
                 #[cfg(feature = "receive-timestamps")]
                 outcome.delivered.push(packet.delivered(number));
                 if packet.path == path.generation {
@@ -496,6 +537,14 @@ impl Recovery {
                     outcome.persistent_congestion |= packet.time - start > duration;
                 }
             }
+            #[cfg(feature = "qlog")]
+            outcome.log.lost.push(LostForLog {
+                number,
+                is_late: packet.time + delay <= now,
+                mtu_probe: packet.mtu_probe,
+                zero_rtt: packet.zero_rtt,
+                path: packet.path,
+            });
             outcome.lost.extend(packet.frames.iter().cloned());
             let lost = LostPacket {
                 since: now,

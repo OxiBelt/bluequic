@@ -36,6 +36,14 @@ impl Rtt {
         self.smoothed
     }
 
+    /// The smallest, smoothed and last round trip and the variation, once there
+    /// is a sample.
+    #[cfg(feature = "qlog")]
+    pub(crate) fn for_log(&self) -> Option<[Duration; 4]> {
+        let values = [self.min, self.smoothed, self.latest, self.variation];
+        self.first_sample.map(|_| values)
+    }
+
     /// How much the samples vary.
     pub(crate) const fn variation(&self) -> Duration {
         self.variation

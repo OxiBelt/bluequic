@@ -6,6 +6,8 @@
 
 use core::time::Duration;
 
+#[cfg(feature = "qlog")]
+use super::Traits;
 use super::pacer::{bytes_in, rate_of};
 use super::{Acked, Cause, Controller, MAX_WINDOW, Packet, Signal, initial_window};
 use crate::time::Instant;
@@ -698,6 +700,29 @@ impl Controller for Bbr {
         self.recovery_start = Some(now);
         self.in_recovery = true;
         self.window = in_flight + self.max_datagram_size;
+    }
+
+    #[cfg(feature = "qlog")]
+    fn traits(&self) -> Traits {
+        Traits {
+            name: "bbr",
+            min_window: self.min_pipe_window(),
+            loss_reduction: BETA,
+        }
+    }
+
+    /// The names of the draft. Recovery is no state of its own there.
+    #[cfg(feature = "qlog")]
+    fn state_name(&self, _newest_acked: Option<Instant>) -> &'static str {
+        match self.state {
+            State::Startup => "startup",
+            State::Drain => "drain",
+            State::ProbeDown => "probe_bw_down",
+            State::ProbeCruise => "probe_bw_cruise",
+            State::ProbeRefill => "probe_bw_refill",
+            State::ProbeUp => "probe_bw_up",
+            State::ProbeRtt => "probe_rtt",
+        }
     }
 }
 

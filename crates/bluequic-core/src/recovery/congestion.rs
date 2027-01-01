@@ -138,6 +138,43 @@ trait Controller: fmt::Debug {
     fn on_spurious_loss(&mut self) {}
 
     fn on_persistent_congestion(&mut self, now: Instant, in_flight: u64);
+
+    /// What of the algorithm never changes, for the log.
+    #[cfg(feature = "qlog")]
+    fn traits(&self) -> Traits;
+
+    /// The name of the state, for the log. `newest_acked` is when the last one
+    /// of the acknowledged packets was sent.
+    #[cfg(feature = "qlog")]
+    fn state_name(&self, newest_acked: Option<Instant>) -> &'static str;
+}
+
+/// What tells a congestion control algorithm from others.
+#[cfg(feature = "qlog")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Traits {
+    pub(crate) name: &'static str,
+    /// The smallest window after a loss.
+    pub(crate) min_window: u64,
+    /// What a loss multiplies the window with.
+    pub(crate) loss_reduction: f64,
+}
+
+/// The state of an algorithm that has those of RFC 9002 §7.3. A recovery period
+/// ends with a packet that was sent in it.
+#[cfg(feature = "qlog")]
+fn classic_state(
+    recovery_start: Option<Instant>,
+    newest_acked: Option<Instant>,
+    is_slow_start: bool,
+) -> &'static str {
+    if recovery_start.is_some() && newest_acked <= recovery_start {
+        "recovery"
+    } else if is_slow_start {
+        "slow_start"
+    } else {
+        "congestion_avoidance"
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +263,16 @@ impl Congestion {
 
     pub(crate) const fn in_flight(&self) -> u64 {
         self.in_flight
+    }
+
+    #[cfg(feature = "qlog")]
+    pub(crate) fn traits(&self) -> Traits {
+        self.algorithm.get().traits()
+    }
+
+    #[cfg(feature = "qlog")]
+    pub(crate) fn state_name(&self, newest_acked: Option<Instant>) -> &'static str {
+        self.algorithm.get().state_name(newest_acked)
     }
 
     /// How often the network was congested, at most once for a round trip.

@@ -4,7 +4,7 @@ use super::*;
 use crate::config::CongestionControl;
 
 /// The slowest link of the way from the client to the server.
-struct Link {
+pub(super) struct Link {
     /// Bytes per second.
     rate: u64,
     /// How many bytes may wait.
@@ -21,7 +21,7 @@ struct Link {
 }
 
 impl Link {
-    fn new(rate: u64, queue: u64) -> Self {
+    pub(super) fn new(rate: u64, queue: u64) -> Self {
         Self {
             rate,
             queue,
@@ -39,7 +39,7 @@ impl Link {
         Duration::from_nanos(bytes * 1_000_000_000 / self.rate)
     }
 
-    fn pass(&mut self, packet: &mut network::Packet, latency: Duration) -> bool {
+    pub(super) fn pass(&mut self, packet: &mut network::Packet, latency: Duration) -> bool {
         if packet.to != address(SERVER) {
             return true;
         }

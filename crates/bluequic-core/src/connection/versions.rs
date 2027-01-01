@@ -354,32 +354,13 @@ impl Connection {
     }
 
     /// Processes a Version Negotiation packet (RFC 9368 §2.1, §4).
-    pub(super) fn on_version_negotiation(&mut self, now: Instant, header: InvariantHeader<'_>) {
-        let InvariantHeader::Long {
-            dst_cid,
-            src_cid,
-            rest,
-            ..
-        } = header
-        else {
+    pub(super) fn on_version_negotiation(&mut self, now: Instant, header: &InvariantHeader<'_>) {
+        let Some(supported) = self.negotiated_versions(header) else {
             return;
         };
-        let is_answer =
-            dst_cid == self.handshake_id.as_slice() && src_cid == self.original_dst_id.as_slice();
-        if self.is_closed() || self.retry_src_id.is_some() || !is_answer {
-            return;
-        }
-        let Some(supported) = supported_versions(rest) else {
-            return;
-        };
-        let supported: Vec<_> = supported.collect();
-        if supported.contains(&self.versions.original) {
-            return;
-        }
         let Role::Client { restart, .. } = &mut self.role else {
             return;
         };
-        // It is gone after the first genuine packet, and in a second attempt.
         let Some(restart) = restart.take() else {
             return;
         };
@@ -391,6 +372,29 @@ impl Connection {
             }
             None => self.abandon(ConnectionError::VersionMismatch { supported }),
         }
+    }
+
+    /// The versions of a Version Negotiation packet, if it is an answer to this
+    /// client and refuses its version.
+    pub(super) fn negotiated_versions(&self, header: &InvariantHeader<'_>) -> Option<Vec<Version>> {
+        let InvariantHeader::Long {
+            dst_cid,
+            src_cid,
+            rest,
+            ..
+        } = *header
+        else {
+            return None;
+        };
+        // It is gone after the first genuine packet, and in a second attempt.
+        let may_restart = matches!(&self.role, Role::Client { restart, .. } if restart.is_some());
+        let is_answer =
+            dst_cid == self.handshake_id.as_slice() && src_cid == self.original_dst_id.as_slice();
+        if self.is_closed() || self.retry_src_id.is_some() || !may_restart || !is_answer {
+            return None;
+        }
+        let supported: Vec<_> = supported_versions(rest)?.collect();
+        (!supported.contains(&self.versions.original)).then_some(supported)
     }
 
     /// Starts again in another version, with nothing left of the first attempt

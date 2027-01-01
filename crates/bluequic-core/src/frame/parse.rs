@@ -52,6 +52,12 @@ impl<'a> Frames<'a> {
         })
     }
 
+    /// How many bytes are left to parse.
+    #[cfg(feature = "qlog")]
+    pub(crate) const fn remaining(&self) -> usize {
+        self.reader.remaining()
+    }
+
     fn parse(&mut self) -> Result<Frame<'a>, TransportError> {
         let before = self.reader.remaining();
         let Ok(ty) = self.reader.varint() else {

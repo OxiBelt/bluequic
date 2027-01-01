@@ -3,15 +3,17 @@
 //! Most events are changes of a state that the connection has anyway, so
 //! [`Connection::log_changes`] finds them at the end of each call by comparing
 //! the state with the one it logged last. Only what leaves no state behind is
-//! logged where it happens.
+//! logged where it happens: packets, what became of them, and errors.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use core::net::SocketAddr;
 
 use super::close::State;
+use super::path::Addresses;
 use super::versions::client_parameters;
-use super::{Connection, ConnectionError, Role, ZeroRtt};
+use super::{Connection, ConnectionError, LaneView, Role, ZeroRtt};
 use crate::cid::ConnectionId;
 use crate::codec::{VarInt, put_varint};
 use crate::error::TransportErrorCode;
@@ -21,12 +23,26 @@ use crate::time::Instant;
 use crate::transport_parameters::TransportParameters;
 use crate::types::Version;
 
+mod frames;
+mod keys;
+mod packets;
+mod recovery;
+mod tuples;
+
 /// The log of a connection, and the state that it tells so far.
 #[derive(Debug)]
 pub(super) struct Log {
     trace: Trace,
     file_name: String,
     phase: Phase,
+    keys: keys::KeyLog,
+    /// For each path ID in use.
+    recovery: BTreeMap<u32, recovery::RecoveryLog>,
+    tuples: tuples::Tuples,
+    /// The packet that is being sent.
+    plaintext: Option<packets::Plaintext>,
+    /// Where the events of the received datagram start.
+    datagram_start: usize,
 }
 
 /// The connection states that are logged (§4.5), in their order.
@@ -153,7 +169,16 @@ impl Connection {
             trace,
             file_name: qlog::file_name(first_dst_id, self.side, random),
             phase: Phase::Attempted,
+            keys: Default::default(),
+            recovery: Default::default(),
+            tuples: Default::default(),
+            plaintext: None,
+            datagram_start: 0,
         }));
+        // The tuple of the handshake is the first one.
+        self.log_tuples();
+        self.log_keys();
+        self.log_recovery_parameters();
     }
 
     /// Logs the version in which this client starts, and what it declares.
@@ -183,6 +208,9 @@ impl Connection {
         // It is put back below.
         if let Some(mut log) = self.qlog.take() {
             self.log_accepted(&mut log.trace, local);
+            if self.versions.current != self.versions.original {
+                log.keys.on_new_version(&mut log.trace);
+            }
             self.qlog = Some(log);
         }
     }
@@ -191,6 +219,7 @@ impl Connection {
     pub(super) fn log_changed_version(&mut self) {
         if let Some(log) = &mut self.qlog {
             log_versions(&mut log.trace, &[], &[], Some(self.versions.current));
+            log.keys.on_new_version(&mut log.trace);
         }
     }
 
@@ -198,6 +227,7 @@ impl Connection {
     /// the versions `supported` ended. This is the second attempt.
     pub(super) fn log_second_attempt(&mut self, first: &mut Self, supported: &[Version]) {
         if let Some(mut log) = first.qlog.take() {
+            log.keys.on_second_attempt(&mut log.trace, self.side);
             self.log_attempt(&mut log.trace, supported);
             self.qlog = Some(log);
         }
@@ -212,6 +242,11 @@ impl Connection {
 
     /// Logs what a call changed.
     pub(super) fn log_changes(&mut self) {
+        self.log_keys();
+        self.log_tuples();
+        self.log_recovery();
+        // The last events about a tuple come before its end.
+        self.log_old_tuples();
         // It is put back below.
         let Some(mut log) = self.qlog.take() else {
             return;
@@ -269,7 +304,7 @@ impl Connection {
     pub(super) fn log_closed_locally(&mut self, code: VarInt, reason: &[u8]) {
         self.log_end(|data| {
             data.field("initiator", "local");
-            application_error(data, code);
+            application_error(data, "application_error", code);
             data.field("reason", &*String::from_utf8_lossy(reason));
             data.field("trigger", "application");
         });
@@ -299,7 +334,7 @@ impl Connection {
             }
             ConnectionError::ClosedByApplication { code, reason } => {
                 data.field("initiator", "remote");
-                application_error(data, *code);
+                application_error(data, "application_error", *code);
                 data.field("reason", &*String::from_utf8_lossy(reason));
                 data.field("trigger", "application");
             }
@@ -399,6 +434,11 @@ fn version(out: &mut Object<'_>, version: Version) {
     out.field("name", name);
 }
 
+/// Bytes that are logged only if the configuration asks for them.
+fn hidden(bytes: &[u8], is_wanted: bool) -> Option<Hex<'_>> {
+    is_wanted.then_some(Hex(bytes))
+}
+
 fn push_version(out: &mut Array<'_>, value: Version) {
     out.object(|out| version(out, value));
 }
@@ -420,8 +460,8 @@ fn transport_error(out: &mut Object<'_>, field: &str, code: TransportErrorCode) 
     }
 }
 
-fn application_error(out: &mut Object<'_>, code: VarInt) {
-    out.field("application_error", "unknown");
+fn application_error(out: &mut Object<'_>, field: &str, code: VarInt) {
+    out.field(field, "unknown");
     out.field("error_code", code.into_u64());
 }
 

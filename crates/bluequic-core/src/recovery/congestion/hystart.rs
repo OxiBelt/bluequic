@@ -56,6 +56,12 @@ impl HyStart {
         }
     }
 
+    /// Whether the round-trip time went up, which may end slow start.
+    #[cfg(feature = "qlog")]
+    pub(super) fn is_conservative(&self) -> bool {
+        matches!(self.phase, Phase::Conservative { .. })
+    }
+
     /// Processes an ACK frame whose newest packet left at `sent`. `rtt` is the
     /// sample that it gave.
     pub(super) fn on_ack(&mut self, now: Instant, sent: Instant, rtt: Option<Duration>) -> Growth {

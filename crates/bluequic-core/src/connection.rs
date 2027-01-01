@@ -561,7 +561,10 @@ impl Connection {
                 ids,
             } => self.on_new_ids(path, requested, &ids),
             ToConnection::RenewIds => self.renew_ids(),
-            ToConnection::Reset => self.on_reset(now),
+            ToConnection::Reset => {
+                self.log_reset(self.path.addresses, None);
+                self.on_reset(now);
+            }
             ToConnection::PacketTooBig {
                 remote,
                 limit,
