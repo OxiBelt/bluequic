@@ -83,6 +83,12 @@ impl Connection {
 
     pub(super) const fn log_retransmits(&mut self, _: &[SentFrame]) {}
 
+    pub(super) const fn log_timeouts(&mut self, _: Instant) {}
+
+    pub(super) const fn log_validated(&mut self, _: Addresses) {}
+
+    pub(super) const fn log_stream_call(&mut self) {}
+
     pub(super) const fn log_changes(&mut self) {}
 
     pub(super) const fn log_closed_locally(&mut self, _: VarInt, _: &[u8]) {}

@@ -623,6 +623,21 @@ impl Recovery {
             .map(|(time, _)| time)
     }
 
+    /// What the timer waits for: whether packets become lost, not a probe, and
+    /// the space.
+    #[cfg(feature = "qlog")]
+    pub(crate) fn timer_for_log(
+        &self,
+        path: &PathState,
+        context: &TimerContext,
+    ) -> Option<(Instant, Space, bool)> {
+        let loss = self.loss_time().map(|(time, space)| (time, space, true));
+        loss.or_else(|| {
+            let (time, space) = self.pto_time(path, context)?;
+            Some((time, space, false))
+        })
+    }
+
     /// Acts on the timer: packets are lost, or probes are due. Returns an
     /// outcome for each space that it concerns.
     ///

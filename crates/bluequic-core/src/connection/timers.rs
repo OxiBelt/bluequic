@@ -63,6 +63,7 @@ impl Connection {
     /// Does what is due. Afterwards there may be something to send.
     pub fn handle_timeout(&mut self, now: Instant) {
         self.log_start(now);
+        self.log_timeouts(now);
         self.run_timers(now);
         self.log_changes();
     }

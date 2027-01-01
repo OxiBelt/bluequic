@@ -149,6 +149,10 @@ impl Send {
         };
     }
 
+    pub(super) const fn is_reset(&self) -> bool {
+        matches!(self.state, State::Reset { .. })
+    }
+
     /// Drops all data and prepares a RESET_STREAM frame. The error code of an
     /// earlier reset stays. Returns how many buffered bytes this frees, or
     /// `None` if that reset left nothing to deliver.

@@ -193,7 +193,7 @@ fn frame_error(out: &mut Object<'_>, code: VarInt) {
     application_error(out, "error", code);
 }
 
-const fn stream_type(dir: Dir) -> &'static str {
+pub(super) const fn stream_type(dir: Dir) -> &'static str {
     match dir {
         Dir::Bidi => "bidirectional",
         Dir::Uni => "unidirectional",
