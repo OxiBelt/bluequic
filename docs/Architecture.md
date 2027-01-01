@@ -268,7 +268,7 @@ draft leaves open:
 |---|---|
 | What is asked for | The limits of the configuration, but at least two acknowledgments for each congestion window and one for each round trip. |
 | When | With the first data after the handshake; again if the values change much, at most once in a round trip; after a loss or a change of the path. |
-| Reordering | The peer is told the packet threshold of loss detection, which grows up to 32 when a packet declared lost on this path was only late. Once it has grown, the time threshold (RFC 9002 §6.1.2) includes the peer's `max_ack_delay`, because the peer reports a late packet no sooner. |
+| Reordering | The peer is told the packet threshold of loss detection, which grows up to 32 when a packet declared lost on this path was only late. While the peer may keep reordering to itself, the time threshold (RFC 9002 §6.1.2) includes its `max_ack_delay`, because it reports a late packet no sooner. |
 | IMMEDIATE_ACK | In probes after a timeout, in MTU probes, in a client's first packet after it moved, and when the application asks. |
 | After a quiet time | If no acknowledgment was sent for a smoothed round-trip time, the next packet is acknowledged at once. |
 | Many gaps | 32 new ranges are acknowledged at once, so that hardly any is forgotten before it was reported. This holds without the extension too. |

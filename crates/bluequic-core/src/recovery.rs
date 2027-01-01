@@ -186,10 +186,6 @@ pub(crate) struct Outcome {
     pub(crate) lost: Vec<SentFrame>,
     /// Whether the frame acknowledged a packet for the first time.
     pub(crate) is_new: bool,
-    /// By how many packet numbers one came late, at most, that had been sent on
-    /// this path and declared lost.
-    #[cfg(feature = "ack-frequency")]
-    pub(crate) late_by: Option<u64>,
     /// The sizes of MTU probes that arrived and that were lost.
     pub(crate) acked_probe: Option<u16>,
     pub(crate) lost_probe: Option<u16>,
@@ -216,6 +212,11 @@ pub(crate) struct TimerContext {
     /// needs a timer as if it were in flight.
     pub(crate) stalled: [bool; 3],
     pub(crate) max_ack_delay: Duration,
+    /// How much longer the peer may take to report a 1-RTT packet that came
+    /// late, because it was asked to put up with reordering.
+    pub(crate) reordering_delay: Duration,
+    /// How far late packets may raise the packet threshold.
+    pub(crate) max_packet_threshold: u64,
 }
 
 #[derive(Debug, Default)]
@@ -350,10 +351,13 @@ impl Recovery {
                 let Some(LostPacket { packet, event, .. }) = sent.lost.remove(&number) else {
                     continue;
                 };
-                #[cfg(feature = "ack-frequency")]
                 if packet.path == path.generation {
-                    let late_by = ack.largest.saturating_sub(number);
-                    outcome.late_by = outcome.late_by.max(Some(late_by));
+                    // The path reorders this much. A number that was left out
+                    // did not overtake anything.
+                    let skipped = (sent.skipped).is_some_and(|s| number < s && s < ack.largest);
+                    let late_by = ack.largest.saturating_sub(number) - u64::from(skipped);
+                    let threshold = (late_by + 1).min(context.max_packet_threshold);
+                    path.packet_threshold = path.packet_threshold.max(threshold);
                 }
                 if let Some(event) = event
                     && packet.path == path.generation
@@ -382,7 +386,7 @@ impl Recovery {
                 path.congestion.on_marks(now, time, marks, &path.rtt);
             }
         }
-        self.detect_lost(space, now, path, context.max_ack_delay, &mut outcome);
+        self.detect_lost(space, now, path, context, &mut outcome);
         // The window grows only after it is known whether there is congestion.
         path.congestion.finish_ack(now, &path.rtt, has_sample);
         if context.unblock.is_none() {
@@ -398,7 +402,7 @@ impl Recovery {
         space: Space,
         now: Instant,
         path: &mut PathState,
-        max_ack_delay: Duration,
+        context: &TimerContext,
         outcome: &mut Outcome,
     ) {
         let sent = &mut self.spaces[space as usize];
@@ -407,11 +411,8 @@ impl Recovery {
             return;
         };
         let mut delay = path.rtt.loss_delay();
-        if path.packet_threshold > PACKET_THRESHOLD {
-            // The peer was asked to put up with this much reordering, so it
-            // reports a packet that came late with its next delayed
-            // acknowledgment.
-            delay = delay.saturating_add(max_ack_delay);
+        if space == Space::Data {
+            delay = delay.saturating_add(context.reordering_delay);
         }
         let mut numbers = Vec::new();
         for (number, packet) in sent.packets.range(..=largest) {
@@ -433,7 +434,7 @@ impl Recovery {
         let duration = path
             .rtt
             .pto_base()
-            .saturating_add(max_ack_delay)
+            .saturating_add(context.max_ack_delay)
             .saturating_mul(PERSISTENT_CONGESTION_THRESHOLD);
         let (mut signs, mut packets) = (Vec::new(), Vec::new());
         for number in numbers {
@@ -562,7 +563,7 @@ impl Recovery {
         if let Some((time, space)) = self.loss_time() {
             let mut outcome = Outcome::default();
             if time <= now {
-                self.detect_lost(space, now, path, context.max_ack_delay, &mut outcome);
+                self.detect_lost(space, now, path, context, &mut outcome);
             }
             return alloc::vec![(space, outcome)];
         }

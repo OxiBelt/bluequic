@@ -432,8 +432,6 @@ impl Connection {
             let (largest, generation) = (ack.largest, packet.key_generation);
             self.protection.on_ack_received(largest, generation, now)?;
         }
-        #[cfg(feature = "ack-frequency")]
-        self.adapt_packet_threshold(&outcome);
         self.on_outcome(now, space, &outcome);
         Ok(())
     }

@@ -9,7 +9,7 @@ use super::Connection;
 use crate::ack_frequency::{AckFrequencyConfig, AckRequest, Conditions, min_ack_delay};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{AckFrequency, Frame, SentFrame, ty};
-use crate::recovery::{Outcome, PACKET_THRESHOLD, Space};
+use crate::recovery::{PACKET_THRESHOLD, Space};
 use crate::time::Instant;
 
 /// How much reordering loss detection may get used to. Beyond that, the time
@@ -26,7 +26,9 @@ impl Connection {
         if self.config.ack_frequency != config {
             if config.is_none() {
                 // The peer reports reordering at once again.
-                self.path.state.packet_threshold = PACKET_THRESHOLD;
+                for path in core::iter::once(&mut self.path).chain(&mut self.other) {
+                    path.state.packet_threshold = PACKET_THRESHOLD;
+                }
             }
             Arc::make_mut(&mut self.config).ack_frequency = config;
             self.ack_frequency.set_outdated();
@@ -77,13 +79,22 @@ impl Connection {
     /// Lets loss detection get used to the reordering on the path (§9), if the
     /// peer hears of it. Otherwise it would report reordering that does not
     /// matter, and packets would be sent again for nothing.
-    pub(super) fn adapt_packet_threshold(&mut self, outcome: &Outcome) {
-        if let Some(late_by) = outcome.late_by
-            && self.can_ask_for_acks()
-            && self.config.ack_frequency.is_some()
-        {
-            let threshold = &mut self.path.state.packet_threshold;
-            *threshold = (*threshold).max((late_by + 1).min(MAX_PACKET_THRESHOLD));
+    pub(super) fn max_packet_threshold(&self) -> u64 {
+        if self.can_ask_for_acks() && self.config.ack_frequency.is_some() {
+            MAX_PACKET_THRESHOLD
+        } else {
+            PACKET_THRESHOLD
+        }
+    }
+
+    /// How much longer the peer may take to report a packet that came late. If
+    /// it puts up with any reordering, that is until its next delayed
+    /// acknowledgment.
+    pub(super) fn reordering_delay(&self) -> Duration {
+        if self.ack_frequency.may_hide_reordering() {
+            self.peer_max_ack_delay()
+        } else {
+            Duration::ZERO
         }
     }
 

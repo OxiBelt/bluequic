@@ -226,6 +226,32 @@ fn loss_detection_gets_used_to_reordering() {
     assert!(fast * 2 < slow, "{results:?}");
 }
 
+/// A peer that was asked to put up with reordering reports a late packet only
+/// with its next delayed acknowledgment, also before it is known that the path
+/// reorders.
+#[test]
+fn a_late_report_is_no_loss() {
+    for client in [client_config(), asking(10, None)] {
+        let mut network = Network::connected(server_config(), client);
+        let mut rng = Rng::new(5);
+        for _ in 0..200 {
+            // Two packets, which often change places.
+            let now = network.now;
+            let id = network.client.conn().open(Dir::Uni).unwrap();
+            network.client.send(id, pattern(2500));
+            let mut fate = |packet: &mut network::Packet| {
+                if packet.to == address(SERVER) {
+                    packet.arrives += Duration::from_micros(rng.below(3000));
+                }
+                true
+            };
+            network.run_until(now + ms(60), &mut fate, &mut |_| false);
+        }
+        let client = network.client.conn();
+        assert_eq!(client.path_stats().lost_packets, 0);
+    }
+}
+
 #[test]
 fn data_arrives_over_a_bad_network_with_rare_acknowledgments() {
     for seed in 200..240 {

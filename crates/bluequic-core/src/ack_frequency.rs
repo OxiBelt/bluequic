@@ -119,6 +119,14 @@ impl AckRequest {
     }
 }
 
+/// What loss detection must know of a request.
+#[derive(Clone, Copy, Debug)]
+struct Effect {
+    max_ack_delay: Duration,
+    /// Whether the peer does not report all reordering at once.
+    hides_reordering: bool,
+}
+
 /// The state of the extension in a connection, for both directions.
 #[derive(Debug, Default)]
 pub(crate) struct AckFrequencyState {
@@ -134,12 +142,13 @@ pub(crate) struct AckFrequencyState {
     is_outdated: bool,
     /// The path of the last packets, to notice when it changes.
     pub(crate) generation: u64,
-    /// The delays in requests that the peer may or may not have. Those of lost
-    /// packets stay until a later one is acknowledged, because the peer may
-    /// have got them. Beyond [`MAX_IN_FLIGHT`], the oldest are merged.
-    in_flight: Vec<(u64, Duration)>,
-    /// The peer's `max_ack_delay` if it was changed.
-    granted: Option<Duration>,
+    /// The numbers and effects of requests that the peer may or may not have.
+    /// Those of lost packets stay until a later one is acknowledged, because
+    /// the peer may have got them. Beyond [`MAX_IN_FLIGHT`], the oldest are
+    /// merged.
+    in_flight: Vec<(u64, Effect)>,
+    /// What the last request did that the peer is known to have.
+    granted: Option<Effect>,
     /// Whether to send an IMMEDIATE_ACK frame.
     pub(crate) wants_immediate: bool,
 }
@@ -208,12 +217,17 @@ impl AckFrequencyState {
     }
 
     pub(crate) fn on_sent(&mut self, now: Instant, wanted: AckRequest) {
-        self.in_flight
-            .push((self.next_sequence, wanted.max_ack_delay));
+        let effect = Effect {
+            max_ack_delay: wanted.max_ack_delay,
+            hides_reordering: wanted.reordering != 1,
+        };
+        self.in_flight.push((self.next_sequence, effect));
         if self.in_flight.len() > MAX_IN_FLIGHT {
-            // The longer delay is the safe one, whichever the peer has.
+            // The longer wait is the safe one, whichever the peer has.
             let (_, oldest) = self.in_flight.remove(0);
-            self.in_flight[0].1 = self.in_flight[0].1.max(oldest);
+            let (_, next) = &mut self.in_flight[0];
+            next.max_ack_delay = next.max_ack_delay.max(oldest.max_ack_delay);
+            next.hides_reordering |= oldest.hides_reordering;
         }
         self.next_sequence += 1;
         self.last = Some((wanted, now));
@@ -241,8 +255,16 @@ impl AckFrequencyState {
     /// The longest time by which the peer delays acknowledgments now (§7), if
     /// it `declared` this in the handshake.
     pub(crate) fn max_ack_delay(&self, declared: Duration) -> Duration {
-        let delays = self.in_flight.iter().map(|(_, delay)| *delay);
-        delays.fold(self.granted.unwrap_or(declared), Duration::max)
+        let granted = self.granted.map_or(declared, |effect| effect.max_ack_delay);
+        let delays = (self.in_flight.iter()).map(|(_, effect)| effect.max_ack_delay);
+        delays.fold(granted, Duration::max)
+    }
+
+    /// Whether the peer may keep reordering to itself until its next delayed
+    /// acknowledgment (§6.2).
+    pub(crate) fn may_hide_reordering(&self) -> bool {
+        let in_flight = self.in_flight.iter().map(|(_, effect)| effect);
+        (self.granted.iter().chain(in_flight)).any(|effect| effect.hides_reordering)
     }
 }
 

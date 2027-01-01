@@ -15,6 +15,8 @@ use crate::config::{EndpointConfig, ServerConfig, TransportConfig};
 use crate::crypto::{ClientCrypto, EncryptionLevel, Keys, PacketProtection, Session};
 use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
 use crate::error::{TransportError, TransportErrorCode};
+#[cfg(not(feature = "ack-frequency"))]
+use crate::recovery::PACKET_THRESHOLD;
 use crate::recovery::{Fingerprint, ReceivedPackets, Recovery, Space, TimerContext};
 use crate::streams::{
     Assembler, ReadError, SendBuffer, StreamConfig, StreamEvent, Streams, WriteError,
@@ -710,6 +712,13 @@ impl Connection {
         } else {
             Space::Initial
         };
+        // Without a request, the peer reports at once what arrives out of
+        // order.
+        #[cfg(not(feature = "ack-frequency"))]
+        let (reordering_delay, max_packet_threshold) = (Duration::ZERO, PACKET_THRESHOLD);
+        #[cfg(feature = "ack-frequency")]
+        let (reordering_delay, max_packet_threshold) =
+            (self.reordering_delay(), self.max_packet_threshold());
         TimerContext {
             handshake_confirmed: self.is_confirmed,
             is_blocked: self.is_blocked(),
@@ -720,6 +729,8 @@ impl Connection {
                 false,
             ],
             max_ack_delay: self.peer_max_ack_delay(),
+            reordering_delay,
+            max_packet_threshold,
         }
     }
 }

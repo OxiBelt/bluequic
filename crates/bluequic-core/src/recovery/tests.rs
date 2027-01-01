@@ -14,6 +14,8 @@ const CONFIRMED: TimerContext = TimerContext {
     unblock: None,
     stalled: [false; 3],
     max_ack_delay: Duration::from_millis(25),
+    reordering_delay: Duration::ZERO,
+    max_packet_threshold: 32,
 };
 
 fn at(ms: u64) -> Instant {
@@ -146,20 +148,59 @@ fn a_late_acknowledgment_still_counts_for_the_frames() {
 #[cfg(feature = "ack-frequency")]
 #[test]
 fn late_packets_count_for_their_path_only() {
-    for (moves, late_by) in [(false, Some(4)), (true, None)] {
-        let mut f = Fixture::new(CONFIRMED);
+    for (moves, max, threshold) in [(false, 32, 5), (true, 32, 3), (false, 4, 4), (false, 3, 3)] {
+        let mut f = Fixture::new(TimerContext {
+            max_packet_threshold: max,
+            ..CONFIRMED
+        });
         for _ in 0..5 {
             f.send(Space::Data, 0);
         }
         let outcome = f.ack(Space::Data, &[4..=4], 50).unwrap();
-        assert_eq!(
-            (numbers(&outcome.lost), outcome.late_by),
-            (vec![0, 1], None)
-        );
+        assert_eq!(numbers(&outcome.lost), [0, 1]);
+        assert_eq!(f.path.packet_threshold, 3);
         f.path.generation += u64::from(moves);
         let outcome = f.ack(Space::Data, &[4..=4, 0..=1], 51).unwrap();
         assert_eq!(numbers(&outcome.acked), [0, 1]);
-        assert_eq!(outcome.late_by, late_by);
+        assert_eq!(f.path.packet_threshold, threshold);
+    }
+}
+
+/// The acknowledgment that shows how much a path reorders does not itself go by
+/// the old threshold, and a number that was left out does not count.
+#[test]
+fn a_late_packet_raises_the_threshold_at_once() {
+    let mut f = Fixture::new(CONFIRMED);
+    for _ in 0..4 {
+        f.send(Space::Data, 0);
+    }
+    f.recovery.skip_number(Space::Data);
+    for _ in 0..2 {
+        f.send(Space::Data, 0);
+    }
+    let outcome = f.ack(Space::Data, &[5..=5], 50).unwrap();
+    assert_eq!(numbers(&outcome.lost), [0, 1]);
+    // By the old threshold, packet 2 would be lost now.
+    let outcome = f.ack(Space::Data, &[5..=6, 0..=0], 51).unwrap();
+    assert!(outcome.lost.is_empty(), "{:?}", outcome.lost);
+    assert_eq!(f.path.packet_threshold, 6);
+}
+
+/// A peer that keeps reordering to itself reports late packets later, but only
+/// 1-RTT packets.
+#[test]
+fn the_time_threshold_waits_for_a_delayed_report() {
+    for (space, time) in [(Space::Data, 112 + 25), (Space::Handshake, 112)] {
+        let mut f = Fixture::new(TimerContext {
+            reordering_delay: Duration::from_millis(25),
+            ..CONFIRMED
+        });
+        f.send(space, 0);
+        f.send(space, 0);
+        assert!(f.ack(space, &[1..=1], 100).unwrap().lost.is_empty());
+        let due = f.timeout().unwrap();
+        assert!(at(time) <= due && due < at(time + 1), "{due:?}");
+        assert_eq!(numbers(&f.fire(time + 1).lost), [0]);
     }
 }
 
