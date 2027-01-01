@@ -118,6 +118,34 @@ fn a_client_starts_again_in_another_version() {
     }
 }
 
+/// The keys of each exchange belong to the version that the server chose.
+#[cfg(feature = "extended-key-update")]
+#[test]
+fn a_connection_exchanges_keys_in_every_version() {
+    let (client, server) = extended_configs(&native::default_provider(), true, true);
+    let cases = [
+        (&[V2][..], &[V2][..], V2),
+        (&[V2, V1], &[V1, V2], V2),
+        (&[V1, V2], &[V2, V1], V1),
+        (&[V2], &[V1, V2], V2),
+    ];
+    for (of_server, of_client, expected) in cases {
+        let mut pair = Pair::with(Arc::new(server.clone()), |config| {
+            config.versions = ServerVersions::new(of_server);
+            let transport = Arc::make_mut(&mut config.transport);
+            transport.extended_key_update_spacing = Duration::ZERO;
+        });
+        let outcome = connect(&mut pair, &client, of_client);
+        assert_eq!(outcome.version, expected, "{of_server:?} {of_client:?}");
+        pair.run(Duration::from_millis(300));
+        for host in [&mut pair.client, &mut pair.server] {
+            let connection = &mut host.connection.as_mut().unwrap().1;
+            assert!(connection.uses_extended_key_update());
+            assert_eq!(connection.key_generation(), 3);
+        }
+    }
+}
+
 /// The version changes before the HelloRetryRequest and stays.
 #[test]
 fn the_version_changes_with_a_hello_retry_request() {
