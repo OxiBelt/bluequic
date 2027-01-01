@@ -241,6 +241,18 @@ fn packet_numbers_are_compared_within_a_path() {
         Err(PhaseError::KeyUpdate(OLD_KEYS))
     );
 
+    // Nor after another update, while the keys of the first one are kept.
+    let (mut a, mut b) = pair();
+    let late = seal_on(&mut a, 2, 5);
+    a.update();
+    open(&mut b, &seal(&mut a, 0), at(0)).unwrap();
+    seal(&mut b, 0);
+    a.update();
+    assert!(b.previous.is_some());
+    assert_eq!(open_on(&mut b, 2, &seal_on(&mut a, 2, 6), at(1)), Ok(2));
+    let forged = open_on(&mut b, 3, &late, at(1));
+    assert_eq!(forged, Err(PhaseError::Authentication));
+
     // The peer acknowledges packet 0 of path 2, not that of path 0.
     let (mut a, _) = pair();
     seal(&mut a, 0);

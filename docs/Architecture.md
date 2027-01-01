@@ -243,8 +243,9 @@ task of its own.
   `Transmit`, which may describe several datagrams of equal size for
   segmentation offload. With `poll_transmit_with`, the I/O layer says for each
   socket how much it takes, so a busy one does not hold up the others.
-- **Path state.** `path_stats` describes the path in use: round-trip time,
-  congestion window, pacing rate, datagram size and losses.
+- **Path state.** `path_stats` describes the path in use, or the one with the
+  lowest ID of several: round-trip time, congestion window, pacing rate,
+  datagram size and losses.
 - **Events.** `poll` returns what the application should know. Stream reads and
   writes return at once and report that they would block.
 

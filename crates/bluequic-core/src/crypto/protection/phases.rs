@@ -285,20 +285,30 @@ impl KeyPhases {
     ) -> Result<(usize, u64), PhaseError> {
         // RFC 9001 §6.5: the bit alone does not tell the previous generation
         // from the next one; packet numbers do. On a path without packets of
-        // the current generation it is the previous one, which goes before the
-        // peer may update again (RFC 10069 §2.5).
+        // the current generation it is most likely the previous one, which goes
+        // before the peer should update again (RFC 10069 §2.5).
         let lowest = self.receiving.lowest(path);
         let older = lowest.is_none_or(|lowest| pn < lowest);
-        let (choice, key) = match (&self.previous, self.upcoming.keys()) {
+        let (mut choice, key) = match (&self.previous, self.upcoming.keys()) {
             _ if phase == self.key_phase() => (Choice::Current, &self.receiving.key),
             (Some(previous), _) if older => (Choice::Previous, &previous.key),
             (_, Some(next)) => (Choice::Next, &next.remote),
             // The peer may have changed the bit alone.
             (_, None) => (Choice::Next, &self.receiving.key),
         };
-        let len = key
-            .open_in_place_on_path(path, pn, header, payload)
-            .map_err(|_| PhaseError::Authentication)?;
+        // A peer that does not wait as long may have updated again already.
+        let other = self.upcoming.keys().filter(|_| lowest.is_none());
+        let other = other.filter(|_| matches!(choice, Choice::Previous));
+        let other = other.map(|next| (&next.remote, payload.to_vec()));
+        let mut result = key.open_in_place_on_path(path, pn, header, payload);
+        if result.is_err()
+            && let Some((key, copy)) = other
+        {
+            payload.copy_from_slice(&copy);
+            choice = Choice::Next;
+            result = key.open_in_place_on_path(path, pn, header, payload);
+        }
+        let len = result.map_err(|_| PhaseError::Authentication)?;
         let expiry = now + pto.saturating_mul(3);
 
         match choice {
