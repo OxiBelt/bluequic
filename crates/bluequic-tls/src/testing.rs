@@ -172,7 +172,7 @@ impl Peer {
             };
             self.level = match change {
                 KeyChange::Handshake(_) => EncryptionLevel::Handshake,
-                KeyChange::OneRtt { .. } => EncryptionLevel::OneRtt,
+                _ => EncryptionLevel::OneRtt,
             };
             self.log.push(format!("{:?} keys", self.level));
             changes.push(change);

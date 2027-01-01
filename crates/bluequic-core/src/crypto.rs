@@ -45,6 +45,35 @@
 //! keeps the transport parameters it sent with the ticket, and accepts only if
 //! [`TransportParameters::permits_zero_rtt_under`] holds for them.
 //!
+//! # Extended Key Update
+//!
+//! With the feature `extended-key-update`, a session may negotiate the
+//! Extended Key Update of draft-ietf-tls-extended-key-update-14, which
+//! draft-ietf-quic-extended-key-update-03 applies to QUIC. It tells the
+//! transport by returning `KeyChange::ExtendedOneRtt` in place of
+//! [`KeyChange::OneRtt`]. From then on, keys change only through an exchange
+//! of TLS messages:
+//!
+//! 1. The transport calls `start_extended_key_update` and sends the request
+//!    that [`Session::write_handshake`] returns, in 1-RTT packets.
+//! 2. The peer's session answers in [`Session::read_handshake`]. Its next
+//!    [`Session::write_handshake`] returns the response together with
+//!    `KeyChange::Extended`, for the keys of the next generation.
+//! 3. The session that asked reads the response, and its next
+//!    [`Session::write_handshake`] returns `KeyChange::Extended` too.
+//! 4. Each transport calls `confirm_extended_key_update` once it opened a
+//!    packet that the peer protected with the new keys, before it passes on
+//!    CRYPTO data from that packet. This completes the exchange.
+//!
+//! The session does what the drafts assign to TLS: it negotiates, resolves
+//! requests that cross, refuses messages out of turn and derives the secrets.
+//! A request before the last exchange was confirmed is out of turn, so a peer
+//! cannot have the session compute many exchanges at once. A side that enables
+//! Extended Key Update neither issues nor uses tickets for resumption, whether
+//! or not the peer supports it. The transport decides when an exchange may
+//! start, changes the keys, and refuses a peer that changes them without an
+//! exchange.
+//!
 //! [`TransportParameters::permits_zero_rtt_under`]: crate::TransportParameters::permits_zero_rtt_under
 
 use alloc::borrow::Cow;
@@ -231,6 +260,61 @@ pub trait Session: Any + Send {
         label: &[u8],
         context: Option<&[u8]>,
     ) -> Result<(), CryptoError>;
+
+    /// Starts an exchange for new keys: [`Self::write_handshake`] then returns
+    /// the request.
+    ///
+    /// The transport calls this only once the handshake is confirmed, and not
+    /// while an exchange it started goes on. If a request of the peer crosses
+    /// this one, the session decides which of them counts. It fails with
+    /// [`CryptoError::NotReady`] if TLS does not permit an exchange now. A
+    /// session that returns `KeyChange::ExtendedOneRtt` implements this and
+    /// the methods below.
+    #[cfg(feature = "extended-key-update")]
+    fn start_extended_key_update(&mut self) -> Result<(), CryptoError> {
+        Err(CryptoError::NotReady)
+    }
+
+    /// Tells the session that the peer uses the keys of this generation: the
+    /// transport opened the first packet protected with them. The exchange
+    /// that brought them is complete, and the peer may ask for another one. An
+    /// error closes the connection.
+    #[cfg(feature = "extended-key-update")]
+    fn confirm_extended_key_update(&mut self, generation: u64) -> Result<(), TransportError> {
+        let _ = generation;
+        Ok(())
+    }
+
+    /// Fills `out` with keying material from the exporter secret of one key
+    /// generation (draft-ietf-tls-extended-key-update-14 §11).
+    ///
+    /// Generation 0 is that of the handshake. Its secret is not the one of
+    /// [`Self::export_keying_material`]. A session keeps the secret of the
+    /// generation that this side sends with and, until
+    /// [`Self::discard_exporter`], of the one before it. On the side that
+    /// answers, it may have the one of the next generation already, in place of
+    /// the one before. It fails with [`CryptoError::NotReady`] for any other.
+    #[cfg(feature = "extended-key-update")]
+    fn export_generation_keying_material(
+        &self,
+        generation: u64,
+        out: &mut [u8],
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<(), CryptoError> {
+        let _ = (generation, out, label, context);
+        Err(CryptoError::NotReady)
+    }
+
+    /// Drops the exporter secret of `generation`, which is one before the
+    /// generation that this side sends with. The next exchange drops it too.
+    ///
+    /// Use [`Connection::discard_exporter`](crate::Connection::discard_exporter),
+    /// which checks the generation.
+    #[cfg(feature = "extended-key-update")]
+    fn discard_exporter(&mut self, generation: u64) {
+        let _ = generation;
+    }
 }
 
 /// A cryptographically secure random source.

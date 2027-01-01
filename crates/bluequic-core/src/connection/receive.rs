@@ -201,6 +201,11 @@ impl Connection {
         }
 
         self.on_keys_discarded(now);
+        #[cfg(feature = "extended-key-update")]
+        {
+            self.confirm_key_generation()?;
+            self.note_key_generation(now);
+        }
         if let Some(src_id) = src_id
             && self.peer_src_id.is_none()
         {

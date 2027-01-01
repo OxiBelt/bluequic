@@ -6,6 +6,8 @@ use super::*;
 use crate::cid::ConnectionId;
 use crate::crypto::{ClientCrypto, InitialCrypto, KeyUpdate, ServerCrypto, Session};
 use crate::testing::TestCrypto;
+#[cfg(feature = "extended-key-update")]
+use crate::testing::test_keys;
 use crate::types::Version;
 
 const PTO: Duration = Duration::from_millis(100);
@@ -47,7 +49,7 @@ fn key_changes() -> [Vec<KeyChange>; 2] {
                 let Some(change) = change.unwrap() else { break };
                 levels[from] = match change {
                     KeyChange::Handshake(_) => Handshake,
-                    KeyChange::OneRtt { .. } => OneRtt,
+                    _ => OneRtt,
                 };
                 changes[from].push(change);
             }
@@ -77,10 +79,10 @@ fn pair() -> Pair {
     let [client, server] = key_changes();
     client
         .into_iter()
-        .for_each(|change| pair.client.install_keys(change));
+        .for_each(|change| pair.client.install_keys(change).unwrap());
     server
         .into_iter()
-        .for_each(|change| pair.server.install_keys(change));
+        .for_each(|change| pair.server.install_keys(change).unwrap());
     pair
 }
 
@@ -311,7 +313,7 @@ fn zero_rtt_is_one_way_and_ends_with_one_rtt() {
     let [for_client, for_server] = key_changes();
     for_server
         .into_iter()
-        .for_each(|change| server.install_keys(change));
+        .for_each(|change| server.install_keys(change).unwrap());
     // The ClientHello is processed: without keys, 0-RTT was refused.
     assert_eq!(open(&mut server, &early), Err(OpenError::KeysUnavailable));
     server.install_zero_rtt_keys(receive);
@@ -320,7 +322,7 @@ fn zero_rtt_is_one_way_and_ends_with_one_rtt() {
 
     for_client
         .into_iter()
-        .for_each(|change| client.install_keys(change));
+        .for_each(|change| client.install_keys(change).unwrap());
     assert!(!client.can_seal(ZeroRtt));
     assert_eq!(client.next_discarded(), Some(ZeroRtt));
     client.install_zero_rtt_keys(zero_rtt().0);
@@ -447,7 +449,7 @@ fn a_packet_number_is_sealed_once_per_space() {
     let [changes, _] = key_changes();
     changes
         .into_iter()
-        .for_each(|change| client.install_keys(change));
+        .for_each(|change| client.install_keys(change).unwrap());
     for level in [Initial, OneRtt] {
         for number in [4, 5] {
             assert_eq!(
@@ -458,6 +460,25 @@ fn a_packet_number_is_sealed_once_per_space() {
         seal(&mut client, level, 6).unwrap();
     }
     seal(&mut client, Handshake, 0).unwrap();
+}
+
+#[cfg(feature = "extended-key-update")]
+#[test]
+fn extended_key_update_needs_the_one_rtt_keys() {
+    let mut client = PacketProtection::new(Side::Client, initial(Side::Client));
+    let exchanged = || KeyChange::Extended {
+        keys: test_keys([1; TAG_LEN], Side::Client),
+        initiated: true,
+    };
+    let error = client.install_keys(exchanged()).unwrap_err();
+    assert_eq!(error.code, TransportErrorCode::INTERNAL_ERROR);
+    assert!(!client.uses_extended_key_update());
+    assert!(!pair().client.uses_extended_key_update());
+    let keys = KeyChange::ExtendedOneRtt(initial(Side::Client));
+    client.install_keys(keys).unwrap();
+    assert!(client.uses_extended_key_update());
+    client.install_keys(exchanged()).unwrap();
+    assert_eq!(client.key_generation(), 1);
 }
 
 #[test]

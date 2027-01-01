@@ -12,9 +12,11 @@ use crate::error::{TransportError, TransportErrorCode};
 use crate::time::Instant;
 use crate::types::Side;
 
+#[cfg(feature = "extended-key-update")]
+mod extended;
 mod phases;
 
-use phases::{KeyPhases, PhaseError};
+use phases::{KeyPhases, PhaseError, Upcoming};
 
 /// The length of the longest encoded packet number, which the position of the
 /// header protection sample assumes (RFC 9001 §5.4.2).
@@ -292,22 +294,36 @@ impl PacketProtection {
 
     /// Installs keys the TLS session provided. A client's 0-RTT keys go when
     /// the 1-RTT keys come (RFC 9001 §4.9.3).
-    pub fn install_keys(&mut self, change: KeyChange) {
+    ///
+    /// An error closes the connection: the session broke the rules of Extended
+    /// Key Update.
+    pub fn install_keys(&mut self, change: KeyChange) -> Result<(), TransportError> {
         match change {
             KeyChange::Handshake(keys) => {
                 self.past_initial = true;
                 self.handshake = Some(LevelKeys::new(keys));
             }
             KeyChange::OneRtt { keys, next } => {
-                self.one_rtt = Some(OneRttKeys {
-                    local_header: keys.local.header,
-                    remote_header: keys.remote.header,
-                    phases: KeyPhases::new(keys.local.packet, keys.remote.packet, next),
-                });
-                if self.side.is_client() {
-                    self.discard(EncryptionLevel::ZeroRtt);
-                }
+                self.install_one_rtt_keys(keys, Upcoming::derived(next));
             }
+            #[cfg(feature = "extended-key-update")]
+            KeyChange::ExtendedOneRtt(keys) => {
+                self.install_one_rtt_keys(keys, Upcoming::Exchanged(None))
+            }
+            #[cfg(feature = "extended-key-update")]
+            KeyChange::Extended { keys, initiated } => self.on_exchange(keys, initiated)?,
+        }
+        Ok(())
+    }
+
+    fn install_one_rtt_keys(&mut self, keys: Keys, upcoming: Upcoming) {
+        self.one_rtt = Some(OneRttKeys {
+            local_header: keys.local.header,
+            remote_header: keys.remote.header,
+            phases: KeyPhases::new(keys.local.packet, keys.remote.packet, upcoming),
+        });
+        if self.side.is_client() {
+            self.discard(EncryptionLevel::ZeroRtt);
         }
     }
 
@@ -382,7 +398,7 @@ impl PacketProtection {
     /// used again.
     ///
     /// A 1-RTT packet may start a key update on its own when the keys near
-    /// their usage limit. A client's first Handshake packet discards the
+    /// their usage limit, except where Extended Key Update is in use. A client's first Handshake packet discards the
     /// Initial keys (RFC 9001 §4.9.1).
     pub fn seal(
         &mut self,
@@ -639,7 +655,7 @@ impl PacketProtection {
     ///
     /// It does not before the handshake is confirmed, nor before three probe
     /// timeouts have passed since the peer acknowledged the previous update
-    /// (§6.5).
+    /// (§6.5), nor where Extended Key Update is in use.
     pub fn update_keys(&mut self, now: Instant, pto: Duration) -> bool {
         match &mut self.one_rtt {
             Some(keys) if self.confirmed && keys.phases.may_update(now, pto) => {

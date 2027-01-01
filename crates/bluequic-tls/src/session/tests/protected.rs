@@ -75,7 +75,7 @@ impl Endpoint {
     fn pump(&mut self) {
         let (flights, changes) = self.peer.take_output();
         for change in changes {
-            self.protection.install_keys(change);
+            self.protection.install_keys(change).unwrap();
         }
         for (level, data) in flights {
             let packet = self.seal(level, &data);

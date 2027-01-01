@@ -4,33 +4,39 @@ use super::*;
 use crate::crypto::Keys;
 use crate::crypto::protection::tests::one_rtt_keys;
 
-const PTO: Duration = Duration::from_millis(100);
+pub(super) const PTO: Duration = Duration::from_millis(100);
 
-fn at(ms: u64) -> Instant {
+pub(super) fn at(ms: u64) -> Instant {
     Instant::from_origin(Duration::from_millis(ms))
 }
 
 /// Both ends of a connection.
-fn pair() -> (KeyPhases, KeyPhases) {
-    let [client, server] = one_rtt_keys()
-        .map(|(Keys { local, remote }, next)| KeyPhases::new(local.packet, remote.packet, next));
+pub(super) fn pair() -> (KeyPhases, KeyPhases) {
+    let [client, server] = one_rtt_keys().map(|(Keys { local, remote }, next)| {
+        KeyPhases::new(local.packet, remote.packet, Upcoming::derived(next))
+    });
     (client, server)
 }
 
 /// A sealed packet: its number, Key Phase bit and protected payload.
-type Packet = (u64, bool, Vec<u8>);
+pub(super) type Packet = (u64, bool, Vec<u8>);
 
-fn seal(from: &mut KeyPhases, pn: u64) -> Packet {
+/// The bit is part of the header, which is authenticated.
+fn header(phase: bool) -> &'static [u8] {
+    if phase { b"header 1" } else { b"header 0" }
+}
+
+pub(super) fn seal(from: &mut KeyPhases, pn: u64) -> Packet {
     let mut payload = b"ping".to_vec();
     let phase = from.key_phase();
-    let tag = from.seal(pn, b"header", &mut payload).unwrap();
+    let tag = from.seal(pn, header(phase), &mut payload).unwrap();
     payload.extend_from_slice(&tag);
     (pn, phase, payload)
 }
 
-fn open(to: &mut KeyPhases, packet: &Packet, now: Instant) -> Result<u64, PhaseError> {
+pub(super) fn open(to: &mut KeyPhases, packet: &Packet, now: Instant) -> Result<u64, PhaseError> {
     let (pn, phase, mut payload) = packet.clone();
-    let (len, generation) = to.open(pn, phase, b"header", &mut payload, (now, PTO))?;
+    let (len, generation) = to.open(pn, phase, header(phase), &mut payload, (now, PTO))?;
     assert_eq!(&payload[..len], b"ping");
     Ok(generation)
 }

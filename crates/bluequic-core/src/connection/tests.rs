@@ -13,6 +13,8 @@ use crate::testing::TestCrypto;
 
 mod accepting;
 mod closing;
+#[cfg(feature = "extended-key-update")]
+mod extended;
 mod handshake;
 mod hostile;
 mod loss;

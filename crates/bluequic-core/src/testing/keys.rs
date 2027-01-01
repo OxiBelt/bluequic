@@ -90,6 +90,13 @@ fn packet_key(secret: &Secret, side: Side) -> Box<dyn PacketKey> {
     Box::new(Key(checksum(&[b"packet", secret, sender(side)])))
 }
 
+pub(super) fn packet_keys(secret: &Secret, side: Side) -> PacketKeys {
+    PacketKeys {
+        local: packet_key(secret, side),
+        remote: packet_key(secret, !side),
+    }
+}
+
 /// The keys of `side` from a secret both sides know.
 pub(super) fn keys(secret: Secret, side: Side) -> Keys {
     Keys {
@@ -107,9 +114,6 @@ pub(super) struct Phases {
 impl KeyUpdate for Phases {
     fn next_keys(&mut self) -> PacketKeys {
         self.secret = checksum(&[b"update", &self.secret]);
-        PacketKeys {
-            local: packet_key(&self.secret, self.side),
-            remote: packet_key(&self.secret, !self.side),
-        }
+        packet_keys(&self.secret, self.side)
     }
 }

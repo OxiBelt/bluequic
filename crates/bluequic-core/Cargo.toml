@@ -14,6 +14,9 @@ std = ["alloc"]
 # The crate always uses `alloc`; the feature exists so that dependents can
 # name it, as in `browntls-core`. It gates nothing.
 alloc = []
+# Extended Key Update (draft-ietf-quic-extended-key-update-03): new key phases
+# from a fresh key exchange, if the TLS session negotiates it.
+extended-key-update = []
 # A cleartext handshake and checksum "protection" for tests of the transport
 # and of the I/O layers without a TLS library. It provides no security, so
 # the facade does not offer it.
