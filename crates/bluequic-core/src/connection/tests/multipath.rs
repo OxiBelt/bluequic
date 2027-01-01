@@ -5,10 +5,12 @@ use core::num::NonZeroU32;
 use super::hostile::{frame, inject};
 use super::*;
 use crate::TransportErrorCode as Code;
-use crate::frame::{Frame, NewConnectionId, PathFrame};
+use crate::cid_state::RemoteIds;
+use crate::frame::{Frame, NewConnectionId, PathFrame, SentFrame};
 
 mod extensions;
 mod mtu;
+mod outages;
 
 /// The address of the client's second and third socket.
 const SECOND: &str = "203.0.113.7:40000";
@@ -531,32 +533,44 @@ fn a_hole_in_the_path_ids_is_no_problem() {
     transfer(&mut network, 1_000_000, ms(1500), &mut |_| true);
 }
 
-/// Someone who sees packets sends copies from elsewhere, before they arrive.
+/// Someone who sees packets sends them from elsewhere, before they arrive.
 #[test]
-fn forged_packets_open_no_path() {
-    let mut network = network(4);
-    let mut copies = Vec::new();
-    assert_eq!(open(&mut network, 1), Ok(FIRST_PATH));
-    network.run_with(ms(5), &mut |packet| {
-        copies.push(packet.data.clone());
-        true
-    });
-    let mut data = copies.pop().unwrap();
-    *data.last_mut().unwrap() ^= 1;
-    let packet = network::Packet {
-        arrives: network.now,
-        from: address(THIRD),
-        to: address(SERVER),
-        ecn: None,
-        data,
-    };
-    network.deliver_packet(packet);
-    assert_eq!(ids(network.server.conn()), [(0, false)]);
-    network.run(ms(100));
-    let remotes: Vec<_> = network.server.conn().paths().map(|p| p.remote).collect();
-    assert_eq!(remotes, [address(CLIENT), address(SECOND)]);
+fn copies_of_packets_take_no_path_away() {
+    for is_forged in [true, false] {
+        let mut network = network(4);
+        let mut copies = Vec::new();
+        assert_eq!(open(&mut network, 1), Ok(FIRST_PATH));
+        network.run_with(ms(5), &mut |packet| {
+            if packet.from == address(SECOND) {
+                copies.push(packet.data.clone());
+            }
+            true
+        });
+        let mut data = copies.pop().unwrap();
+        if is_forged {
+            *data.last_mut().unwrap() ^= 1;
+        }
+        let packet = network::Packet {
+            arrives: network.now,
+            from: address(THIRD),
+            to: address(SERVER),
+            ecn: None,
+            data,
+        };
+        network.deliver_packet(packet);
+        let expected: &[_] = if is_forged {
+            &[(0, false)]
+        } else {
+            &[(0, false), (1, false)]
+        };
+        assert_eq!(ids(network.server.conn()), expected);
+        transfer(&mut network, 1_000_000, ms(3000), &mut |_| true);
+        let remotes: Vec<_> = network.server.conn().paths().map(|p| p.remote).collect();
+        assert_eq!(remotes, [address(CLIENT), address(SECOND)]);
+    }
 }
 
+/// Neither if the client asks for one, nor if it does not know.
 #[test]
 fn a_server_without_migration_accepts_no_paths() {
     let (mut server, client) = configs(4, 4);
@@ -564,6 +578,137 @@ fn a_server_without_migration_accepts_no_paths() {
     let mut network = Network::connected(server, client);
     network.client_sockets = vec![address(SECOND)];
     assert_eq!(open(&mut network, 1), Err(OpenPathError::Forbidden));
+
+    network.client.conn().peer.disable_active_migration = false;
+    assert_eq!(open(&mut network, 1), Ok(FIRST_PATH));
+    network.run(Duration::from_secs(5));
+    assert_eq!(ids(network.server.conn()), [(0, false)]);
+    assert_eq!(network.server.conn().unused_path_ids(), [2, 3, 4]);
+    assert_eq!(ids(network.client.conn()), [(0, false)]);
+}
+
+/// The path that carries data may be unable to acknowledge packets of an
+/// abandoned path when it is time to.
+#[test]
+fn any_path_acknowledges_packets_of_abandoned_ones() {
+    let mut network = two_paths(4);
+    assert_eq!(open(&mut network, 2), Ok(PathId(2)));
+    network.run(ms(100));
+    let now = network.now;
+    let client = network.client.conn();
+    let ping = frame(&Frame::Ping);
+    let write = |path: &mut Connection| path.write_any(now, EncryptionLevel::OneRtt, &ping);
+    let packet = network::Packet {
+        arrives: now,
+        from: address(THIRD),
+        to: address(SERVER),
+        ecn: None,
+        data: client.with_path(2, write).unwrap(),
+    };
+    network.deliver_packet(packet);
+    let abandon = PathFrame::Abandon {
+        path: 2,
+        error_code: Code::NO_ERROR,
+    };
+    let payload = frame(&Frame::Multipath(abandon));
+    inject(&mut network, true, EncryptionLevel::OneRtt, &payload);
+
+    let server = network.server.conn();
+    // Path 0 cannot send, and path 1 is not known to work.
+    server.path.remote_id = u64::MAX;
+    server.with_path(1, |path| path.control.is_open = false);
+    let now = server.closing_ack_deadline().unwrap();
+    server.handle_timeout(now);
+    let mut sockets = 0;
+    while server.poll_transmit(now, &mut Vec::new(), 1).is_some() {
+        sockets += 1;
+    }
+    assert!(sockets > 0);
+    assert_eq!(server.closing_ack_deadline(), None);
+    assert!(server.poll_timeout().unwrap() > now);
+}
+
+/// A peer may abandon a path ID that this endpoint could use but the peer does
+/// not allow. To answer at once would break the peer's rule.
+#[test]
+fn an_answer_about_a_path_waits_until_the_peer_allows_it() {
+    let (server, client) = configs(2, 4);
+    let mut network = Network::connected(server, client);
+    network.client_sockets = vec![address(SECOND)];
+    let frames = |frames: &[PathFrame<'_>]| {
+        let frames = frames
+            .iter()
+            .map(|new| frame(&Frame::Multipath(new.clone())));
+        frames.collect::<Vec<_>>().concat()
+    };
+    let abandon = PathFrame::Abandon {
+        path: 3,
+        error_code: Code::NO_ERROR,
+    };
+    inject(
+        &mut network,
+        true,
+        EncryptionLevel::OneRtt,
+        &frames(&[abandon]),
+    );
+    network.run(Duration::from_secs(1));
+    assert_eq!(network.client.is_lost(), None);
+    assert!(!network.server.conn().has_multipath_frames());
+
+    let allow = PathFrame::MaxPathId(3);
+    inject(
+        &mut network,
+        true,
+        EncryptionLevel::OneRtt,
+        &frames(&[allow]),
+    );
+    assert!(network.server.conn().has_multipath_frames());
+    let now = network.now;
+    let server = network.server.conn();
+    assert!(server.poll_transmit(now, &mut Vec::new(), 1).is_some());
+    assert!(!server.has_multipath_frames());
+}
+
+/// The application may not look at the events for a while.
+#[test]
+fn changes_of_a_status_do_not_pile_up() {
+    let mut network = two_paths(2);
+    let count = network.server.events.len();
+    let mut payload = Vec::new();
+    for sequence in 10..100 {
+        let is_backup = sequence % 2 == 0;
+        for path in [0, 1] {
+            let status = PathFrame::Status {
+                path,
+                sequence,
+                status: if is_backup {
+                    PathStatus::Backup
+                } else {
+                    PathStatus::Available
+                },
+            };
+            payload.extend(frame(&Frame::Multipath(status)));
+        }
+    }
+    let (now, client) = (network.now, network.client.conn());
+    let data = client.write_any(now, EncryptionLevel::OneRtt, &payload);
+    assert!(data.len() < 1500, "{}", data.len());
+    let packet = network::Packet {
+        arrives: now,
+        from: address(CLIENT),
+        to: address(SERVER),
+        ecn: None,
+        data,
+    };
+    network.deliver_packet(packet);
+    assert_eq!(network.server.conn().events.len(), 2);
+    network.run(ms(50));
+    let status = PathStatus::Available;
+    let expected = [0, 1].map(|id| PathEvent::StatusChanged {
+        id: PathId(id),
+        status,
+    });
+    assert_eq!(path_events(&network.server.events[count..]), expected);
 }
 
 #[test]
@@ -600,6 +745,52 @@ fn a_busy_socket_leaves_the_data_to_other_paths() {
         sockets.push(transmit.socket);
     }
     assert!(sockets.len() > 5 && sockets.iter().all(|socket| *socket == SocketId(1)));
+}
+
+/// A path may stop answering before the peer sent a connection ID for it.
+#[test]
+fn a_path_ends_for_want_of_connection_ids() {
+    let mut network = network(4);
+    assert_eq!(open(&mut network, 1), Ok(FIRST_PATH));
+    let mut is_known = |network: &mut Network| ids(network.server.conn()).len() == 2;
+    let end = network.now + ms(100);
+    assert!(network.run_until(end, &mut |_| true, &mut is_known));
+    let forget = |path: &mut Connection| path.remote_ids = RemoteIds::unused(0);
+    network.server.conn().with_path(1, forget).unwrap();
+    let fate = &mut |packet: &mut network::Packet| packet.from != address(SECOND);
+    network.run_with(Duration::from_secs(5), fate);
+    let closed = PathEvent::Closed {
+        id: FIRST_PATH,
+        error_code: Code::NO_CID_AVAILABLE_FOR_PATH,
+    };
+    assert_eq!(path_events(&network.server.events), [closed]);
+}
+
+/// What a silent path had on its way goes to another one, except for tokens.
+#[test]
+fn a_silent_path_repeats_no_token() {
+    let mut network = two_paths(4);
+    let tokens = |network: &mut Network| {
+        let server = network.server.conn();
+        let count = |path: &mut Connection| {
+            let is_token = |frame: &&SentFrame| matches!(frame, SentFrame::NewToken);
+            path.recovery.frames_from(0).filter(is_token).count()
+        };
+        [0, 1].map(|id| server.with_path(id, count).unwrap())
+    };
+    let server = network.server.conn();
+    server.tokens_pending = 1;
+    let id = server.open(Dir::Uni).unwrap();
+    network.server.send(id, pattern(100));
+    network.run_with(ms(1), &mut |packet| packet.to == address(SERVER));
+    assert_eq!(tokens(&mut network), [1, 0]);
+    let path_0_is_silent = &mut |packet: &mut network::Packet| packet.to != address(CLIENT);
+    let count = network.client.events.len();
+    network.run_with(ms(300), path_0_is_silent);
+    assert_eq!(network.client.received[&id], (pattern(100), true));
+    assert_eq!(network.server.conn().tokens_pending, 0);
+    let new = &network.client.events[count..];
+    assert!(!new.iter().any(|event| matches!(event, Event::NewToken(_))));
 }
 
 /// Loss, reordering, key updates, new connection IDs, and paths that come and

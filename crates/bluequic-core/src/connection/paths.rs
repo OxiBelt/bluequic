@@ -62,7 +62,8 @@ pub enum PathEvent {
         /// Why, from the side that abandoned it first.
         error_code: TransportErrorCode,
     },
-    /// The peer changed its preference for a path.
+    /// The peer changed its preference for a path. Of several changes that the
+    /// application did not see yet, only the last is reported.
     StatusChanged {
         /// The path.
         id: PathId,
@@ -264,6 +265,9 @@ impl Connection {
         error_code: TransportErrorCode,
     ) -> Result<(), PathError> {
         self.check_open(id)?;
+        if !self.is_multipath() {
+            return Err(PathError::NotNegotiated);
+        }
         if !self.can_do_without(id.0) {
             return Err(PathError::Last);
         }
@@ -326,6 +330,7 @@ impl Connection {
             return false;
         }
         let has_moved = self.with_path(id.0, |path| path.change_local_address(now, socket));
+        self.hand_over();
         self.update_reset_tokens();
         has_moved.unwrap_or(false)
     }

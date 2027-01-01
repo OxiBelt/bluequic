@@ -100,6 +100,7 @@ impl Connection {
                 self.handle_timeout_of_path(now);
             }
         }
+        self.hand_over();
         self.select_first();
         self.end_paths(now);
         self.check_wanted_path();
@@ -113,16 +114,9 @@ impl Connection {
         let context = self.timer_context(&self.view());
         let deadline = self.recovery.poll_timeout(&self.path.state, &context);
         if deadline.is_some_and(|at| at <= now) {
-            let timeouts = self.recovery.pto_count();
             let path = &mut self.path.state;
             for (space, outcome) in self.recovery.on_timeout(now, path, &context) {
                 self.on_outcome(now, space, &outcome);
-            }
-            // The path may be broken: another one takes over at once (RFC 10069
-            // §5.7).
-            if timeouts == 0 && self.recovery.pto_count() > 0 && self.has_better_path() {
-                let frames = self.recovery.frames_in_flight();
-                self.on_lost_frames(Space::Data, &frames);
             }
         }
         if let Err(error) = self.handle_path_timeouts(now) {

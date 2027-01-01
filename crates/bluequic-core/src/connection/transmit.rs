@@ -345,9 +345,8 @@ impl Connection {
         let carries_acks = level != EncryptionLevel::ZeroRtt;
         let is_due = |deadline: Option<Instant>| deadline.is_some_and(|at| at <= now);
         let is_ack_due = carries_acks && is_due(received.deadline());
-        let is_closing_ack_due = self.carries_data
-            && level == EncryptionLevel::OneRtt
-            && is_due(self.closing_ack_deadline());
+        let is_closing_ack_due =
+            level == EncryptionLevel::OneRtt && is_due(self.closing_ack_deadline());
         let sends_data = is_probe || (permit == Permit::Data && self.has_data(level));
         if !is_ack_due && !is_closing_ack_due && !sends_data {
             return None;
@@ -371,7 +370,9 @@ impl Connection {
             let path_id = is_named.then_some(self.control.id);
             received.write_ack(out, path_id, limit, now, exponent, &mut packet.frames);
         }
-        if self.carries_data && !waits && level == EncryptionLevel::OneRtt {
+        if !waits && level == EncryptionLevel::OneRtt {
+            // On any path (RFC 10069 §3.1), because the one that carries data
+            // may be blocked.
             self.write_closing_acks(now, out, limit, exponent, &mut packet.frames);
         }
         let acks_end = out.len();

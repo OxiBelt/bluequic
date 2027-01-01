@@ -243,8 +243,9 @@ task of its own.
   `Transmit`, which may describe several datagrams of equal size for
   segmentation offload. With `poll_transmit_with`, the I/O layer says for each
   socket how much it takes, so a busy one does not hold up the others.
-- **Path state.** `path_stats` describes the path in use: round-trip time,
-  congestion window, pacing rate, datagram size and losses.
+- **Path state.** `path_stats` describes the path in use, or the one with the
+  lowest ID of several: round-trip time, congestion window, pacing rate,
+  datagram size and losses.
 - **Events.** `poll` returns what the application should know. Stream reads and
   writes return at once and report that they would block.
 
@@ -253,9 +254,9 @@ Decisions that the RFCs leave open:
 | Subject | Decision |
 |---|---|
 | Paths without RFC 10069 | One path in use and one more, which is validated or kept to go back to. |
-| Paths with RFC 10069 | Each has its own connection IDs, packet numbers, RTT, congestion control and MTU. At most 64 at a time, whatever `max_paths` says. |
+| Paths with RFC 10069 | Each has its own connection IDs, packet numbers, RTT, congestion control and MTU. At most 64 at a time, whatever `max_paths` says. A server keeps this state from the first genuine packet of a path, before the address is validated: that a client needs the keys, and the limit, bound the memory (§7.1). |
 | Choice between paths | The path with the lowest RTT whose window has room carries stream data, then the next. One that is a backup for either side, or whose probe timeout expired, carries none while there is a better one. |
-| Failing paths | The first probe timeout sends all that a path has in flight over another one, if a better one exists. The application decides when to abandon a path that once worked; one that never works is abandoned. |
+| Failing paths | After a probe timeout, or when it may not send, all that a path has in flight goes over another one too, as soon as one works. The application decides when to abandon a path that once worked; one that never works is abandoned. |
 | Abandoned paths | Their unacknowledged data moves to other paths after one probe timeout, or at once if they seem broken. A connection does not abandon its last path that works. |
 | Extensions on several paths | A request of ACK Frequency suits the path with the lowest RTT, the smallest window and the least reordering. A datagram of the application waits for a path that carries it, and is dropped if none of those in use does. Receive timestamps are reported per path, in PATH_ACK_RECEIVE_TIMESTAMPS frames. |
 | Versions of QUIC | Version 1 by default. `ServerConfig::versions` has the three sets of RFC 9368 §5; a client names its versions and the one it starts in. |

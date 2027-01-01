@@ -35,7 +35,12 @@ impl Connection {
     pub(in crate::connection) fn on_path_failed(&mut self, now: Instant) {
         let id = self.control.id;
         if self.has_open_path_besides(id) {
-            let code = TransportErrorCode::PATH_UNSTABLE_OR_POOR;
+            let code = if self.remote_ids.get(self.path.remote_id).is_some() {
+                TransportErrorCode::PATH_UNSTABLE_OR_POOR
+            } else {
+                // The peer sent none to answer to.
+                TransportErrorCode::NO_CID_AVAILABLE_FOR_PATH
+            };
             self.close_path(now, id, code, false);
         } else if self.control.is_open {
             self.abandon(ConnectionError::TimedOut);

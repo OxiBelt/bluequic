@@ -20,7 +20,7 @@ impl RandomSource for Counting {
 }
 
 /// A permutation that mixes every byte into all others.
-struct Toy;
+pub(crate) struct Toy;
 
 impl BlockCipher for Toy {
     fn encrypt(&self, block: &mut [u8; 16]) {
@@ -91,7 +91,8 @@ fn a_decoder_reads_every_split_and_length() {
     }
 }
 
-/// Appendix B.1 of the draft.
+/// The first vector of appendix B.1 of the draft. The nonce of the second has an
+/// odd number of digits, so it cannot be right.
 #[test]
 fn gives_the_unencrypted_test_vectors() {
     struct Fixed(&'static [u8]);

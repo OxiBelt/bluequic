@@ -551,6 +551,8 @@ impl Connection {
                 fingerprint,
             } => self.on_packet_too_big(now, remote, limit, &fingerprint),
         }
+        // A path may work again.
+        self.hand_over();
         self.check_wanted_path();
         self.update_reset_tokens();
     }

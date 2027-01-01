@@ -3,8 +3,8 @@
 use alloc::vec::Vec;
 
 use super::super::receive::Opened;
-use super::{Blocked, Known, PathControl};
-use crate::connection::{Connection, Event, PathEvent, PathId, ToEndpoint};
+use super::{Blocked, Known, MAX_PATHS, PathControl};
+use crate::connection::{Connection, Event, PathEvent, PathId, PathStatus, ToEndpoint};
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{Frame, NewConnectionId, PathFrame, SentFrame};
 use crate::recovery::{ReceivedPackets, Space};
@@ -78,9 +78,7 @@ impl Connection {
                 control.peer_sequence = Some(sequence);
                 let old = core::mem::replace(&mut control.peer_status, status);
                 if old != status && matches!(known, Known::Path) {
-                    let id = PathId(id);
-                    let event = PathEvent::StatusChanged { id, status };
-                    self.events.push_back(Event::Path(event));
+                    self.report_status(PathId(id), status);
                 }
                 Ok(())
             }
@@ -110,6 +108,25 @@ impl Connection {
                 Ok(())
             }
         }
+    }
+
+    /// Tells the application of a new status. If it did not see the last one
+    /// yet, this replaces it, so a peer cannot pile them up.
+    fn report_status(&mut self, path: PathId, new: PathStatus) {
+        let latest = self.events.iter_mut().rev().take(MAX_PATHS as usize);
+        for event in latest {
+            if let Event::Path(PathEvent::StatusChanged { id, status }) = event
+                && *id == path
+            {
+                *status = new;
+                return;
+            }
+        }
+        let event = PathEvent::StatusChanged {
+            id: path,
+            status: new,
+        };
+        self.events.push_back(Event::Path(event));
     }
 
     /// Processes a connection ID of the peer.
@@ -173,13 +190,13 @@ impl Connection {
     /// Whether there are frames to send that [`Self::write_multipath_frames`]
     /// writes.
     pub(in crate::connection) fn has_multipath_frames(&self) -> bool {
-        let is_due = |control: &PathControl, has_ids: bool| match &control.closing {
-            Some(closing) => closing.is_pending,
-            None => control.is_status_pending || has_ids,
-        };
         let has_ids = self.local_ids.has_pending() || self.remote_ids.has_pending();
         let Some(multipath) = &self.multipath else {
             return has_ids;
+        };
+        let is_due = |control: &PathControl, has_ids: bool| match &control.closing {
+            Some(closing) => closing.is_pending && control.id <= multipath.peer_max,
+            None => control.is_status_pending || has_ids,
         };
         let lanes = multipath.lanes.values().map(|lane| &lane.ids);
         let mut others = lanes.chain(multipath.unused.values());
@@ -226,7 +243,8 @@ impl Connection {
                 multipath.blocked = None;
             }
         }
-        let is_multipath = self.multipath.is_some();
+        let peer_max = self.multipath.as_ref().map(|multipath| multipath.peer_max);
+        let is_multipath = peer_max.is_some();
         for ids in self.all_ids() {
             let control = ids.control;
             let path = is_multipath.then_some(control.id);
@@ -235,7 +253,13 @@ impl Connection {
                     path: control.id.into(),
                     error_code: closing.error_code,
                 };
-                if closing.is_pending && Frame::Multipath(frame).write_within(out, limit) {
+                // The peer may abandon a path ID that it does not allow yet. The
+                // answer waits until it does (RFC 10069 §4).
+                let is_allowed = Some(control.id) <= peer_max;
+                if closing.is_pending
+                    && is_allowed
+                    && Frame::Multipath(frame).write_within(out, limit)
+                {
                     closing.is_pending = false;
                     sent.push(SentFrame::PathAbandon { path: control.id });
                 }
