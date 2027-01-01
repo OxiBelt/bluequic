@@ -145,11 +145,6 @@ impl TlsSession {
         }
     }
 
-    /// The application protocol as TLS has it, even if it refused it.
-    fn noted_alpn(&self) -> Option<&[u8]> {
-        self.tls()?.alpn_protocol()
-    }
-
     /// Why TLS failed, if it did, with details that the peer does not get.
     pub fn tls_error(&self) -> Option<&Error> {
         self.failed.as_ref()?.1.as_ref()
@@ -253,18 +248,12 @@ impl TlsSession {
         }
     }
 
-    /// Whether a client has the server's EncryptedExtensions. TLS notes the
-    /// application protocol from them, and fails without one (RFC 9001 §8.1).
-    fn has_encrypted_extensions(&self) -> bool {
-        self.noted_alpn().is_some()
-    }
-
     fn decide_zero_rtt(&self) -> Option<bool> {
         match self.tls()? {
             // The keys go when a HelloRetryRequest or ServerHello refuses
             // 0-RTT. Otherwise the EncryptedExtensions decide.
             Connection::Client(conn) => (conn.zero_rtt_keys().is_none()
-                || self.has_encrypted_extensions())
+                || conn.fresh_quic_transport_parameters().is_some())
             .then(|| conn.is_early_data_accepted()),
             // A server decides with the ClientHello it goes on with.
             Connection::Server(conn) => self.past_initial.then(|| conn.is_early_data_accepted()),
@@ -324,9 +313,8 @@ impl Session for TlsSession {
             // Those of a ClientHello that a HelloRetryRequest answers are not
             // final.
             Connection::Server(_) if !self.past_initial => None,
-            // Until then TLS gives the remembered ones.
-            Connection::Client(_) if !self.has_encrypted_extensions() => None,
-            conn => conn.quic_transport_parameters(),
+            // Not the remembered ones of a client that offers 0-RTT.
+            conn => conn.fresh_quic_transport_parameters(),
         }
     }
 
@@ -358,7 +346,7 @@ impl Session for TlsSession {
     fn alpn_protocol(&self) -> Option<&[u8]> {
         // TLS notes a protocol before it refuses it.
         self.check_usable().ok()?;
-        self.noted_alpn()
+        self.tls()?.alpn_protocol()
     }
 
     fn server_name(&self) -> Option<&str> {
