@@ -38,6 +38,11 @@ mod fields;
 mod frame;
 mod message;
 mod priority;
+#[cfg(feature = "qlog")]
+pub mod qlog;
+#[cfg(not(feature = "qlog"))]
+#[path = "qlog_off.rs"]
+mod qlog;
 mod qpack;
 mod settings;
 mod structured;

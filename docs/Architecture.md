@@ -65,7 +65,7 @@ to the facade in the change that adds it to one of those crates;
 | `ack-frequency` | `bluequic-core`, `bluequic-tokio` | The ACK Frequency extension: endpoints ask their peers for fewer acknowledgments |
 | `receive-timestamps` | `bluequic-core`, `bluequic-tokio` | The Receive Timestamps extension: endpoints ask their peers when packets arrived |
 | `quic-lb` | `bluequic-core`, `bluequic-tls` | Connection IDs that a load balancer can route by: `bluequic::quic_lb`, and the key `bluequic::tls::LoadBalancerKey` |
-| `qlog` | `bluequic-core`, `bluequic-tokio` | Logs of connections in the qlog format, for those that ask for it (`bluequic::qlog`), and writing them (`bluequic::tokio::qlog`) |
+| `qlog` | `bluequic-core`, `bluequic-http3`, `bluequic-tokio` | Logs of connections in the qlog format, for those that ask for it (`bluequic::qlog`), and writing them (`bluequic::tokio::qlog`) |
 | `testing` | `bluequic-core` only | The session without security; the facade does not offer it |
 
 `tls` is a default because QUIC cannot run without a cryptographic handshake
@@ -377,11 +377,19 @@ the draft in their event schemas, and change with the documents.
   the `original_destination_connection_id` that the server declares.
 - **Bounds.** A connection keeps `max_buffer` bytes until they are taken. Then it
   leaves events out, and a `loglevel:warning` tells how many.
-- **Privacy.** A log holds no keys and no content of packets or streams.
+- **Privacy.** The transport logs no keys and no content of packets or streams.
   Addresses and tokens are left out unless the configuration asks for them.
   Connection IDs, times, sizes and close reasons are always there, so a log is
   still for diagnostics and not for everyone.
-- **Other layers** add their events to the same log through `Connection::qlog`.
+- **Other layers** add their events to the same log through `Connection::qlog`,
+  or `Connection::undated_qlog` if they do not know the time.
+- **HTTP/3** does so with the feature `qlog` of `bluequic-http3`: settings, stream
+  types, frames, priorities and what became of pushes. It finds the log through
+  `Transport::qlog`, so whoever drives the connection has nothing to do for it but
+  to name `http3::qlog::HTTP3_SCHEMA` in the configuration. The values of fields
+  are left out unless `application_data` is set, and those marked as sensitive
+  always. Capsules and HTTP datagrams have events in the draft, but do not exist
+  here.
 
 Most events are changes of a state that the connection has anyway. The end of
 each public call finds them by comparing that state with what the log told last,
@@ -704,7 +712,7 @@ contradiction.
 | Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included; tests simulate one with two Tokio servers, also for several paths |
 | Multiple paths (RFC 10069) | Implemented; tested on simulated networks and over loopback, with browntls and with the `testing` session. Not yet tested with another implementation |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
-| Logs in the qlog format | The format, and the events of a connection's start, versions, parameters, state and end, of packets and their frames, keys, loss recovery, congestion control, streams, datagrams, timers and paths. Events of HTTP/3 do not exist yet. |
+| Logs in the qlog format | The format, and the events of a connection's start, versions, parameters, state and end, of packets and their frames, keys, loss recovery, congestion control, streams, datagrams, timers and paths. Also the settings, streams, frames, priorities and pushes of HTTP/3. Its error codes are logged as numbers. |
 | Writing qlog traces in `bluequic-tokio` | Implemented; one file for each connection, or an output of the application |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |

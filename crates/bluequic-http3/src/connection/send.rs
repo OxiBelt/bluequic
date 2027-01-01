@@ -8,6 +8,7 @@ use super::outbox::Outbox;
 use crate::error::SendError;
 use crate::frame::{put_frame, put_header, ty};
 use crate::message::{Request, Response};
+use crate::qlog;
 use crate::transport::Transport;
 
 /// What was sent of the message.
@@ -181,6 +182,7 @@ impl Send {
         let len = data.len().min(room.max(MIN_FRAME));
         let mut header = Vec::new();
         put_header(&mut header, ty::DATA, len);
+        qlog::data_created(quic, id, header.len(), len);
         let mut unsent = [header.as_slice(), &data[..len]];
         for part in &mut unsent {
             while !part.is_empty() {

@@ -71,4 +71,9 @@ impl Transport for Observed<'_> {
     fn set_incremental(&mut self, id: StreamId, incremental: bool) -> Result<(), WriteError> {
         self.quic.set_incremental(id, incremental)
     }
+
+    #[cfg(feature = "qlog")]
+    fn qlog(&mut self) -> Option<&mut bluequic_core::qlog::Trace> {
+        self.quic.undated_qlog()
+    }
 }

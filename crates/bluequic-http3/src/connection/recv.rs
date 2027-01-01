@@ -9,6 +9,7 @@ use crate::error::{Error, ErrorCode};
 use crate::event::Received;
 use crate::frame::{HeaderReader, Interrupted, read_part, read_payload, skip, ty};
 use crate::message::{InvalidMessage, Kind, Request, Section, content_length};
+use crate::qlog;
 use crate::qpack::{Decoded, Decoder};
 use crate::transport::Transport;
 
@@ -145,6 +146,7 @@ impl Recv {
             let interrupted = match &mut self.state {
                 State::Header => match self.header.read(quic, id) {
                     Ok((ty, len)) => {
+                        qlog::frame_header_parsed(quic, id, ty, len);
                         self.on_header(ty, len, max_size)?;
                         continue;
                     }
@@ -272,10 +274,17 @@ impl Recv {
             _ => Kind::Trailers,
         };
         let mut section = Section::new(kind);
-        let mut push = |name: &[u8], value: &[u8], sensitive| section.push(name, value, sensitive);
+        let mut lines = qlog::Lines::new(quic);
+        let mut push = |name: &[u8], value: &[u8], sensitive| {
+            lines.push(name, value, sensitive);
+            section.push(name, value, sensitive);
+        };
         let decoded = decoder.decode(id, &payload[id_len..], max_size, &mut push);
         match decoded.map_err(Failure::Connection)? {
-            Decoded::Done => self.state = State::Header,
+            Decoded::Done => {
+                qlog::section_parsed(quic, id, push_id, &lines, payload.len());
+                self.state = State::Header;
+            }
             Decoded::Blocked => {
                 // A reset makes the section useless. The transport reports one
                 // that comes later, because of the empty buffer.

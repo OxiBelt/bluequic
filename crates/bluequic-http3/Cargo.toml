@@ -14,6 +14,8 @@ std = ["alloc", "bluequic-core/std"]
 # The crate always uses `alloc`; the feature gates nothing, as in
 # `bluequic-core`.
 alloc = ["bluequic-core/alloc"]
+# Events for the logs of `bluequic-core` in the qlog format.
+qlog = ["bluequic-core/qlog"]
 
 [dependencies]
 bluequic-core = { workspace = true }

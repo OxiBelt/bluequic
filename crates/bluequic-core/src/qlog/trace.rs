@@ -18,7 +18,8 @@ const RECORD_END: u8 = b'\n';
 ///
 /// The transport writes the events of the `quic` namespace. Other layers can add
 /// theirs with [`Self::event`], through
-/// [`Connection::qlog`](crate::Connection::qlog).
+/// [`Connection::qlog`](crate::Connection::qlog), or with
+/// [`Self::undated_event`] if they do not know the time.
 pub struct Trace {
     config: Config,
     start: Instant,
@@ -105,8 +106,13 @@ impl Trace {
     }
 
     /// Logs an event that happens in a call which does not tell the time. The
-    /// next call that does gives it its time.
-    pub(crate) fn undated_event(
+    /// next call of the connection that does gives it its time. Otherwise this
+    /// is like [`Self::event`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::event`].
+    pub fn undated_event(
         &mut self,
         name: &str,
         importance: Importance,

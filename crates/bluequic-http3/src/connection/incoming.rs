@@ -11,6 +11,7 @@ use crate::event::Event;
 use crate::frame::{
     CHUNK, HeaderReader, Interrupted, VarIntReader, read, read_payload, skip, stream_ty, ty,
 };
+use crate::qlog;
 use crate::settings::Settings;
 use crate::transport::Transport;
 
@@ -80,7 +81,7 @@ impl Connection {
         let stop = loop {
             let result = match &mut incoming {
                 Incoming::Unknown(ty) => match ty.read(quic, id) {
-                    Ok(ty) => self.on_type(ty).map(|known| incoming = known),
+                    Ok(ty) => self.on_type(quic, id, ty).map(|known| incoming = known),
                     Err(interrupted) => Err(interrupted.into()),
                 },
                 Incoming::Control(control) => self.read_control(quic, id, control),
@@ -120,7 +121,13 @@ impl Connection {
     }
 
     /// Learns what a new stream is.
-    fn on_type(&mut self, ty: VarInt) -> Result<Incoming, Stop> {
+    fn on_type(
+        &mut self,
+        quic: &mut dyn Transport,
+        id: StreamId,
+        ty: VarInt,
+    ) -> Result<Incoming, Stop> {
+        qlog::stream_type_received(quic, id, ty, self.side.is_client());
         let creation_error = |reason| Error::new(ErrorCode::STREAM_CREATION_ERROR, reason);
         let (exists, incoming) = match u32::try_from(ty.into_u64()) {
             Ok(stream_ty::CONTROL) => {
@@ -171,6 +178,7 @@ impl Connection {
             Some(frame) => frame,
             None => {
                 let (ty, len) = control.header.read(quic, id)?;
+                qlog::frame_header_parsed(quic, id, ty, len);
                 self.check_control_frame(ty, len)?;
                 control.frame.insert((ty, len))
             }
@@ -184,6 +192,7 @@ impl Connection {
         let ty = *ty;
         control.frame = None;
         let payload = core::mem::take(&mut control.payload);
+        qlog::control_frame_parsed(quic, id, ty, &payload);
         self.on_control_frame(quic, ty, &payload)?;
         Ok(())
     }
@@ -258,6 +267,7 @@ impl Connection {
             };
             Error::new(code, error.reason())
         })?;
+        qlog::parameters_set(quic, false, &settings);
         if let Some(remembered) = &self.config.remembered_settings {
             // The server accepted 0-RTT, or this state would be gone.
             if !settings.permits_table_under(remembered) {

@@ -7,9 +7,9 @@ use bluequic_core::VarInt;
 
 use crate::codec::{put_varint, read_varint};
 
-const QPACK_MAX_TABLE_CAPACITY: u32 = 0x01;
-const MAX_FIELD_SECTION_SIZE: u32 = 0x06;
-const QPACK_BLOCKED_STREAMS: u32 = 0x07;
+pub(crate) const QPACK_MAX_TABLE_CAPACITY: u32 = 0x01;
+pub(crate) const MAX_FIELD_SECTION_SIZE: u32 = 0x06;
+pub(crate) const QPACK_BLOCKED_STREAMS: u32 = 0x07;
 
 /// Whether HTTP/2 used the identifier for a setting that HTTP/3 does not have
 /// (RFC 9114 §11.2.2).
@@ -18,7 +18,7 @@ const fn is_from_http2(id: VarInt) -> bool {
 }
 
 /// Whether the identifier has no meaning on purpose: `0x1f * N + 0x21`.
-const fn is_reserved(id: VarInt) -> bool {
+pub(crate) const fn is_reserved(id: VarInt) -> bool {
     id.into_u64() >= 0x21 && (id.into_u64() - 0x21).is_multiple_of(0x1f)
 }
 

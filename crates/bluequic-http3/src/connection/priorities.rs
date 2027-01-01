@@ -10,8 +10,9 @@ use crate::codec::{put_varint, read_varint};
 use crate::error::{Error, ErrorCode, SendError};
 use crate::event::Event;
 use crate::fields::Fields;
-use crate::frame::{put_frame, ty};
+use crate::frame::ty;
 use crate::priority::{Parameters, Priority};
+use crate::qlog::{self, Cause, Element};
 use crate::transport::Transport;
 
 /// How many priorities of streams that do not exist yet to keep. A client has
@@ -23,6 +24,21 @@ const MAX_EARLY_PRIORITIES: usize = 256;
 const MAX_PENDING: usize = 16 << 10;
 
 impl Stream {
+    /// Changes the priority, for the log too.
+    pub(super) fn set_priority(
+        &mut self,
+        quic: &mut dyn Transport,
+        id: StreamId,
+        priority: Priority,
+        cause: Cause,
+    ) {
+        let old = core::mem::replace(&mut self.priority, priority);
+        if old != priority {
+            let element = Element::of(id, self.push_id);
+            qlog::priority_updated(quic, element, Some(old), priority, cause);
+        }
+    }
+
     /// Tells the transport how to schedule the response.
     pub(super) fn schedule(&self, quic: &mut dyn Transport, id: StreamId) {
         if let Some(send) = &self.send {
@@ -60,7 +76,7 @@ impl Connection {
         if is_over {
             return Err(SendError::Closed);
         }
-        stream.priority = priority;
+        stream.set_priority(quic, id, priority, Cause::Application);
         stream.has_update = true;
         match (self.side, stream.push_id) {
             (Side::Server, _) => stream.schedule(quic, id),
@@ -101,8 +117,7 @@ impl Connection {
                 VarInt::from_u64(element).unwrap_or(VarInt::MAX),
             );
             payload.extend_from_slice(priority.to_string().as_bytes());
-            put_frame(self.control.pending(), ty, &payload);
-            self.control.flush(quic);
+            self.control.send_frame(quic, ty, &payload);
         }
     }
 
@@ -115,7 +130,8 @@ impl Connection {
         fields: &Fields,
     ) {
         if let Some(stream) = self.streams.get_mut(&id) {
-            stream.priority = Parameters::from_fields(fields).over(stream.priority);
+            let priority = Parameters::from_fields(fields).over(stream.priority);
+            stream.set_priority(quic, id, priority, Cause::Response);
             stream.schedule(quic, id);
         }
     }
@@ -137,7 +153,7 @@ impl Connection {
         let parameters = Parameters::read(&payload[len..]).ok();
         let priority = parameters.map(|parameters| parameters.over(Priority::default()));
         if ty == ty::PRIORITY_UPDATE_PUSH {
-            let stream = self.on_push_priority(element, priority)?;
+            let stream = self.on_push_priority(quic, element, priority)?;
             if let (Some(id), Some(priority)) = (stream, priority) {
                 self.reprioritize(quic, id, priority);
             }
@@ -169,7 +185,7 @@ impl Connection {
         if let Some(stream) = self.streams.get_mut(&id) {
             stream.has_update = true;
             if stream.send.is_some() && stream.priority != priority {
-                stream.priority = priority;
+                stream.set_priority(quic, id, priority, Cause::Client);
                 stream.schedule(quic, id);
                 self.events.push_back(Event::Reprioritized { id, priority });
             }

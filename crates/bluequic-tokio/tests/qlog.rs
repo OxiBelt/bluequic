@@ -161,6 +161,41 @@ async fn the_application_adds_its_events() {
     }
 }
 
+/// The events of HTTP/3 go through the I/O layer to the same trace.
+#[cfg(feature = "http3")]
+#[tokio::test(start_paused = true)]
+async fn http3_adds_its_events() {
+    use bluequic_tokio::http3::bluequic_http3::{Config, Request, Response};
+    use bluequic_tokio::http3::{Client, Server};
+
+    let memory = Memory::default();
+    let pair = recording(memory.clone());
+    let (client, server) = pair.connect(client_config()).await;
+    let client = Client::new(client, Config::default()).unwrap();
+    let server = Server::new(server, Config::default()).unwrap();
+    let request = Request::new("GET", "https", "localhost", "/secret");
+    let (mut sender, mut receiver) = client.send_request(&request).await.unwrap();
+    sender.finish().await.unwrap();
+    let incoming = server.accept().await.unwrap();
+    let (_, mut sender, _) = incoming.receive().await.unwrap();
+    sender.send_response(&Response::new(204)).await.unwrap();
+    sender.finish().await.unwrap();
+    assert_eq!(receiver.recv_response().await.unwrap().status, 204);
+    close(&pair).await;
+
+    let traces = memory.0.lock().unwrap();
+    assert_eq!(traces.len(), 2);
+    for (info, written) in traces.iter() {
+        let written = written.lock().unwrap();
+        let records = records(&written.0);
+        for name in ["parameters_set", "frame_created", "frame_parsed"] {
+            let name = format!("\"http3:{name}\"");
+            assert!(records.iter().any(|r| r.contains(&name)), "{info:?} {name}");
+        }
+        assert!(!records.iter().any(|record| record.contains("/secret")));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn nothing_is_recorded_unless_an_output_wants_it() {
     let silent = Pair::new();

@@ -120,6 +120,12 @@ impl Connection {
     /// log.
     pub fn qlog(&mut self, now: Instant) -> Option<&mut Trace> {
         self.log_start(now);
+        self.undated_qlog()
+    }
+
+    /// The log, for [events](Trace::undated_event) of layers that do not know
+    /// the time. `None` without a log.
+    pub fn undated_qlog(&mut self) -> Option<&mut Trace> {
         self.qlog.as_mut().map(|log| &mut log.trace)
     }
 }
