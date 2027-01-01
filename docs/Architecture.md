@@ -16,11 +16,13 @@ bluequic-core     the Sans-IO transport; no_std + alloc; no dependencies
        |
 bluequic-tls      the browntls session behind that mount point; Sans-IO
        ^
+       |          bluequic-http3   HTTP/3 over the streams of bluequic-core;
+       |                           Sans-IO; no other dependencies
        | (feature "tls")
 bluequic-tokio    UDP sockets, timers and streams for Tokio over bluequic-core;
                   its module tls is the I/O side of the TLS session
        ^
-       | (features "tls", default, and "tokio"; bluequic-core always)
+       | (features "tls", default, "http3" and "tokio"; bluequic-core always)
 bluequic          the crate applications depend on; no code of its own
 ```
 
@@ -28,12 +30,13 @@ bluequic          the crate applications depend on; no code of its own
 |---|---|---|
 | `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, RFC 9221, RFC 9287, RFC 9368, RFC 9369, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406, RFC 9438, draft-ietf-ccwg-bbr-07, draft-ietf-quic-reliable-stream-reset and draft-ietf-quic-load-balancers-22 | None: time, randomness and datagrams come from the caller |
 | `bluequic-tls` | RFC 9001 and RFC 9846, through browntls | None |
+| `bluequic-http3` | RFC 9114, RFC 9204 and RFC 9218 | None |
 | `bluequic-tokio` | The I/O of the same standards | Sockets and timers at the root; files and network for TLS in `tls` |
 | `bluequic` | None of its own | None |
 
 All first-party code forbids `unsafe`. New transport code goes into
-`bluequic-core`, code that names browntls into `bluequic-tls`, and code that
-needs a runtime into `bluequic-tokio`. The facade changes only when one of them
+`bluequic-core`, code that names browntls into `bluequic-tls`, HTTP/3 into
+`bluequic-http3`, and code that needs a runtime into `bluequic-tokio`. The facade changes only when one of them
 gains or loses a feature.
 
 ## Features
@@ -46,9 +49,10 @@ to the facade in the change that adds it to one of those crates;
 | Feature | Crates | Effect |
 |---|---|---|
 | `std` (default) | all but `bluequic-tokio`, which needs `std` | Links the standard library |
-| `alloc` | `bluequic-core`, `bluequic-tls` | Gates nothing: `alloc` is always used |
+| `alloc` | `bluequic-core`, `bluequic-tls`, `bluequic-http3` | Gates nothing: `alloc` is always used |
 | `bbr` | `bluequic-core` | BBR congestion control (`CongestionControl::Bbr`), an experiment because its specification is a draft |
 | `tls` (default) | facade, `bluequic-tokio` | `bluequic::tls`, and the I/O crate's `tls` module |
+| `http3` | facade | `bluequic::http3` |
 | `tokio` | facade | `bluequic::tokio` |
 | `ocsp` | `bluequic-tokio` | Certificate status lookups through an HTTP callback of the application; turns on `tls` and, in the facade, `tokio` |
 | `native` (default) | `bluequic-tls` | browntls's own cryptography provider |
@@ -75,7 +79,8 @@ QUIC uses TLS 1.3 only (RFC 9001 §4.2), `dtls`, and the certificate compression
 features, which use other libraries: `zlib`, `brotli` and `zstd` here turn on
 titanium-press instead.
 
-`bluequic-core` and `bluequic-tls` build without an operating system. The
+`bluequic-core`, `bluequic-tls` and `bluequic-http3` build without an operating
+system. The
 providers of browntls need one for random numbers, so an application without
 it supplies its own provider.
 
@@ -478,6 +483,27 @@ CI runs on Linux only. Three rules hold for every implementation:
 An empty datagram is discarded, since no QUIC packet is empty, and so is one cut
 short.
 
+## HTTP/3
+
+`bluequic-http3` is a state machine next to the `Connection` of the transport.
+It does not own that connection: each call that may read or write streams takes
+it as a `Transport`, a trait that `bluequic_core::Connection` implements. The
+I/O layer keeps both behind one lock and passes the `StreamEvent` values of the
+transport on.
+
+- **Receiving.** The application pulls a message from its stream part by part:
+  header section, content, trailer section, end. Content goes from the transport
+  into the caller's buffer, so flow control follows what the application reads,
+  and a peer cannot make this side store more than the limits in `Config`.
+- **Sending.** Each stream blocks on its own. Header sections are accepted
+  whole; content only as far as the transport takes it.
+- **Errors.** A connection error is the event `Failed`, the last one, with the
+  code to close the QUIC connection with. The I/O layer closes it, because
+  closing needs the time. Stream errors are return values.
+- **Messages.** `Request`, `Response` and `Fields` hold only what may be sent.
+  The rules of RFC 9114 §4 apply to both directions, so a malformed message
+  neither leaves nor arrives. The content is not checked beyond its length.
+
 ## Standards baseline
 
 Where two RFCs conflict, the most recent one applies. Verified RFC errata, as
@@ -503,6 +529,10 @@ contradiction.
 | Growth of the CUBIC window | By the acknowledged part of the window, however many packets an ACK frame acknowledges (RFC 9438 erratum 9186, reported) |
 | ECN on packets with only ACK frames | Marked as well: RFC 9000 §13.4 permits it and is newer than RFC 3168 §6.1.4. |
 | Datagram size and congestion window | A new size changes the initial window (RFC 9002 §7.2, newer than RFC 8899 §3). |
+| `:path` in HTTP/3 | May start with two slashes (RFC 9114 erratum 7014) |
+| GOAWAY outside the control stream | An error for servers too (RFC 9114 erratum 7780) |
+| QPACK static table | Entries 73 and 74 stay as published. Erratum 7277 calls their values invalid for CORS, but both sides must have the same table. |
+| Structured fields | RFC 9651, which obsoletes RFC 8941, the version RFC 9218 cites |
 | Loss timer selection | Spaces without a loss time do not take part (RFC 9002 erratum 9169) |
 
 ## Status
@@ -537,3 +567,4 @@ contradiction.
 | Certificate status lookups (`ocsp`) | Implemented; tested in [Docker](../tests/e2e/README.md) against the OCSP responders of OpenSSL and cfssl |
 | TLS failures and session data in `bluequic-tokio` | Implemented |
 | Choosing a server's TLS configuration by ClientHello | Implemented; with Encrypted Client Hello the choice sees the outer ClientHello |
+| HTTP/3 | Message types, settings and the interface to the transport; no state machine yet |

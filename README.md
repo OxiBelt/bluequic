@@ -5,8 +5,9 @@ An independent Rust QUIC library project that uses
 
 The project is under construction: endpoints run connections over UDP, tested
 on loopback only so far. It has a Sans-IO transport core
-(`bluequic-core`), a browntls session for it (`bluequic-tls`), Tokio endpoints
-(`bluequic-tokio`), and a facade that applications depend on (`bluequic`). The
+(`bluequic-core`), a browntls session for it (`bluequic-tls`), the beginnings
+of HTTP/3 (`bluequic-http3`), Tokio endpoints (`bluequic-tokio`), and a facade
+that applications depend on (`bluequic`). The
 [architecture](docs/Architecture.md) describes them and lists what is
 implemented. There are no releases, stable API guarantees, audits, or
 production-readiness claims.

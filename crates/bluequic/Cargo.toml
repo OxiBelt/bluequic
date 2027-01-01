@@ -9,8 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 # The library holds no code of its own: it re-exports `bluequic-core` and, by
-# feature, `bluequic-tls` (`bluequic::tls`) and `bluequic-tokio`
-# (`bluequic::tokio`). Every feature below turns on the feature of the same
+# feature, `bluequic-tls` (`bluequic::tls`), `bluequic-http3`
+# (`bluequic::http3`) and `bluequic-tokio` (`bluequic::tokio`). Every feature below turns on the feature of the same
 # name in the crates that have it; `tests/scripts/check_facade_features.py`
 # keeps the tables in step.
 [features]
@@ -20,6 +20,8 @@ default = ["std", "tls", "native", "logging"]
 
 # The browntls session: `bluequic::tls` (`bluequic-tls`).
 tls = ["dep:bluequic-tls", "bluequic-tokio?/tls"]
+# HTTP/3: `bluequic::http3` (`bluequic-http3`).
+http3 = ["dep:bluequic-http3"]
 # Asynchronous endpoints for Tokio: `bluequic::tokio` (`bluequic-tokio`).
 tokio = ["std", "dep:bluequic-tokio"]
 
@@ -32,8 +34,8 @@ ocsp = ["tokio", "tls", "bluequic-tokio/ocsp"]
 
 # Features of the crates behind the facade.
 bbr = ["bluequic-core/bbr"]
-std = ["alloc", "bluequic-core/std", "bluequic-tls?/std"]
-alloc = ["bluequic-core/alloc", "bluequic-tls?/alloc"]
+std = ["alloc", "bluequic-core/std", "bluequic-tls?/std", "bluequic-http3?/std"]
+alloc = ["bluequic-core/alloc", "bluequic-tls?/alloc", "bluequic-http3?/alloc"]
 extended-key-update = [
   "bluequic-core/extended-key-update",
   "bluequic-tls?/extended-key-update",
@@ -50,6 +52,7 @@ quic-lb = ["bluequic-core/quic-lb", "bluequic-tls?/quic-lb"]
 
 [dependencies]
 bluequic-core = { workspace = true }
+bluequic-http3 = { workspace = true, optional = true }
 bluequic-tls = { workspace = true, optional = true }
 bluequic-tokio = { workspace = true, optional = true }
 

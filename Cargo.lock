@@ -132,6 +132,7 @@ name = "bluequic"
 version = "0.1.0-dev"
 dependencies = [
  "bluequic-core",
+ "bluequic-http3",
  "bluequic-tls",
  "bluequic-tokio",
 ]
@@ -146,6 +147,13 @@ version = "0.1.0-dev"
 dependencies = [
  "bluequic",
  "tokio",
+]
+
+[[package]]
+name = "bluequic-http3"
+version = "0.1.0-dev"
+dependencies = [
+ "bluequic-core",
 ]
 
 [[package]]
