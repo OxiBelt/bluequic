@@ -193,6 +193,28 @@ async fn a_silent_peer_times_out() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_application_keeps_a_connection_alive_while_it_needs_to() {
+    let mut server = server_config();
+    let seconds = Duration::from_secs;
+    server.transport = transport(|config| config.max_idle_timeout = Some(seconds(8)));
+    let pair = Pair::with(1, Conditions::default(), server);
+    let (client, server) = pair.connect(client_config()).await;
+    // The client's own is 30 seconds.
+    assert_eq!(client.idle_timeout(), Some(seconds(8)));
+    assert_eq!(server.idle_timeout(), Some(seconds(8)));
+
+    client.set_keep_alive_interval(Some(seconds(3)));
+    sleep(seconds(60)).await;
+    assert_eq!(client.close_reason(), None);
+    assert_eq!(server.close_reason(), None);
+
+    client.set_keep_alive_interval(None);
+    sleep(seconds(12)).await;
+    assert_eq!(client.close_reason(), Some(Lost::TimedOut.into()));
+    assert_eq!(server.close_reason(), Some(Lost::TimedOut.into()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_socket_that_takes_nothing_neither_stalls_timers_nor_spins() {
     let pair = Pair::new();
     let (client, _server) = pair.connect(client_config()).await;

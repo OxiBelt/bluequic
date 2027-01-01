@@ -622,6 +622,28 @@ impl Connection {
         self.0.0.lock().transport.supports_reset_at()
     }
 
+    /// After how much silence the connection ends: the shorter
+    /// [`max_idle_timeout`](bluequic_core::TransportConfig::max_idle_timeout)
+    /// of both sides, or `None` if neither has one. The peer's counts once the
+    /// handshake completes.
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        self.0.0.lock().transport.idle_timeout()
+    }
+
+    /// Changes after how much silence this side sends something to keep the
+    /// connection alive. `None` stops that.
+    ///
+    /// It starts with the
+    /// [`keep_alive_interval`](bluequic_core::TransportConfig::keep_alive_interval)
+    /// of the configuration. An application should keep a connection alive
+    /// only while it expects something, for example the answer to a request
+    /// (RFC 9308 §3.2).
+    pub fn set_keep_alive_interval(&self, interval: Option<Duration>) {
+        let state = &mut *self.0.0.lock();
+        state.transport.set_keep_alive_interval(interval);
+        state.wake_driver();
+    }
+
     /// The largest UDP payload the connection currently sends. For the
     /// datagrams of the application, there is
     /// [`max_datagram_payload`](Self::max_datagram_payload).

@@ -14,7 +14,7 @@ design and lists what is implemented. Current layout:
 - `crates/bluequic/`: the facade applications depend on; it holds no code.
 - `crates/bluequic-e2e/`: the client and server of the Docker end-to-end tests.
 
-`docs/` holds architecture, roadmap and maintenance guidance;
+`docs/` holds architecture, applicability, roadmap and maintenance guidance;
 `tests/scripts/` contains repository checks and their Python regression tests;
 `tests/e2e/` contains the Docker end-to-end matrix and its harness tests;
 `scripts/ci/` contains toolchain setup; `.github/` contains workflows and templates.
