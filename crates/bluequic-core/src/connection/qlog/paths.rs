@@ -101,8 +101,7 @@ impl Log {
         state.log_migration(trace, (tuple, path.state.generation), is_over);
 
         let about = tuple_id(tuple);
-        // Its use is disabled, so it changes with the connection ID only.
-        let spin = path.spin;
+        let spin = path.spin.value;
         if state.spin.replace(spin).is_some_and(|old| old != spin) {
             trace.event("quic:spin_bit_updated", Importance::Base, |data| {
                 data.field("state", spin);

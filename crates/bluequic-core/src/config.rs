@@ -123,6 +123,11 @@ pub struct TransportConfig {
     /// fragmented. The default is 1452, what fits into an Ethernet frame with
     /// IPv6.
     pub mtu_discovery: Option<u16>,
+    /// Whether to take part in the spin bit, from which observers on the path
+    /// learn the round-trip time if both endpoints do (RFC 9000 §17.4, RFC 9312
+    /// §3.8.2). One path in eight has no part in it nevertheless, chosen at
+    /// random. The default is `false`: what the network sees then is random.
+    pub spin_bit: bool,
     /// Whether to mark packets for explicit congestion notification while the
     /// path supports it. The default is `true`.
     pub ecn: bool,
@@ -228,6 +233,7 @@ impl Default for TransportConfig {
             send_window: 8 << 20,
             initial_rtt: None,
             mtu_discovery: Some(1452),
+            spin_bit: false,
             ecn: true,
             congestion_control: CongestionControl::default(),
             #[cfg(feature = "extended-key-update")]

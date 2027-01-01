@@ -1,5 +1,6 @@
 //! What a connection does when time passes.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -58,6 +59,30 @@ impl Connection {
             view.paced_until,
         ];
         others.into_iter().flatten().chain(acks).min()
+    }
+
+    /// After how much silence of the peer the connection is lost: the lower
+    /// [`max_idle_timeout`](crate::TransportConfig::max_idle_timeout) of both
+    /// endpoints, or `None` if neither has one. Until the peer's transport
+    /// parameters arrive, it is that of this endpoint.
+    ///
+    /// The connection waits longer if the time is shorter than three probe
+    /// timeouts (RFC 9000 §10.1).
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        let own = self.config.max_idle_timeout.filter(|own| !own.is_zero());
+        match (own, self.peer.idle_timeout()) {
+            (Some(own), Some(peer)) => Some(own.min(peer)),
+            (own, peer) => own.or(peer),
+        }
+    }
+
+    /// Changes [`keep_alive_interval`](crate::TransportConfig::keep_alive_interval),
+    /// such as to keep a connection alive only while an answer is due (RFC
+    /// 9308 §3.2). Ask [`Self::poll_timeout`] again afterwards.
+    pub fn set_keep_alive_interval(&mut self, interval: Option<Duration>) {
+        if self.config.keep_alive_interval != interval {
+            Arc::make_mut(&mut self.config).keep_alive_interval = interval;
+        }
     }
 
     /// Does what is due. Afterwards there may be something to send.
@@ -145,11 +170,7 @@ impl Connection {
 
     /// When the connection is lost for want of an answer (RFC 9000 §10.1).
     pub(super) fn idle_deadline(&self) -> Option<Instant> {
-        let own = self.config.max_idle_timeout.filter(|own| !own.is_zero());
-        let timeout = match (own, self.peer.idle_timeout()) {
-            (Some(own), Some(peer)) => own.min(peer),
-            (own, peer) => own.or(peer)?,
-        };
+        let timeout = self.idle_timeout()?;
         Some(self.active_at + timeout.max(self.largest_pto().saturating_mul(3)))
     }
 

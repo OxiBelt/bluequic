@@ -357,7 +357,7 @@ impl Connection {
             return None;
         }
 
-        let path = (self.path.remote_id, self.path.spin);
+        let path = (self.path.remote_id, self.path.spin.value);
         let mut packet = self.start_packet(level, out, end, path)?;
         let limit = end - TAG_LEN;
         let payload = out.len();
@@ -560,7 +560,7 @@ impl Connection {
         if !self.path.state.congestion.permits(size.into()) {
             return 0;
         }
-        let path = (self.path.remote_id, self.path.spin);
+        let path = (self.path.remote_id, self.path.spin.value);
         let end = usize::from(size);
         let level = EncryptionLevel::OneRtt;
         let Some(mut packet) = self.start_packet(level, out, end, path) else {
@@ -604,7 +604,7 @@ impl Connection {
             return None;
         }
         let limit = other.datagram_limit()?.min(MIN_DATAGRAM);
-        let path = (other.remote_id, other.spin);
+        let path = (other.remote_id, other.spin.value);
         let mut packet = self.start_packet(EncryptionLevel::OneRtt, out, limit, path)?;
         self.write_path_frames(out, limit - TAG_LEN, to, &mut packet);
         packet.is_ack_eliciting = true;
@@ -643,7 +643,7 @@ impl Connection {
             if level == EncryptionLevel::ZeroRtt || !self.protection.can_seal(level) {
                 continue;
             }
-            let path = (self.path.remote_id, self.path.spin);
+            let path = (self.path.remote_id, self.path.spin.value);
             let Some(packet) = self.start_packet(level, out, limit, path) else {
                 continue;
             };
@@ -745,7 +745,7 @@ impl Connection {
         payload: &[u8],
     ) -> Vec<u8> {
         let mut out = Vec::new();
-        let path = (self.path.remote_id, false);
+        let path = (self.path.remote_id, self.path.spin.value);
         let packet = self.start_packet(level, &mut out, MIN_DATAGRAM, path);
         let Some(packet) = packet else {
             return Vec::new();
