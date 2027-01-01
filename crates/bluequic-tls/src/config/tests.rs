@@ -7,10 +7,12 @@ use core::time::Duration;
 
 use bluequic_core::Instant;
 use bluequic_core::crypto::{EncryptionLevel, PacketProtection};
-use browntls::crypto::native;
+use browntls::AlertDescription;
+use browntls::crypto::{CryptoProvider, native};
 use hex::decode;
 
 use super::*;
+use crate::ServerConfigChooser;
 use crate::testing::*;
 
 /// The Destination Connection ID of both appendices.
@@ -224,6 +226,29 @@ fn the_suite_of_initial_packets_is_required() {
     let tls = tls_server(&id, provider.clone());
     assert_eq!(ServerConfig::new(Arc::new(tls)).err(), required);
     assert_eq!(crate::TokenKey::new(&provider, &[7; 32]).err(), required);
+}
+
+/// TLS may choose any suite once the transport parameters are sent.
+#[test]
+fn several_paths_need_the_support_of_every_suite() {
+    let id = identity();
+    let supports = |provider: CryptoProvider| {
+        let chooser = ServerConfigChooser::new(&provider, |_| Err(AlertDescription::InternalError));
+        let server = ServerConfig::new(Arc::new(tls_server(&id, provider.clone())));
+        let client = ClientConfig::new(Arc::new(tls_client(&id, provider)));
+        [
+            client.unwrap().supports_multipath(),
+            server.unwrap().supports_multipath(),
+            chooser.unwrap().supports_multipath(),
+        ]
+    };
+    assert_eq!(supports(native::default_provider()), [true; 3]);
+    #[cfg(feature = "rustcrypto")]
+    assert_eq!(
+        supports(browntls::crypto::rustcrypto::default_provider()),
+        [true; 3]
+    );
+    assert_eq!(supports(one_path_provider()), [false; 3]);
 }
 
 #[test]

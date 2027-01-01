@@ -70,6 +70,12 @@ pub(super) fn zero_rtt_terms(params: &[u8]) -> Option<(Vec<u8>, TransportParamet
     Some((early_data::stored(&limits)?, limits))
 }
 
+/// Whether a server that sends `params` offers several paths (RFC 10069 §2.1).
+fn offers_paths(params: &[u8]) -> bool {
+    TransportParameters::decode(Side::Server, params)
+        .is_ok_and(|params| params.initial_max_path_id.is_some())
+}
+
 /// The connection that goes on from `accepted` with `config`.
 fn configure(
     mut accepted: Accepted,
@@ -255,6 +261,12 @@ impl TlsSession {
                 return Err(self.fail(TransportError::new(code, "TLS alert"), None));
             }
         };
+        // The offer stands whatever the choice, and TLS may choose any suite.
+        if !config.has_path_keys() && offers_paths(&terms.params) {
+            let error = TransportError::new(TransportErrorCode::INTERNAL_ERROR, "TLS failed");
+            let source = "the TLS configuration chosen supports only one path";
+            return Err(self.fail(error, Some(Error::General(source.into()))));
+        }
         match configure(accepted, &config, terms) {
             Ok(conn) => {
                 self.tls = Tls::Running(conn.into());

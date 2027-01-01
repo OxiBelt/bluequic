@@ -7,7 +7,7 @@ use bluequic_core::{self as quic, Event, ServerVersions, Version};
 use browntls::ech::{EchConfig, EchMode, EchServerConfig, EchServerKey, EchStatus};
 use browntls::quic::Connection;
 
-use super::connection::{Pair, write};
+use super::connection::{Pair, use_second_path, with_paths, write};
 use super::*;
 
 const V1: Version = Version::V1;
@@ -143,6 +143,33 @@ fn a_connection_exchanges_keys_in_every_version() {
             assert!(connection.uses_extended_key_update());
             assert_eq!(connection.key_generation(), 3);
         }
+    }
+}
+
+/// RFC 10069 §2.4: the nonce of a path, with the keys of each version. Also
+/// after a start in another version, which offers paths anew.
+#[test]
+fn a_connection_uses_several_paths_in_every_version() {
+    let (client, server) = configs();
+    let cases = [
+        (&[V2][..], &[V2][..], V2),
+        (&[V2, V1], &[V1, V2], V2),
+        (&[V2], &[V1, V2], V2),
+        (&[V1], &[V2, V1], V1),
+    ];
+    for (of_server, of_client, expected) in cases {
+        let mut pair = Pair::with(Arc::new(server.clone()), |config| {
+            config.versions = ServerVersions::new(of_server);
+            config.transport = with_paths(2);
+        });
+        let mut config = quic::ClientConfig::new(Arc::new(client.clone()));
+        config.versions = of_client.to_vec();
+        config.first_version = of_client[0];
+        config.transport = with_paths(2);
+        pair.connect_with(config, "localhost");
+        pair.run(Duration::from_millis(200));
+        assert_eq!(pair.client().version(), expected);
+        use_second_path(&mut pair);
     }
 }
 

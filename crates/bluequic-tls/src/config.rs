@@ -61,6 +61,12 @@ impl ClientConfig {
     pub fn tls(&self) -> &Arc<browntls::ClientConfig> {
         &self.tls
     }
+
+    /// Whether the keys of every suite that TLS may choose work on several
+    /// paths (RFC 10069 §2.4).
+    fn has_path_keys(&self) -> bool {
+        self.tls.supports_quic_multipath()
+    }
 }
 
 /// A server's TLS configuration, checked for use with QUIC.
@@ -106,8 +112,16 @@ impl ServerConfig {
     pub fn tls(&self) -> &Arc<browntls::ServerConfig> {
         &self.tls
     }
+
+    /// Whether the keys of every suite that TLS may choose work on several
+    /// paths (RFC 10069 §2.4).
+    pub(crate) fn has_path_keys(&self) -> bool {
+        self.tls.supports_quic_multipath()
+    }
 }
 
+/// Implements [`InitialCrypto`] with the fields and methods `initial` and
+/// `has_path_keys`.
 macro_rules! initial_crypto {
     ($config:ty) => {
         impl InitialCrypto for $config {
@@ -132,6 +146,10 @@ macro_rules! initial_crypto {
             ) -> Result<[u8; TAG_LEN], CryptoError> {
                 self.initial
                     .retry_integrity_tag(version, original_dst_cid, retry)
+            }
+
+            fn supports_multipath(&self) -> bool {
+                self.has_path_keys()
             }
         }
     };

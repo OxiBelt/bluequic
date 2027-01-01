@@ -10,9 +10,10 @@ use core::any::Any;
 
 use bluequic_core::crypto::{ClientCrypto, EncryptionLevel, KeyChange, ServerCrypto, Session};
 use bluequic_core::{Side, TransportError, TransportParameters, Version};
-use browntls::RootCertStore;
+use browntls::crypto::cipher::{AeadKey, Iv};
 use browntls::crypto::{CryptoProvider, native};
 use browntls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use browntls::{CipherSuiteCommon, RootCertStore, Tls13CipherSuite, quic};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 
 use crate::{ClientConfig, ServerConfig, TlsSession};
@@ -83,6 +84,46 @@ pub(crate) fn tls_server(id: &Identity, provider: CryptoProvider) -> browntls::S
         .unwrap();
     config.alpn_protocols = vec![ALPN.to_vec()];
     config
+}
+
+/// QUIC keys of an application's provider that know one path only.
+struct OnePath(&'static dyn quic::Algorithm);
+
+impl quic::Algorithm for OnePath {
+    fn packet_key(&self, key: AeadKey, iv: Iv) -> Box<dyn quic::PacketKey> {
+        self.0.packet_key(key, iv)
+    }
+
+    fn header_protection_key(&self, key: AeadKey) -> Box<dyn quic::HeaderProtectionKey> {
+        self.0.header_protection_key(key)
+    }
+
+    fn aead_key_len(&self) -> usize {
+        self.0.aead_key_len()
+    }
+}
+
+/// The native provider with one suite, its least preferred, that does not
+/// support several paths.
+pub(crate) fn one_path_provider() -> CryptoProvider {
+    let mut provider = native::default_provider();
+    let suites = &mut provider.cipher_suites;
+    let index = suites.iter().rposition(|suite| suite.tls13().is_some());
+    let suite = suites[index.unwrap()].tls13().unwrap();
+    let common = CipherSuiteCommon {
+        suite: suite.common.suite,
+        hash_provider: suite.common.hash_provider,
+        confidentiality_limit: suite.common.confidentiality_limit,
+    };
+    let algorithm: &'static OnePath = Box::leak(Box::new(OnePath(suite.quic.unwrap())));
+    let changed: &'static Tls13CipherSuite = Box::leak(Box::new(Tls13CipherSuite {
+        common,
+        hkdf_provider: suite.hkdf_provider,
+        aead_alg: suite.aead_alg,
+        quic: Some(algorithm),
+    }));
+    suites[index.unwrap()] = changed.into();
+    provider
 }
 
 pub(crate) fn configs() -> (ClientConfig, ServerConfig) {
