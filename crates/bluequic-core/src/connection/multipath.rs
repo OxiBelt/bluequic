@@ -126,6 +126,8 @@ pub(super) struct Lane {
     other: Option<Path>,
     responses: VecDeque<(Addresses, [u8; 8])>,
     used_local_id: ConnectionId,
+    unseen_ids: usize,
+    owes_probe: bool,
     received: ReceivedPackets,
     recovery: Recovery,
     skip_at: u64,
@@ -277,6 +279,8 @@ impl Connection {
             other,
             responses,
             used_local_id,
+            unseen_ids,
+            owes_probe,
             received,
             recovery,
             skip_at,
@@ -293,6 +297,8 @@ impl Connection {
         core::mem::swap(&mut self.other, other);
         core::mem::swap(&mut self.responses, responses);
         core::mem::swap(&mut self.used_local_id, used_local_id);
+        core::mem::swap(&mut self.unseen_ids, unseen_ids);
+        core::mem::swap(&mut self.owes_probe, owes_probe);
         let space = &mut self.spaces[Space::Data as usize];
         core::mem::swap(&mut space.received, received);
         core::mem::swap(&mut self.recovery, recovery);
@@ -540,6 +546,8 @@ impl Connection {
                 other: None,
                 responses: VecDeque::new(),
                 used_local_id: ConnectionId::EMPTY,
+                unseen_ids: 0,
+                owes_probe: false,
                 received: ReceivedPackets::default(),
                 recovery: Recovery::default(),
                 skip_at: 1 + random % 64,

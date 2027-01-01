@@ -9,6 +9,7 @@ use crate::cid_state::RemoteIds;
 use crate::frame::{Frame, NewConnectionId, PathFrame, SentFrame};
 
 mod extensions;
+mod moves;
 mod mtu;
 mod outages;
 

@@ -275,6 +275,15 @@ impl Recovery {
         self.probes[space as usize]
     }
 
+    /// Has a 1-RTT probe packet sent, unless something is in flight whose
+    /// acknowledgment shows that the path works.
+    pub(crate) fn test_path(&mut self) {
+        let space = Space::Data as usize;
+        if self.spaces[space].ack_eliciting == 0 {
+            self.probes[space] = self.probes[space].max(1);
+        }
+    }
+
     /// Notes a packet with the next number of its space.
     ///
     /// Packets with nothing but ACK or CONNECTION_CLOSE frames are not in

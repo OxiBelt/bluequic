@@ -1,6 +1,7 @@
 //! Changing addresses.
 
 use super::*;
+use crate::frame::NewConnectionId;
 
 const MOVED: &str = "192.0.2.1:50001";
 
@@ -468,4 +469,351 @@ fn a_server_uses_a_connection_id_from_one_local_address_only() {
     let server = network.server.conn();
     assert_eq!(server.local_socket(), SocketId(1));
     assert_ne!(server.path.remote_id, old);
+}
+
+/// RFC 9000 §5.1.1: a server that has no connection ID left for the new address
+/// can never answer there.
+#[test]
+fn a_client_moves_only_if_the_server_can_follow() {
+    let mut network = with_sockets(server_config());
+    network.run(ms(200));
+    // As if the server had acknowledged no other connection ID.
+    let client = network.client.conn();
+    client.local_ids = LocalIds::new(client.used_local_id, ResetToken::new([0; 16]));
+    assert!(!move_client(&mut network));
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, pattern(5000));
+    network.run(Duration::from_secs(1));
+    assert_eq!(network.server.received[&id], (pattern(5000), true));
+    assert!(!move_client(&mut network));
+
+    // It takes the chance when the path is gone.
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, pattern(5000));
+    let start = network.now;
+    while !move_client(&mut network) {
+        assert!(network.now < start + Duration::from_secs(5));
+        network.run_with(ms(10), &mut |_| false);
+    }
+    assert!(network.now > start + ms(100));
+    network.run(Duration::from_secs(3));
+    assert_eq!(network.server.received[&id], (pattern(5000), true));
+    assert_eq!(network.server.conn().remote_address(), address(MOVED));
+}
+
+/// The probe of the preferred address may take a connection ID too.
+#[test]
+fn a_move_goes_before_the_preferred_address() {
+    for spare in 1..=3 {
+        let mut network = with_sockets(preferring());
+        let end = network.now + ms(200);
+        network.run_until(end, &mut |_| true, &mut |network| {
+            network.client.conn().is_confirmed
+        });
+        // As if the server had acknowledged this many other connection IDs.
+        let client = network.client.conn();
+        assert!(client.other.is_some());
+        let token = ResetToken::new([0; 16]);
+        client.local_ids = LocalIds::new(client.used_local_id, token);
+        for sequence in 1..=spare {
+            let id = ConnectionId::new(&[sequence; 8]).unwrap();
+            client.local_ids.issue(&[(id, token)]);
+            client.local_ids.on_ack(sequence.into());
+        }
+        assert_eq!(move_client(&mut network), spare > 1);
+        assert_eq!(network.client.conn().other.is_some(), spare != 2);
+    }
+}
+
+#[test]
+fn a_client_that_keeps_moving_still_reaches_the_preferred_address() {
+    let mut network = with_sockets(preferring());
+    network.client_sockets.push(address("192.0.2.1:50002"));
+    let end = network.now + ms(200);
+    network.run_until(end, &mut |_| true, &mut |network| {
+        network.client.conn().is_confirmed
+    });
+    let now = network.now;
+    let client = network.client.conn();
+    assert!(client.other.is_some());
+    assert!(client.change_local_address(now, SocketId(1)));
+    assert!(client.change_local_address(now, SocketId(2)));
+    // Neither side has a connection ID left for the probe.
+    assert!(client.other.is_none());
+    network.run(Duration::from_secs(3));
+    let client = network.client.conn();
+    assert_eq!(client.remote_address(), address(PREFERRED));
+    assert_eq!(client.local_socket(), SocketId(2));
+}
+
+/// What arrives late at a socket that the client left does not show whether the
+/// server followed it further.
+#[test]
+fn late_answers_do_not_settle_a_move() {
+    let mut network = with_sockets(server_config());
+    network.client_sockets.push(address("192.0.2.1:50002"));
+    network.run(ms(200));
+    assert!(move_client(&mut network));
+    network.run(ms(15));
+    assert_eq!(network.server.conn().path.remote_id, 1);
+    let now = network.now;
+    let client = network.client.conn();
+    assert!(client.change_local_address(now, SocketId(2)));
+    let received = network.client.conn().active_at;
+    network.run(ms(8));
+    let client = network.client.conn();
+    assert!(client.active_at > received && client.unseen_ids == 2);
+    network.run(ms(200));
+    assert_eq!(network.client.conn().unseen_ids, 0);
+}
+
+#[test]
+fn a_move_back_counts_as_seen() {
+    let mut network = with_sockets(server_config());
+    network.run(ms(200));
+    assert!(move_client(&mut network));
+    network.run(ms(50));
+    let now = network.now;
+    let client = network.client.conn();
+    assert!(client.unseen_ids == 0 && client.change_local_address(now, SocketId(0)));
+    network.run(ms(50));
+    // The server still had a connection ID for this address.
+    assert_eq!(network.server.conn().path.remote_id, 0);
+    assert_eq!(network.client.conn().unseen_ids, 0);
+}
+
+#[test]
+fn the_probe_waits_for_a_connection_id_of_the_server() {
+    let mut network = with_sockets(preferring());
+    let end = network.now + ms(200);
+    network.run_until(end, &mut |_| true, &mut |network| {
+        network.client.conn().is_confirmed
+    });
+    let ids = &mut network.client.conn().remote_ids;
+    // As if other paths used all but one: two of the five are in use.
+    for _ in 0..2 {
+        assert!(ids.take().is_some());
+    }
+    assert!(move_client(&mut network));
+    assert!(network.client.conn().other.is_none());
+    network.run(Duration::from_secs(3));
+    let client = network.client.conn();
+    assert_eq!(client.remote_address(), address(PREFERRED));
+}
+
+/// Has the client replace its connection IDs.
+fn renew_ids(network: &mut Network) {
+    let now = network.now;
+    let client = &mut network.client;
+    let handle = *client.connections.keys().next().unwrap();
+    let event = client.endpoint.renew_ids(handle).unwrap();
+    client.conn().handle_event(now, event);
+}
+
+/// A client that moved and has sockets for more, with a server that stores this
+/// many connection IDs.
+fn moved_once(limit: u64) -> Network {
+    let mut network = with_sockets(server_config());
+    let port = |port| SocketAddr::new(address(CLIENT).ip(), port);
+    network.client_sockets.extend((1..=9).map(port));
+    network.run(ms(200));
+    network.client.conn().local_ids.set_limit(limit);
+    renew_ids(&mut network);
+    network.run(Duration::from_secs(1));
+    assert_eq!(
+        network.server.conn().remote_ids.known().count(),
+        limit as usize
+    );
+    assert!(move_client(&mut network));
+    network
+}
+
+/// While the server keeps the path before the move, that one may need another
+/// connection ID too.
+#[test]
+fn a_client_that_replaced_its_ids_moves_only_where_the_server_follows() {
+    for (limit, moves_back) in (2..=5).flat_map(|limit| [(limit, false), (limit, true)]) {
+        let case = std::format!("{limit} {moves_back}");
+        let mut network = moved_once(limit);
+        network.run(ms(50));
+        let now = network.now;
+        let client = network.client.conn();
+        // With a limit of 2, the server has none for this yet.
+        if moves_back && client.change_local_address(now, SocketId(0)) {
+            network.run(ms(50));
+        }
+        renew_ids(&mut network);
+        network.run(ms(50));
+        let now = network.now;
+        let client = network.client.conn();
+        let sockets = (2..=10).map(SocketId);
+        let count = sockets
+            .take_while(|socket| client.change_local_address(now, *socket))
+            .count();
+        assert!(count > 0, "{case}");
+        // The client closed the other sockets.
+        let last = network.client_sockets[count];
+        network.run_with(ms(200), &mut |packet| {
+            [packet.from, packet.to].contains(&last)
+        });
+        assert_eq!(network.server.conn().remote_address(), last, "{case}");
+        assert!(network.server.conn().path.is_validated, "{case}");
+    }
+}
+
+/// The client sees only the connection ID of the path in use, and takes those
+/// after it for unused.
+#[test]
+fn a_server_gives_the_path_in_use_a_later_id() {
+    for limit in 2..=5 {
+        let mut network = moved_once(limit);
+        // The server cannot be sure of the new address yet.
+        let is_lost = |packet: &mut network::Packet| packet.to == address(MOVED);
+        network.run_with(ms(15), &mut |packet| !is_lost(packet));
+        renew_ids(&mut network);
+        network.run_with(ms(15), &mut |packet| !is_lost(packet));
+        let server = network.server.conn();
+        let other = server.other.as_ref().unwrap();
+        assert!(!server.path.is_validated);
+        assert!(server.path.remote_id > other.remote_id, "{limit}");
+        assert!(server.remote_ids.get(other.remote_id).is_some(), "{limit}");
+
+        // All others come back in the end.
+        network.run(Duration::from_secs(5));
+        let spare = limit as usize - 1;
+        let ids = &network.client.conn().local_ids;
+        assert!(ids.has_spare(spare - 1) && !ids.has_spare(spare), "{limit}");
+    }
+}
+
+#[test]
+fn the_last_id_is_for_the_path_in_use() {
+    let mut network = moved_once(3);
+    network.run_with(ms(15), &mut |packet| packet.to != address(MOVED));
+    let server = network.server.conn();
+    assert!(server.other.is_some() && !server.path.is_validated);
+    let only = NewConnectionId {
+        sequence: 50,
+        retire_prior_to: 50,
+        id: ConnectionId::new(&[50; 8]).unwrap(),
+        reset_token: ResetToken::new([50; 16]),
+    };
+    server.remote_ids.on_new(&only).unwrap();
+    server.replace_ids().unwrap();
+    assert!(server.path.remote_id == 50 && server.other.is_none());
+}
+
+#[test]
+fn a_probe_goes_on_with_another_id() {
+    let mut network = with_sockets(preferring());
+    let end = network.now + ms(200);
+    network.run_until(
+        end,
+        &mut |packet| packet.to != address(PREFERRED),
+        &mut |network| network.client.conn().is_confirmed,
+    );
+    let old = network.client.conn().other.as_ref().unwrap().remote_id;
+    let now = network.now;
+    let server = &mut network.server;
+    let handle = *server.connections.keys().next().unwrap();
+    let event = server.endpoint.renew_ids(handle).unwrap();
+    server.conn().handle_event(now, event);
+    network.run_with(ms(40), &mut |packet| packet.to != address(PREFERRED));
+    let other = network.client.conn().other.as_ref().unwrap();
+    assert!(other.remote_id > old);
+    network.run(Duration::from_secs(3));
+    let client = network.client.conn();
+    assert_eq!(client.remote_address(), address(PREFERRED));
+}
+
+/// Nothing is in flight that would show that the new socket does not work, and
+/// the server needs no other connection ID for the earlier address.
+#[test]
+fn an_idle_client_leaves_a_socket_that_stopped_working() {
+    let mut network = moved_once(2);
+    network.run(ms(100));
+    let start = network.now;
+    let mut sent = 0;
+    while !{
+        let now = network.now;
+        let client = network.client.conn();
+        client.change_local_address(now, SocketId(0))
+    } {
+        assert!(network.now < start + Duration::from_secs(2));
+        network.run_with(ms(10), &mut |packet| {
+            sent += usize::from(packet.from == address(MOVED));
+            ![packet.from, packet.to].contains(&address(MOVED))
+        });
+    }
+    // Attempts do not add to the probes.
+    assert!((1..10).contains(&sent), "{sent}");
+    network.run(ms(50));
+    assert_eq!(network.server.conn().remote_address(), address(CLIENT));
+    assert!(network.server.conn().path.is_validated);
+}
+
+/// The answers to probes may lead to the next attempt.
+#[test]
+fn a_client_that_waits_for_ids_keeps_quiet() {
+    let mut network = with_sockets(server_config());
+    network.run(ms(200));
+    let client = network.client.conn();
+    client.local_ids = LocalIds::new(client.used_local_id, ResetToken::new([0; 16]));
+    let mut sent = 0;
+    for _ in 0..1000 {
+        assert!(!move_client(&mut network));
+        network.run_with(ms(1), &mut |_| {
+            sent += 1;
+            true
+        });
+    }
+    assert!((1..40).contains(&sent), "{sent}");
+}
+
+/// The server stores few connection IDs, datagrams get lost, and every third
+/// socket does not work at all.
+#[test]
+fn a_client_that_moves_too_fast_for_the_server_is_not_lost() {
+    for seed in 0..100 {
+        let mut rng = loss::Rng::new(seed);
+        let mut network = with_sockets(server_config());
+        let port = |port| SocketAddr::new(address(CLIENT).ip(), port);
+        network.client_sockets = (1..=29).map(port).collect();
+        network.run(ms(200));
+        network.client.conn().local_ids.set_limit(2);
+        let id = network.client.conn().open(Dir::Bidi).unwrap();
+        network.client.send(id, pattern(100_000));
+        for socket in 1..=29 {
+            let now = network.now;
+            let client = network.client.conn();
+            client.change_local_address(now, SocketId(socket));
+            // The client closed the sockets that it left.
+            let current = match client.local_socket() {
+                SocketId(0) => address(CLIENT),
+                SocketId(socket) => port(socket as u16),
+            };
+            let works = current.port() % 3 != 0;
+            let time = ms(1 + rng.below(200));
+            network.run_with(time, &mut |packet| {
+                let is_open = [packet.from, packet.to].contains(&current);
+                is_open && works && rng.below(10) > 0
+            });
+        }
+        let is_broken = |a: SocketAddr| a.ip() == address(CLIENT).ip() && a.port() % 3 == 0;
+        // A stall would last until the idle timeout.
+        let start = network.now;
+        while network.client.conn().local_socket() != SocketId(29) {
+            assert!(network.now < start + Duration::from_secs(20), "seed {seed}");
+            let now = network.now;
+            let client = network.client.conn();
+            client.change_local_address(now, SocketId(29));
+            network.run_with(ms(10), &mut |packet| {
+                !is_broken(packet.from) && !is_broken(packet.to)
+            });
+        }
+        network.run(Duration::from_secs(20));
+        let received = &network.server.received[&id];
+        assert!(*received == (pattern(100_000), true), "seed {seed}");
+        assert_eq!(network.server.is_lost(), None, "seed {seed}");
+    }
 }

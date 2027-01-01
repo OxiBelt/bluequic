@@ -137,6 +137,7 @@ impl Connection {
         }
         lane.path.challenge = None;
         lane.other = None;
+        lane.owes_probe = false;
         lane.responses.clear();
         lane.paced_until = None;
         let id = PathId(id);
