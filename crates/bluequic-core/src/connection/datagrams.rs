@@ -86,7 +86,7 @@ impl Connection {
     /// Whether an acknowledgment should wait for the packet after the next one,
     /// because the next datagram needs the `room`. One that `is_due` waits only
     /// if the last one already took the place of the datagram, so the two take
-    /// turns.
+    /// turns. An MTU probe may go between them.
     pub(super) fn acknowledgment_waits(&mut self, room: usize, is_due: bool) -> bool {
         let is_postponed = core::mem::take(&mut self.datagrams.is_postponed);
         let room = room.min(self.max_sent_frame());

@@ -156,8 +156,11 @@ impl Connection {
                 return self.write_close(now, out);
             }
             if size == 0 {
+                // After other datagrams, one of a larger size may be waiting for
+                // the next batch.
+                let lacks_data = permit == Permit::Data && index == 0;
                 let congestion = &mut self.path.state.congestion;
-                congestion.set_app_limited(now, permit == Permit::Data);
+                congestion.set_app_limited(now, lacks_data);
                 break;
             }
             self.path.state.congestion.set_app_limited(now, false);

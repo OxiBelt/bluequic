@@ -274,6 +274,24 @@ fn a_batch_ends_before_a_larger_datagram() {
     assert!(!connection.datagrams.has_pending());
 }
 
+/// A sender that stops a batch because the next datagram is larger has data
+/// (RFC 9002 §7.8).
+#[test]
+fn the_end_of_a_batch_is_no_lack_of_data() {
+    let mut network = connected();
+    network.run(ms(500));
+    let (now, mut out) = (network.now, Vec::new());
+    let connection = network.client.conn();
+    connection.send_datagram(&[1; 700], 0).unwrap();
+    connection.send_datagram(&[2; 1000], 0).unwrap();
+    for is_last in [false, false, true] {
+        let transmit = connection.poll_transmit(now, &mut out, 10);
+        assert_eq!(transmit.is_none(), is_last);
+        let congestion = &connection.path.state.congestion;
+        assert_eq!(congestion.is_app_limited(), is_last);
+    }
+}
+
 #[test]
 fn priorities_order_datagrams_and_streams() {
     let mut network = connected();

@@ -245,6 +245,11 @@ impl Congestion {
         algorithm.set_max_datagram_size(size.into());
     }
 
+    #[cfg(all(test, feature = "testing"))]
+    pub(crate) const fn is_app_limited(&self) -> bool {
+        self.app_limited
+    }
+
     /// Notes whether the sender has not enough data to use the window.
     pub(crate) fn set_app_limited(&mut self, now: Instant, app_limited: bool) {
         self.app_limited = app_limited;
