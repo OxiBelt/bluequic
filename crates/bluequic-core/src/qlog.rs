@@ -32,6 +32,7 @@ mod header;
 mod json;
 mod trace;
 
+pub(crate) use json::Json;
 pub use json::{Array, Hex, Object, Value};
 pub use trace::Trace;
 

@@ -363,8 +363,28 @@ the draft in their event schemas, and change with the documents.
   still for diagnostics and not for everyone.
 - **Other layers** add their events to the same log through `Connection::qlog`.
 
-Each public call logs what it changed by comparing the state of the connection
-with what the log told last. So the state machines do not know about qlog.
+Most events are changes of a state that the connection has anyway. The end of
+each public call finds them by comparing that state with what the log told last,
+so the state machines do not know about qlog. What leaves no state behind is
+logged where it happens: packets and what became of them, the peer's parameters,
+and why the connection ended.
+
+The documents have no words for some extensions. What a log says about them is
+still valid under the schema or uses its points for additions:
+
+- Frames without a name there, such as those of RFC 10069 and ACK_FREQUENCY, are
+  `unknown` frames with their type and bytes. A PATH_NEW_CONNECTION_ID frame shows
+  its length only, because it holds a stateless reset token. Transport parameters
+  without a name are `unknown_parameters`.
+- Each path has packet numbers, loss recovery and congestion control of its own,
+  and events that the documents tie to no path are about one of them. So they have
+  the field `tuple` too, unless its addresses are still those of the handshake,
+  and `tuple_assigned` has the field `path_id` for paths other than path 0.
+- The states of congestion control are those of its algorithm: HyStart++ adds
+  `conservative_slow_start`, and BBR has the states of its draft.
+
+A client that starts again in another version after a Version Negotiation packet
+goes on in the same log.
 
 ## The Tokio I/O layer
 
@@ -646,7 +666,7 @@ contradiction.
 | Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included; tests simulate one with two Tokio servers, also for several paths |
 | Multiple paths (RFC 10069) | Implemented; tested on simulated networks and over loopback, with browntls and with the `testing` session. Not yet tested with another implementation |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
-| Logs in the qlog format | The format, and the events of a connection's start, versions, parameters, state and end. Events of packets, recovery, streams and paths do not exist yet, and `bluequic-tokio` does not take the records yet. |
+| Logs in the qlog format | The format, and the events of a connection's start, versions, parameters, state and end, of packets and their frames, keys, loss recovery and congestion control. Events of streams, timers and path validation do not exist yet, and `bluequic-tokio` does not take the records yet. |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |
 | Receive Timestamps (draft-ietf-quic-receive-ts-04) | Implemented; tested on a simulated network, and with the kernel's times on loopback, between bluequic endpoints only |

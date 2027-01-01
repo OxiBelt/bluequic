@@ -14,7 +14,7 @@ mod mtu;
 mod outages;
 
 /// The address of the client's second and third socket.
-const SECOND: &str = "203.0.113.7:40000";
+pub(super) const SECOND: &str = "203.0.113.7:40000";
 const THIRD: &str = "203.0.113.8:40000";
 
 const FIRST_PATH: PathId = PathId(1);
@@ -23,7 +23,7 @@ fn with_paths(max_paths: u32) -> Arc<TransportConfig> {
     transport(|config| config.max_paths = NonZeroU32::new(max_paths))
 }
 
-fn configs(client: u32, server: u32) -> (ServerConfig, ClientConfig) {
+pub(super) fn configs(client: u32, server: u32) -> (ServerConfig, ClientConfig) {
     let mut server_config = server_config();
     server_config.transport = with_paths(server);
     let mut client_config = client_config();
@@ -47,7 +47,7 @@ fn local(socket: u64) -> LocalAddress {
     }
 }
 
-fn open(network: &mut Network, socket: u64) -> Result<PathId, OpenPathError> {
+pub(super) fn open(network: &mut Network, socket: u64) -> Result<PathId, OpenPathError> {
     let now = network.now;
     let client = network.client.conn();
     client.open_path(now, local(socket), address(SERVER))

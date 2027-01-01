@@ -4,6 +4,8 @@ use core::time::Duration;
 
 use super::pacer::rate_of;
 use super::{Acked, Controller, MAX_WINDOW, Packet, Signal, initial_window, min_window};
+#[cfg(feature = "qlog")]
+use super::{Traits, classic_state};
 use crate::time::Instant;
 
 /// The state of NewReno. Sizes are in bytes.
@@ -95,5 +97,20 @@ impl Controller for NewReno {
         self.window = min_window(self.max_datagram_size);
         self.recovery_start = None;
         self.acked = 0;
+    }
+
+    #[cfg(feature = "qlog")]
+    fn traits(&self) -> Traits {
+        Traits {
+            name: "newreno",
+            min_window: min_window(self.max_datagram_size),
+            loss_reduction: 0.5,
+        }
+    }
+
+    #[cfg(feature = "qlog")]
+    fn state_name(&self, newest_acked: Option<Instant>) -> &'static str {
+        let is_slow_start = self.window < self.threshold;
+        classic_state(self.recovery_start, newest_acked, is_slow_start)
     }
 }

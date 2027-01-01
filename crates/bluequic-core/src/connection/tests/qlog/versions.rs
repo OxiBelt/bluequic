@@ -1,5 +1,6 @@
 //! Versions of QUIC in the logs.
 
+use super::packets::keys;
 use super::*;
 use crate::config::ServerVersions;
 
@@ -56,6 +57,12 @@ fn a_compatible_version_is_logged_when_it_is_known() {
         assert_eq!(declared(log, "local"), [own]);
     }
     assert_eq!(declared(&client, "remote"), ["v2"]);
+    // Each version has Initial keys of its own, and all of them go at once.
+    for log in [&client, &server] {
+        let initial = keys(log).into_iter().filter(|key| key.contains("initial"));
+        let signs: String = initial.filter_map(|key| key.chars().next()).collect();
+        assert_eq!(signs, "++++--");
+    }
 }
 
 #[test]
@@ -82,4 +89,7 @@ fn a_second_attempt_goes_on_in_the_same_log() {
     let parameters = data(&client, "quic:parameters_set");
     let id = &parameters.last().unwrap()["original_destination_connection_id"];
     assert_eq!(id.text(), group);
+    let initial = ["+client_initial tls", "+server_initial tls"];
+    let gone = ["-client_initial tls", "-server_initial tls"];
+    assert_eq!(keys(&client)[..6], [initial, gone, initial].concat());
 }

@@ -106,6 +106,8 @@ pub use keys::{
     DirectionalKeys, HeaderKey, KeyChange, KeyUpdate, Keys, PacketKey, PacketKeys, SAMPLE_LEN,
     TAG_LEN,
 };
+#[cfg(feature = "qlog")]
+pub(crate) use protection::{KeysForLog, PhasesForLog};
 pub use protection::{OpenError, OpenedPacket, PacketProtection, SealError, UnprotectedHeader};
 
 /// The keys that protect a packet (RFC 9001 §2.1).

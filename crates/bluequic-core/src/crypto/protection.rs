@@ -17,6 +17,8 @@ use crate::types::Side;
 mod extended;
 mod phases;
 
+#[cfg(feature = "qlog")]
+pub(crate) use phases::PhasesForLog;
 use phases::{KeyPhases, PhaseError, Upcoming};
 
 /// The length of the longest encoded packet number, which the position of the
@@ -791,6 +793,17 @@ impl PacketProtection {
         }
     }
 
+    /// Which keys exist, for the log.
+    #[cfg(feature = "qlog")]
+    pub(crate) fn keys_for_log(&self) -> KeysForLog {
+        KeysForLog {
+            initial: self.initial.is_some(),
+            zero_rtt: self.zero_rtt.is_some(),
+            handshake: self.handshake.is_some(),
+            one_rtt: self.one_rtt.as_ref().map(|keys| keys.phases.for_log()),
+        }
+    }
+
     /// When [`Self::handle_timeout`] next has keys to discard.
     pub fn poll_timeout(&self) -> Option<Instant> {
         let zero_rtt = match &self.zero_rtt {
@@ -814,6 +827,16 @@ impl PacketProtection {
             keys.phases.expire(now);
         }
     }
+}
+
+/// Which keys a [`PacketProtection`] has.
+#[cfg(feature = "qlog")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeysForLog {
+    pub(crate) initial: bool,
+    pub(crate) zero_rtt: bool,
+    pub(crate) handshake: bool,
+    pub(crate) one_rtt: Option<PhasesForLog>,
 }
 
 impl fmt::Debug for PacketProtection {

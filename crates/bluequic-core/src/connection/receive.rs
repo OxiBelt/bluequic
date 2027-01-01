@@ -34,15 +34,16 @@ struct Meta {
     /// When it arrived, for the peer.
     #[cfg(feature = "receive-timestamps")]
     received_at: Instant,
+    had_to_wait: bool,
 }
 
 /// An opened packet that is being processed.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Opened {
-    level: EncryptionLevel,
-    number: u64,
+    pub(super) level: EncryptionLevel,
+    pub(super) number: u64,
     pub(super) dst_id: ConnectionId,
-    key_generation: u64,
+    pub(super) key_generation: u64,
 }
 
 impl Connection {
@@ -58,11 +59,16 @@ impl Connection {
             waited: Duration::ZERO,
             #[cfg(feature = "receive-timestamps")]
             received_at: datagram.received_at.min(now),
+            had_to_wait: false,
         };
+        self.log_datagram_received(meta.datagram_len, meta.ecn);
         if matches!(self.state, State::Draining { .. } | State::Drained) {
+            self.log_dropped(meta.addresses, None, meta.datagram_len, "general");
             return false;
         }
         let Ok(is_new_path) = self.select_for(&datagram.data, meta.addresses) else {
+            let trigger = "connection_unknown";
+            self.log_dropped(meta.addresses, None, meta.datagram_len, trigger);
             return false;
         };
         let is_genuine = self.on_datagram_of_path(now, meta, datagram.data, is_new_path);
@@ -82,6 +88,7 @@ impl Connection {
         is_new: bool,
     ) -> bool {
         if !self.accepts_from(&meta.addresses) {
+            self.log_dropped(meta.addresses, None, meta.datagram_len, "rejected");
             return false;
         }
         if self.path.addresses.matches(&meta.addresses) {
@@ -95,7 +102,8 @@ impl Connection {
         if let Ok(header @ InvariantHeader::Long { version, .. }) = InvariantHeader::parse(&data)
             && version == Version::NEGOTIATION
         {
-            self.on_version_negotiation(now, header);
+            self.log_version_negotiation(meta.addresses, &header, meta.datagram_len);
+            self.on_version_negotiation(now, &header);
             return false;
         }
         // Opening packets changes them.
@@ -110,6 +118,8 @@ impl Connection {
             rest = next;
             // RFC 9000 §12.2: other packets do not belong to the connection.
             if *first_dst_id.get_or_insert(packet.dst_cid) != packet.dst_cid {
+                let trigger = "connection_unknown";
+                self.log_dropped(meta.addresses, Some(&packet), packet.len, trigger);
                 continue;
             }
             match self.on_packet(now, meta, &packet, bytes) {
@@ -120,6 +130,9 @@ impl Connection {
                     break;
                 }
             }
+        }
+        if !rest.is_empty() && !self.is_closed() {
+            self.log_dropped(meta.addresses, None, rest.len(), "invalid");
         }
         if is_new {
             if !is_genuine {
@@ -134,6 +147,7 @@ impl Connection {
             let is_token =
                 |&(remote, expected)| remote == meta.addresses.remote && token == Some(expected);
             if self.reset_tokens.iter().any(is_token) {
+                self.log_reset(meta.addresses, Some((meta.datagram_len, token)));
                 self.on_reset(now);
                 return false;
             }
@@ -157,6 +171,7 @@ impl Connection {
                 waited: now.saturating_duration_since(waiting.since),
                 #[cfg(feature = "receive-timestamps")]
                 received_at: waiting.received_at,
+                had_to_wait: true,
             };
             let id_len = self.endpoint.connection_id_len;
             // They are of the handshake, or came right after it.
@@ -186,9 +201,13 @@ impl Connection {
                 token,
             } => {
                 if !self.versions.accepts_retry(*version) {
+                    self.log_dropped(meta.addresses, Some(packet), packet.len, "unsupported");
                     return Ok(false);
                 }
+                let before = self.retry_src_id;
                 self.on_retry(now, *src_cid, bytes, &bytes[token.clone()])?;
+                let is_used = before != self.retry_src_id;
+                self.log_retry(meta.addresses, packet, bytes, is_used);
                 return Ok(false);
             }
             PacketKind::Long {
@@ -199,6 +218,7 @@ impl Connection {
                 ..
             } => {
                 if !self.versions.accepts(self.side, *ty, *version) {
+                    self.log_dropped(meta.addresses, Some(packet), packet.len, "unsupported");
                     return Ok(false);
                 }
                 if *ty == LongType::Initial {
@@ -211,6 +231,7 @@ impl Connection {
                 if (is_initial && (is_too_small || has_token))
                     || self.peer_src_id.is_some_and(|id| id != *src_cid)
                 {
+                    self.log_dropped(meta.addresses, Some(packet), packet.len, "invalid");
                     return Ok(false);
                 }
                 Some(*src_cid)
@@ -224,6 +245,7 @@ impl Connection {
         // Each version has Initial keys of its own.
         let other_version = initial_version.filter(|version| *version != self.versions.current());
         if other_version.is_some_and(|version| !self.prepare_version(version)) {
+            self.log_dropped(meta.addresses, Some(packet), packet.len, "unsupported");
             return Ok(false);
         }
         let received = &self.spaces[space as usize].received;
@@ -257,14 +279,30 @@ impl Connection {
                         received_at: meta.received_at,
                         packet: bytes.to_vec(),
                     });
+                    // It can wait again, which is nothing new.
+                    if !meta.had_to_wait {
+                        self.log_buffered(meta.addresses, packet);
+                    }
+                } else {
+                    let trigger = "keys_unavailable";
+                    self.log_dropped(meta.addresses, Some(packet), packet.len, trigger);
                 }
                 return Ok(false);
             }
             Err(OpenError::Fatal(error)) => return Err(error),
-            Err(_) => return Ok(false),
+            Err(error) => {
+                let trigger = match error {
+                    OpenError::KeysUnavailable => "keys_unavailable",
+                    OpenError::AuthenticationFailed => "decryption_failure",
+                    _ => "invalid",
+                };
+                self.log_dropped(meta.addresses, Some(packet), packet.len, trigger);
+                return Ok(false);
+            }
         };
         // Only now, or the time it takes would tell (RFC 9001 §9.5).
         if received.is_duplicate(number) {
+            self.log_dropped(meta.addresses, Some(packet), packet.len, "duplicate");
             return Ok(true);
         }
 
@@ -296,6 +334,14 @@ impl Connection {
             dst_id: packet.dst_cid,
             key_generation: opened.key_generation,
         };
+        self.log_received(
+            meta.addresses,
+            meta.had_to_wait,
+            packet,
+            number_offset,
+            bytes,
+            opened.payload.clone(),
+        );
         self.on_payload(now, meta, packet, &bytes[opened.payload])?;
         Ok(true)
     }
@@ -532,6 +578,7 @@ impl Connection {
 
     /// Acts on what became of sent packets.
     pub(super) fn on_outcome(&mut self, now: Instant, space: Space, outcome: &Outcome) {
+        self.log_outcome(space, outcome);
         for frame in &outcome.acked {
             match frame {
                 SentFrame::Ack { largest, .. } if space != Space::Data => {
@@ -560,6 +607,7 @@ impl Connection {
 
     /// Prepares what replaces lost frames.
     pub(super) fn on_lost_frames(&mut self, space: Space, lost: &[SentFrame]) {
+        self.log_retransmits(lost);
         for frame in lost {
             match frame {
                 SentFrame::Crypto(range) => {

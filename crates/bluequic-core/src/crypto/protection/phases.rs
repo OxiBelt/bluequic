@@ -155,7 +155,27 @@ pub(super) struct KeyPhases {
     acknowledged: Option<Instant>,
 }
 
+/// The generations of 1-RTT keys that exist.
+#[cfg(feature = "qlog")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PhasesForLog {
+    pub(crate) generation: u64,
+    /// Whether the peer's keys of the generation before are kept.
+    pub(crate) has_previous: bool,
+    /// Whether the peer uses the current generation.
+    pub(crate) peer_follows: bool,
+}
+
 impl KeyPhases {
+    #[cfg(feature = "qlog")]
+    pub(super) fn for_log(&self) -> PhasesForLog {
+        PhasesForLog {
+            generation: self.generation,
+            has_previous: self.previous.is_some(),
+            peer_follows: self.receiving.is_used,
+        }
+    }
+
     /// Starts with the first 1-RTT keys, at key phase 0.
     pub(super) fn new(
         local: Box<dyn PacketKey>,

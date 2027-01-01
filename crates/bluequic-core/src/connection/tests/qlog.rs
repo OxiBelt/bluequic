@@ -6,6 +6,10 @@ use super::*;
 use crate::qlog::{Config, Importance};
 use crate::types::{Side, Version};
 
+#[cfg(all(feature = "ack-frequency", feature = "extended-key-update"))]
+mod extensions;
+mod multipath;
+mod packets;
 mod records;
 mod versions;
 
@@ -431,6 +435,13 @@ fn a_log_that_nobody_takes_stays_small() {
     let mut network = network(server_config(), &config);
     network.connect(client_config());
     network.run(ms(200));
+    let id = network.client.conn().open(Dir::Bidi).unwrap();
+    network.client.send(id, pattern(500_000));
+    network.run(ms(5000));
+    assert!(network.server.received[&id].1);
+    let now = network.now;
+    let capacity = network.client.conn().qlog(now).unwrap().capacity();
+    assert!(capacity <= 4000, "{capacity}");
     let log = take(network.client.conn());
     assert!(log.len() < 1200, "{}", log.len());
     let log = records(&log);

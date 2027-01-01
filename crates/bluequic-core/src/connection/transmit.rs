@@ -25,7 +25,7 @@ const MIN_ROOM: usize = 48;
 const ACK_ONLY_LIMIT: u32 = 20;
 /// The exponent of the ACK Delay field: the default that the transport
 /// parameters of this endpoint leave.
-const ACK_DELAY_EXPONENT: u8 = 3;
+pub(super) const ACK_DELAY_EXPONENT: u8 = 3;
 /// For how many addresses besides that of the current path a token is good.
 const MAX_TOKEN_ADDRESSES: usize = 7;
 /// How much longer than the connection ID a short header packet is at least,
@@ -126,6 +126,9 @@ impl Connection {
             }
             _ => None,
         };
+        if let Some(transmit) = &transmit {
+            self.log_datagrams_sent(transmit);
+        }
         self.select_first();
         self.check_wanted_path();
         self.update_reset_tokens();
@@ -573,7 +576,7 @@ impl Connection {
         packet.is_ack_eliciting = true;
         packet.is_marked = self.path.state.ecn.codepoint().is_some();
         out.resize(end, 0);
-        if !self.seal(now, &packet, out) {
+        if !self.seal(now, &packet, out, self.path.addresses) {
             return 0;
         }
         packet.set_fingerprint(out);
@@ -606,7 +609,7 @@ impl Connection {
         self.write_path_frames(out, limit - TAG_LEN, to, &mut packet);
         packet.is_ack_eliciting = true;
         out.resize(limit, 0);
-        if !self.seal(now, &packet, out) {
+        if !self.seal(now, &packet, out, to) {
             out.clear();
             return None;
         }
@@ -656,7 +659,7 @@ impl Connection {
             if is_last && has_initial && self.side.is_client() {
                 out.resize(limit.max(out.len()), 0);
             }
-            if !self.seal(now, &packet, out) {
+            if !self.seal(now, &packet, out, self.path.addresses) {
                 out.truncate(packet.start);
                 continue;
             }
@@ -752,7 +755,7 @@ impl Connection {
             out.resize(MIN_DATAGRAM - TAG_LEN, 0);
         }
         self.reserve_tag(&packet, &mut out);
-        assert!(self.seal(now, &packet, &mut out));
+        assert!(self.seal(now, &packet, &mut out, self.path.addresses));
         let path = &mut self.path.state;
         self.recovery.on_sent(level.into(), None, false, path);
         out
@@ -786,11 +789,14 @@ impl Connection {
 
     /// Protects a packet that ends `out`. Closes the connection if that fails,
     /// and returns whether it went well.
-    fn seal(&mut self, now: Instant, packet: &OpenPacket, out: &mut [u8]) -> bool {
+    ///
+    /// `to` is the path that it takes.
+    fn seal(&mut self, now: Instant, packet: &OpenPacket, out: &mut [u8], to: Addresses) -> bool {
         if packet.level != EncryptionLevel::OneRtt {
             LongHeader::set_length(out, packet.number_offset);
         }
         let offset = packet.number_offset - packet.start;
+        self.log_plaintext(packet.level, &out[packet.start..], offset);
         let (number, out) = (packet.number, &mut out[packet.start..]);
         let result = if packet.level == EncryptionLevel::OneRtt {
             let path = self.control.id;
@@ -799,7 +805,10 @@ impl Connection {
             self.protection.seal(packet.level, number, out, offset)
         };
         let error = match result {
-            Ok(()) => return true,
+            Ok(()) => {
+                self.log_sent(packet.level, packet.number, packet.is_ack_eliciting, to);
+                return true;
+            }
             Err(SealError::LimitReached) => TransportError::new(
                 TransportErrorCode::AEAD_LIMIT_REACHED,
                 "the keys are used up",
@@ -821,7 +830,7 @@ impl Connection {
         out: &mut [u8],
         is_padded: bool,
     ) -> bool {
-        if !self.seal(now, &packet, out) {
+        if !self.seal(now, &packet, out, self.path.addresses) {
             return false;
         }
         packet.set_fingerprint(out);

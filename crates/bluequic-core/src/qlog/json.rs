@@ -39,6 +39,24 @@ impl<T: Encode + ?Sized> Value for T {}
 #[derive(Clone, Copy, Debug)]
 pub struct Hex<'a>(pub &'a [u8]);
 
+/// A value that is JSON already.
+#[derive(Debug, Default)]
+pub(crate) struct Json(Vec<u8>);
+
+impl Json {
+    pub(crate) fn array(write: impl FnOnce(&mut Array<'_>)) -> Self {
+        let mut out = Vec::new();
+        Array::write(&mut out, write);
+        Self(out)
+    }
+}
+
+impl Encode for Json {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0);
+    }
+}
+
 /// Appends formatted text that needs no escapes.
 struct Plain<'a>(&'a mut Vec<u8>);
 
