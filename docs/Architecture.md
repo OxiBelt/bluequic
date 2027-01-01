@@ -57,10 +57,15 @@ to the facade in the change that adds it to one of those crates;
 | `key-log` | `bluequic-tls` | Session secrets for diagnostics; not for production |
 | `zlib`, `brotli`, `zstd` | `bluequic-tls` | Certificate compression with titanium-press (`bluequic::tls::compress`) |
 | `extended-key-update` | all | [Extended Key Update](#extended-key-update), for browntls configurations that ask for it |
+| `ack-frequency` | `bluequic-core` | The ACK Frequency extension: endpoints ask their peers for fewer acknowledgments |
+| `receive-timestamps` | `bluequic-core` | The Receive Timestamps extension: endpoints ask their peers when packets arrived |
 | `testing` | `bluequic-core` only | The session without security; the facade does not offer it |
 
 `tls` is a default because QUIC cannot run without a cryptographic handshake
 (RFC 9000 §7). An application with its own session turns the defaults off.
+
+`ack-frequency` and `receive-timestamps` are off by default because their
+specifications are Internet-Drafts, whose code points may still change.
 
 `native`, `rustcrypto`, `logging` and `key-log` turn on the browntls feature of
 the same name. Three groups of browntls features are left out: `tls12`, because
@@ -394,6 +399,8 @@ contradiction.
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
+| ACK Frequency (draft-ietf-quic-ack-frequency-14) | Public interface and transport parameter; no connection offers or uses it yet |
+| Receive Timestamps (draft-ietf-quic-receive-ts-04) | Public interface and transport parameters; no connection offers or uses it yet |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |
 | Congestion control and datagram size with Tokio's timers and sockets | Implemented; tested on a simulated network, and by hand between Linux network namespaces with a small MTU and a slow link |

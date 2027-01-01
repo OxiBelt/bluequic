@@ -17,6 +17,13 @@ alloc = []
 # Extended Key Update (draft-ietf-quic-extended-key-update-03): new key phases
 # from a fresh key exchange, if the TLS session negotiates it.
 extended-key-update = []
+# Extensions that are still Internet-Drafts. Their code points may change, so
+# none is on by default. What each needs of the public API exists only with it.
+#
+# The ACK Frequency extension (draft-ietf-quic-ack-frequency-14).
+ack-frequency = []
+# The Receive Timestamps extension (draft-ietf-quic-receive-ts-04).
+receive-timestamps = []
 # A cleartext handshake and checksum "protection" for tests of the transport
 # and of the I/O layers without a TLS library. It provides no security, so
 # the facade does not offer it.

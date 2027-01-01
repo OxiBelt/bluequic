@@ -23,6 +23,8 @@ use crate::time::Instant;
 use crate::transport_parameters::TransportParameters;
 use crate::types::{Dir, Side, StreamId};
 
+#[cfg(feature = "ack-frequency")]
+mod ack_frequency;
 mod close;
 mod error;
 #[cfg(feature = "extended-key-update")]
@@ -32,6 +34,8 @@ mod migration;
 mod mtu;
 mod path;
 mod receive;
+#[cfg(feature = "receive-timestamps")]
+mod receive_timestamps;
 mod start;
 mod stats;
 mod timers;
@@ -107,6 +111,10 @@ pub(crate) struct Datagram {
     pub(crate) remote: SocketAddr,
     pub(crate) local: LocalAddress,
     pub(crate) ecn: Option<EcnCodepoint>,
+    /// When it arrived, if that is known better than from the call that
+    /// brought it.
+    #[cfg(feature = "receive-timestamps")]
+    pub(crate) received_at: Option<Instant>,
     pub(crate) data: Vec<u8>,
 }
 
@@ -290,6 +298,9 @@ pub struct Connection {
     paced_until: Option<Instant>,
     events: VecDeque<Event>,
     endpoint_events: VecDeque<ToEndpoint>,
+    /// What the peer told and the application did not ask for yet.
+    #[cfg(feature = "receive-timestamps")]
+    receive_timestamps: VecDeque<crate::receive_timestamps::ReceiveTimestamp>,
 }
 
 /// A packet whose keys may still come.
@@ -389,6 +400,8 @@ impl Connection {
             paced_until: None,
             events: VecDeque::new(),
             endpoint_events: VecDeque::new(),
+            #[cfg(feature = "receive-timestamps")]
+            receive_timestamps: VecDeque::new(),
         };
         let random = connection.random_u64()?;
         connection.path.spin = random & 1 == 1;
