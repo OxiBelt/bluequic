@@ -46,6 +46,7 @@ rustix = { version = "1.1.7", default-features = false, features = ["net", "std"
 
 [dev-dependencies]
 bluequic-core = { workspace = true, features = ["std", "testing", "bbr", "quic-lb"] }
+bluequic-tls = { workspace = true, features = ["std", "quic-lb"] }
 browntls = { workspace = true, features = ["std", "native"] }
 # Certificates generated at test run time (no committed private keys).
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
@@ -72,6 +73,10 @@ required-features = ["tls"]
 
 [[test]]
 name = "tls_connection"
+required-features = ["tls"]
+
+[[test]]
+name = "tls_multipath"
 required-features = ["tls"]
 
 [[test]]
