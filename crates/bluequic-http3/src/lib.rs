@@ -39,6 +39,7 @@ mod event;
 mod fields;
 mod message;
 mod priority;
+mod qpack;
 mod settings;
 mod transport;
 
