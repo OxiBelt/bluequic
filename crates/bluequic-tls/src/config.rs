@@ -30,6 +30,10 @@ use crate::session::TlsSession;
 /// then neither asks for nor uses tickets, so it has no 0-RTT, whatever the
 /// server supports. The TLS code points are provisional: both sides need
 /// versions of browntls that agree on them.
+///
+/// Without that feature of this crate, leave `extended_key_update` unset, even
+/// if something else in the build makes browntls offer it: TLS would negotiate
+/// an exchange that the transport does not know of.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     tls: Arc<browntls::ClientConfig>,
@@ -72,8 +76,8 @@ impl ClientConfig {
 ///
 /// With the feature `extended-key-update`, set `extended_key_update` in the
 /// browntls configuration to agree to the Extended Key Update that clients
-/// offer. The server then issues and takes no tickets, as [`ClientConfig`]
-/// says for the client.
+/// offer. The server then issues and takes no tickets. [`ClientConfig`] says
+/// more.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     tls: Arc<browntls::ServerConfig>,

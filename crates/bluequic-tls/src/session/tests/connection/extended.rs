@@ -61,6 +61,35 @@ fn keys_change_while_data_flows() {
     }
 }
 
+/// The peer may ask again in the first packet under the new keys, which also
+/// completes the exchange that brought them.
+#[test]
+fn a_request_may_come_with_the_first_use_of_the_new_keys() {
+    let mut pair = connected(true);
+    let now = pair.now;
+    assert!(pair.server.conn().update_keys(now));
+    // The request, the response, and the first packet under the new keys.
+    pair.run(Duration::from_millis(29));
+    assert_eq!(pair.client().key_generation(), 0);
+    pair.now += Duration::from_millis(1);
+    for (arrives, from_client, data) in core::mem::take(&mut pair.in_flight) {
+        assert!(arrives == pair.now && !from_client);
+        pair.deliver(false, &data);
+    }
+    let now = pair.now;
+    let client = pair.client();
+    assert_eq!(client.key_generation(), 1);
+    client.session_mut().start_extended_key_update().unwrap();
+    client.resume_handshake(now);
+    // The client's transport does not know of its request. So it holds the
+    // response back for a second, as if that were another request.
+    pair.run(Duration::from_secs(2));
+    for host in [&mut pair.client, &mut pair.server] {
+        assert_eq!(generations(host), [1, 2]);
+        assert_eq!(host.conn().key_generation(), 2);
+    }
+}
+
 #[test]
 fn a_client_without_it_changes_keys_as_before() {
     let mut pair = connected(false);

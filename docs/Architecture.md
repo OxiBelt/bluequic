@@ -125,7 +125,9 @@ RFC 9001 §6. It is a feature because the drafts may still change.
 
 An application turns it on with `extended_key_update` in its browntls
 configurations. IANA has assigned no code points, so browntls uses provisional
-ones, and other implementations need not understand them.
+ones, and other implementations need not understand them. Without the feature in
+`bluequic-tls` the setting must stay off, even if another crate in the build
+turns on the browntls feature for it.
 
 The session negotiates it, exchanges the TLS messages and derives the secrets.
 The transport sends the messages, decides when an exchange may start, changes
