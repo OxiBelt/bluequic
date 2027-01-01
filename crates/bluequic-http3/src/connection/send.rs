@@ -78,6 +78,19 @@ impl Send {
         Self::new(Phase::Start)
     }
 
+    /// A response on a push stream, which starts with a header.
+    pub(super) fn push(header: Vec<u8>, is_head: bool) -> Self {
+        let mut this = Self::new(Phase::Start);
+        *this.outbox.bytes() = header;
+        this.no_content = is_head;
+        this
+    }
+
+    /// Whether a push can be promised now.
+    pub(super) fn check_promise(&self) -> Result<(), SendError> {
+        self.expect(self.phase != Phase::Finished && !self.is_connect)
+    }
+
     /// Notes the request that this response answers.
     pub(super) fn on_request(&mut self, request: &Request) {
         self.is_connect = request.is_connect();

@@ -7,9 +7,9 @@ use bluequic_core::{Dir, Side, StreamEvent, StreamId, VarInt};
 
 use crate::config::Config;
 use crate::error::{Error, ErrorCode, ReceiveError, SendError};
-use crate::event::{Event, Received};
+use crate::event::{Event, PushId, Received};
 use crate::fields::{Field, Fields, LINE_OVERHEAD};
-use crate::frame::{put_frame, ty};
+use crate::frame::{put_frame, put_integer_frame, ty};
 use crate::message::{Request, Response, check_trailers};
 use crate::priority::Priority;
 use crate::qpack::{Decoder, Encoder};
@@ -19,13 +19,15 @@ use crate::transport::Transport;
 mod incoming;
 mod outbox;
 mod priorities;
+mod push;
 mod recv;
 mod send;
 mod shutdown;
 
 use incoming::Incoming;
 use outbox::Critical;
-use recv::{Failure, Recv, Role};
+use push::Pushes;
+use recv::{Failure, Part, Recv, Role};
 use send::Send;
 
 /// One side of an HTTP/3 connection.
@@ -79,14 +81,13 @@ pub struct Connection {
     early_priorities: BTreeMap<StreamId, Priority>,
     /// The next request stream that this server has not seen.
     next_request: u64,
-    /// The last MAX_PUSH_ID of the client.
-    max_push_id: Option<VarInt>,
+    pushes: Pushes,
     events: VecDeque<Event>,
     has_failed: bool,
 }
 
 /// A stream that carries messages.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Stream {
     /// `None` when nothing more is received.
     recv: Option<Recv>,
@@ -94,9 +95,11 @@ struct Stream {
     send: Option<Send>,
     /// The priority of the response.
     priority: Priority,
-    /// The client sent a PRIORITY_UPDATE frame, which overrides the header
-    /// field of the request.
+    /// The client sent a PRIORITY_UPDATE frame, or the application chose the
+    /// priority, which overrides the header field of the request.
     has_update: bool,
+    /// The push whose response the stream carries.
+    push_id: Option<PushId>,
     /// A GOAWAY of the server excluded the request, and the application does
     /// not know yet.
     is_rejected: bool,
@@ -137,11 +140,17 @@ impl Connection {
             received_goaway: None,
             early_priorities: BTreeMap::new(),
             next_request: 0,
-            max_push_id: None,
+            pushes: Pushes::default(),
             events: VecDeque::new(),
             has_failed: false,
             config,
         };
+        if side.is_client()
+            && let Some(max) = this.config.max_push_id
+        {
+            this.pushes.permit(max);
+            put_integer_frame(this.control.pending(), ty::MAX_PUSH_ID, max.0);
+        }
         if let Some(settings) = &this.config.remembered_settings {
             this.encoder.set_peer_limits(
                 settings.qpack_max_table_capacity.into(),
@@ -191,7 +200,10 @@ impl Connection {
                     self.events.push_back(Event::Stopped { id, code });
                 }
             }
-            StreamEvent::Available { dir: Dir::Uni } => self.open_critical(quic),
+            StreamEvent::Available { dir: Dir::Uni } => {
+                self.open_critical(quic);
+                self.on_available();
+            }
             StreamEvent::Available { dir: Dir::Bidi } => self.events.push_back(Event::Available),
             _ => {}
         }
@@ -211,7 +223,8 @@ impl Connection {
     }
 
     /// Whether no message is on its way: every request that was opened was
-    /// answered or given up, and the application received all of it.
+    /// answered or given up, and the application received all of it. A push
+    /// counts from when its stream opens.
     pub fn is_idle(&self) -> bool {
         self.streams.is_empty()
     }
@@ -238,7 +251,11 @@ impl Connection {
             && stream.send.is_none()
             && !stream.is_rejected
         {
+            let push_id = stream.push_id;
             self.streams.remove(&id);
+            if let Some(push_id) = push_id {
+                self.on_push_over(push_id);
+            }
         }
     }
 
@@ -329,7 +346,7 @@ impl Connection {
                 send: Some(Send::response()),
                 priority: update.unwrap_or_default(),
                 has_update: update.is_some(),
-                is_rejected: false,
+                ..Stream::default()
             };
             stream.schedule(quic, id);
             self.streams.insert(id, stream);
@@ -350,29 +367,9 @@ impl Connection {
         id: StreamId,
         out: &mut [u8],
     ) -> Result<Received, ReceiveError> {
-        let stream = self.streams.get_mut(&id).ok_or(ReceiveError::Closed)?;
-        if stream.is_rejected {
-            self.streams.remove(&id);
-            return Err(ReceiveError::Rejected);
-        }
-        let recv = stream.recv.as_mut().ok_or(ReceiveError::Closed)?;
-        let max_size = self.config.max_field_section_size as usize;
-        let result = recv.receive(quic, id, &mut self.decoder, max_size, out);
-        let result = match result {
+        let result = match self.receive_part(quic, id, out)? {
             Ok(received) => {
-                if let Received::Request(request) = &received {
-                    if let Some(send) = &mut stream.send {
-                        send.on_request(request);
-                    }
-                    if !stream.has_update {
-                        stream.priority = Priority::from_fields(&request.fields);
-                    }
-                    stream.schedule(quic, id);
-                }
-                if received == Received::End {
-                    stream.recv = None;
-                    self.forget_if_done(id);
-                }
+                self.on_received(quic, id, &received);
                 Ok(received)
             }
             Err(Failure::Blocked) => Err(ReceiveError::Blocked),
@@ -386,6 +383,57 @@ impl Connection {
         result
     }
 
+    fn receive_part(
+        &mut self,
+        quic: &mut dyn Transport,
+        id: StreamId,
+        out: &mut [u8],
+    ) -> Result<Result<Received, Failure>, ReceiveError> {
+        let max_size = self.config.max_field_section_size as usize;
+        loop {
+            let stream = self.streams.get_mut(&id).ok_or(ReceiveError::Closed)?;
+            if stream.is_rejected {
+                self.streams.remove(&id);
+                return Err(ReceiveError::Rejected);
+            }
+            let recv = stream.recv.as_mut().ok_or(ReceiveError::Closed)?;
+            let part = recv.receive(quic, id, &mut self.decoder, max_size, out);
+            let (push_id, request) = match part {
+                Ok(Part::Message(received)) => return Ok(Ok(received)),
+                Ok(Part::Promise(push_id, request)) => (push_id, request),
+                Err(failure) => return Ok(Err(failure)),
+            };
+            match self.on_promise(quic, push_id, request) {
+                Ok(Some(promise)) => return Ok(Ok(promise)),
+                // The push is of no interest any more.
+                Ok(None) => {}
+                Err(error) => return Ok(Err(Failure::Connection(error))),
+            }
+        }
+    }
+
+    fn on_received(&mut self, quic: &mut dyn Transport, id: StreamId, received: &Received) {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        match received {
+            Received::Request(request) => {
+                if let Some(send) = &mut stream.send {
+                    send.on_request(request);
+                }
+                if !stream.has_update {
+                    stream.priority = Priority::from_fields(&request.fields);
+                }
+                stream.schedule(quic, id);
+            }
+            Received::End => {
+                stream.recv = None;
+                self.forget_if_done(id);
+            }
+            _ => {}
+        }
+    }
+
     /// Ends a stream whose message cannot be received.
     fn give_up(
         &mut self,
@@ -396,7 +444,9 @@ impl Connection {
         // Whether to stop receiving, and to end the other direction too.
         let (stop, reset, error) = match failure {
             Failure::Reset(code)
-                if self.side.is_client() && ErrorCode::REQUEST_REJECTED == code.into() =>
+                if self.side.is_client()
+                    && id.dir() == Dir::Bidi
+                    && ErrorCode::REQUEST_REJECTED == code.into() =>
             {
                 let code = ErrorCode::REQUEST_CANCELLED;
                 (None, Some(code), ReceiveError::Rejected)
@@ -494,8 +544,7 @@ impl Connection {
             recv: Some(Recv::new(Role::response_to(request))),
             send: Some(Send::request(request)),
             priority: Priority::from_fields(&request.fields),
-            has_update: false,
-            is_rejected: false,
+            ..Stream::default()
         };
         self.streams.insert(id, stream);
         let sent = self.send_section(quic, id, request.pseudo(), &request.fields);
@@ -519,16 +568,20 @@ impl Connection {
         response: &Response,
     ) -> Result<(), SendError> {
         self.sender(id)?.check_response()?;
-        response.check()?;
+        self.check_response(response)?;
         let mut digits = [0; 3];
         let status = status_digits(response.status, &mut digits);
-        let pseudo = || [(":status", status)].into_iter();
-        self.check_size(pseudo(), &response.fields)?;
+        let pseudo = [(":status", status)].into_iter();
         self.sender(id)?.on_response(response);
         if !response.is_interim() {
             self.merge_priority(quic, id, &response.fields);
         }
-        self.send_section(quic, id, pseudo(), &response.fields)
+        self.send_section(quic, id, pseudo, &response.fields)
+    }
+
+    fn check_response(&self, response: &Response) -> Result<(), SendError> {
+        response.check()?;
+        self.check_size([(":status", "200")].into_iter(), &response.fields)
     }
 
     /// Sends content, as much as can be sent now. Returns how many bytes were

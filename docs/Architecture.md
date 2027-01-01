@@ -515,6 +515,11 @@ transport on.
   of one urgency take turns, and those that are not incremental hand their turn
   to the first of them. An invalid value is ignored. Tunnels always share the
   bandwidth.
+- **Server push.** The client permits pushes by their highest ID; the default
+  is none. A promise reaches the application on its request stream, the response
+  on a stream of its own, in either order. The state machine cancels promises
+  that a server must not make, but only the application can tell whether the
+  server is authoritative for the promised request.
 - **Messages.** `Request`, `Response` and `Fields` hold only what may be sent.
   The rules of RFC 9114 §4 apply to both directions, so a malformed message
   neither leaves nor arrives. The content is not checked beyond its length.
@@ -591,4 +596,4 @@ contradiction.
 | Certificate status lookups (`ocsp`) | Implemented; tested in [Docker](../tests/e2e/README.md) against the OCSP responders of OpenSSL and cfssl |
 | TLS failures and session data in `bluequic-tokio` | Implemented |
 | Choosing a server's TLS configuration by ClientHello | Implemented; with Encrypted Client Hello the choice sees the outer ClientHello |
-| HTTP/3: requests, responses, QPACK, graceful shutdown, priorities | State machine implemented; tested over a transport in memory and over `bluequic-core` on a simulated network. No server push and no I/O yet |
+| HTTP/3: requests, responses, QPACK, graceful shutdown, priorities, server push | State machine implemented; tested over a transport in memory and over `bluequic-core` on a simulated network. No I/O yet |
