@@ -272,6 +272,16 @@ lock that nobody holds while waiting.
   clients at once can delay established connections; `max_incoming` bounds how
   many signatures wait. A server under load can have clients prove their address
   first (`Incoming::retry`).
+- **Pacing.** The transport names the time of the next datagram as one of its
+  deadlines. Tokio's timers count milliseconds and wake up to two late, so the
+  transport saves up at least that much sending time. A send operation takes
+  at most 16 datagrams, and no more than fit into one UDP payload.
+- **Datagram size.** If the network device refuses a datagram for its size, the
+  transport learns that at once and lowers its limit. Data in it is lost, and
+  loss detection treats it as any other loss. ICMP messages are not used, because
+  anyone can forge them (RFC 8899 §4.6 leaves them optional): probes and losses
+  tell the rest. So a connected socket is refused, for which the system reports
+  them as errors.
 - **End.** A connection closes with code 0 when the last handle and stream are
   dropped. Data not delivered yet is lost then, so an application waits for
   `SendStream::delivered` or for the peer. `Endpoint::wait_idle` waits until
@@ -325,8 +335,10 @@ implement it. `UdpSocket` implements it for Tokio's socket.
 | | Linux | Other systems |
 |---|---|---|
 | ECN field (RFC 9000 §13.4) | Read and set for each datagram | Not available: received datagrams report none, sent ones are Not-ECT |
+| DSCP | What the application gave the socket before the endpoint took it (RFC 3168 §5) | Left to the system |
 | Local address of a datagram | Read and set | Not available |
 | Don't Fragment (RFC 9000 §14) | Set | Not set; `may_fragment` tells the transport not to probe the path MTU |
+| Datagram larger than the network device takes | Reported as `DatagramTooLarge` | An ordinary error |
 | Segmentation offload | Both directions; sending falls back to single datagrams where the device refuses it | None |
 
 CI runs on Linux only. Three rules hold for every implementation:
@@ -384,6 +396,7 @@ contradiction.
 | browntls session, reset tokens and address validation tokens | Implemented |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |
+| Congestion control and datagram size with Tokio's timers and sockets | Implemented; tested on a simulated network, and by hand between Linux network namespaces with a small MTU and a slow link |
 | Moving an endpoint to another socket, a socket for the preferred address | Implemented; tested on a simulated network and on loopback |
 | Tokio endpoints, connections and streams | Implemented; tested on a simulated network and on loopback, there also by hand against quinn 0.11 |
 | Certificate status lookups (`ocsp`) | Implemented; tested in [Docker](../tests/e2e/README.md) against the OCSP responders of OpenSSL and cfssl |

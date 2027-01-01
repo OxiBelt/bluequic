@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use bluequic_core::crypto::Session;
 use bluequic_core::{
-    Connection as Transport, ConnectionError as Lost, Dir, Event, Side, StreamEvent, StreamId,
-    VarInt,
+    Connection as Transport, ConnectionError as Lost, Dir, Event, PathStats, Side, StreamEvent,
+    StreamId, VarInt,
 };
 use tokio::sync::Notify;
 
@@ -487,6 +487,12 @@ impl Connection {
     /// The largest datagram the connection currently sends.
     pub fn max_datagram_size(&self) -> u16 {
         self.0.0.lock().transport.max_datagram_size()
+    }
+
+    /// What the connection knows of its network path: round-trip times, the
+    /// state of the congestion controller, losses and the use of ECN.
+    pub fn path_stats(&self) -> PathStats {
+        self.0.0.lock().transport.path_stats()
     }
 
     /// Changes to new packet protection keys (RFC 9001 §6), and returns

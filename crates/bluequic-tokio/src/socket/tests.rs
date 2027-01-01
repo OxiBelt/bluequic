@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, reason = "tests")]
+#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 use std::future::poll_fn;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -235,4 +235,128 @@ fn addresses_convert_between_families() {
     assert_eq!(to_family(v4, false), v4);
     let scoped: SocketAddr = SocketAddrV6::new("fe80::1".parse().unwrap(), 1, 0, 3).into();
     assert_eq!(canonical(scoped), scoped);
+}
+
+/// Loopback takes any size that UDP does, so a smaller device would be needed
+/// to see its limit.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_datagram_beyond_every_device_is_too_large() {
+    let a = UdpSocket::bind(localhost_v4()).unwrap();
+    let to = a.local_addr().unwrap();
+    let big = vec![0; MAX_UDP_PAYLOAD];
+    a.io.writable().await.unwrap();
+    let err = a.try_send(&Transmit::new(to, big.len()), &big).unwrap_err();
+    assert!(DatagramTooLarge::is(&err), "{err}");
+    let err = a.try_send(&Transmit::new(to, 2), b"x").unwrap_err();
+    assert!(!DatagramTooLarge::is(&err));
+}
+
+/// Other systems send one at a time, and may have no room for all of them.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn large_segments_arrive_in_more_than_one_batch() {
+    let a = UdpSocket::bind(localhost_v4()).unwrap();
+    let b = UdpSocket::bind(localhost_v4()).unwrap();
+    let contents = vec![7; 10 * 9_000];
+    let mut transmit = Transmit::new(b.local_addr().unwrap(), contents.len());
+    transmit.segment_size = Some(9_000);
+    send(&a, &transmit, &contents).await;
+    let mut count = 0;
+    while count < 10 {
+        let (received, data) = recv(&b).await;
+        assert_eq!(received.stride, 9_000);
+        count += data.len() / 9_000;
+    }
+}
+
+/// On such sockets, a forged ICMP message would look like the limit of the
+/// network device.
+#[tokio::test]
+async fn a_socket_does_not_report_icmp_messages() {
+    let connected = std::net::UdpSocket::bind(localhost_v4()).unwrap();
+    connected.connect((Ipv4Addr::LOCALHOST, 9)).unwrap();
+    let err = UdpSocket::from_std(connected).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::socket::{getsockopt, setsockopt, sockopt};
+        let asking = std::net::UdpSocket::bind(localhost_v4()).unwrap();
+        setsockopt(&asking, sockopt::Ipv4RecvErr, &true).unwrap();
+        let socket = UdpSocket::from_std(asking).unwrap();
+        assert!(!getsockopt(&socket.io, sockopt::Ipv4RecvErr).unwrap());
+
+        if bind_v6(Ipv6Addr::UNSPECIFIED).is_some() {
+            let asking = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+            setsockopt(&asking, sockopt::Ipv4RecvErr, &true).unwrap();
+            setsockopt(&asking, sockopt::Ipv6RecvErr, &true).unwrap();
+            let socket = UdpSocket::from_std(asking).unwrap();
+            assert!(!getsockopt(&socket.io, sockopt::Ipv4RecvErr).unwrap());
+            assert!(!getsockopt(&socket.io, sockopt::Ipv6RecvErr).unwrap());
+        }
+    }
+}
+
+/// The DSCP that the application gave the socket is not the transport's to
+/// change (RFC 3168 §5).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ecn_keeps_the_dscp_of_the_socket() {
+    use nix::sys::socket::{setsockopt, sockopt};
+
+    /// Expedited Forwarding, and an ECN field that is not the application's
+    /// to set.
+    const CLASS: i32 = 0xb8 | 0b11;
+
+    /// The class of the next datagram at `socket`.
+    fn class(socket: &std::net::UdpSocket) -> u8 {
+        use nix::sys::socket::{ControlMessageOwned, MsgFlags, SockaddrStorage, recvmsg};
+        use std::os::fd::AsRawFd;
+        let mut buf = [0; 8];
+        let mut iov = [io::IoSliceMut::new(&mut buf)];
+        let mut control = nix::cmsg_space!(i32);
+        let flags = MsgFlags::empty();
+        let fd = socket.as_raw_fd();
+        let message = recvmsg::<SockaddrStorage>(fd, &mut iov, Some(&mut control), flags).unwrap();
+        match message.cmsgs().unwrap().next().unwrap() {
+            ControlMessageOwned::Ipv4Tos(class) => class,
+            ControlMessageOwned::Ipv6TClass(class) => class as u8,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // Where the datagram goes, and what the sender is bound to.
+    let mut pairs = vec![(localhost_v4(), localhost_v4())];
+    if bind_v6(Ipv6Addr::LOCALHOST).is_some() {
+        let localhost_v6 = (Ipv6Addr::LOCALHOST, 0).into();
+        let dual_stack = (Ipv6Addr::UNSPECIFIED, 0).into();
+        pairs.push((localhost_v6, localhost_v6));
+        pairs.push((localhost_v4(), dual_stack));
+    }
+    for (addr, from) in pairs {
+        let receiver = std::net::UdpSocket::bind(addr).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let sender = std::net::UdpSocket::bind(from).unwrap();
+        if addr.is_ipv4() {
+            setsockopt(&receiver, sockopt::IpRecvTos, &true).unwrap();
+            setsockopt(&sender, sockopt::Ipv4Tos, &CLASS).unwrap();
+        } else {
+            setsockopt(&receiver, sockopt::Ipv6RecvTClass, &true).unwrap();
+            setsockopt(&sender, sockopt::Ipv6TClass, &CLASS).unwrap();
+        }
+        let sender = UdpSocket::from_std(sender).unwrap();
+        for (ecn, expected) in [
+            (None, 0xb8),
+            (Some(EcnCodepoint::Ect0), 0xba),
+            (Some(EcnCodepoint::Ce), 0xbb),
+        ] {
+            let mut transmit = Transmit::new(receiver.local_addr().unwrap(), 1);
+            transmit.ecn = ecn;
+            send(&sender, &transmit, b"x").await;
+            assert_eq!(class(&receiver), expected, "{addr} {from} {ecn:?}");
+        }
+    }
 }

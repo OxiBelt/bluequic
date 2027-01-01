@@ -9,9 +9,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bluequic_tokio::bluequic::Transmit;
-use bluequic_tokio::socket::{DatagramSocket, MAX_UDP_PAYLOAD};
-use network::{Conditions, Network, Socket};
+use bluequic_tokio::bluequic::{EcnCodepoint, Transmit};
+use bluequic_tokio::socket::{DatagramSocket, DatagramTooLarge, MAX_UDP_PAYLOAD};
+use network::{Bottleneck, Conditions, Network, Socket};
 
 fn addr(port: u16) -> SocketAddr {
     ([192, 0, 2, 1], port).into()
@@ -59,4 +59,46 @@ async fn bad_network_loses_repeats_and_reorders_the_same_way_each_time() {
     distinct.dedup();
     assert!(distinct.len() < 100 && distinct.len() < received.len());
     assert_eq!(send_100(conditions).await, received);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bottleneck_delays_marks_and_drops() {
+    let conditions = Conditions {
+        bottleneck: Some(Bottleneck {
+            rate: 1_000,
+            queue: 500,
+            mark_at: 300,
+        }),
+        ..Conditions::default()
+    };
+    let network = Network::new(1, conditions);
+    let (a, b) = (network.socket(addr(1)), network.socket(addr(2)));
+    let mut transmit = Transmit::new(addr(2), 100);
+    transmit.ecn = Some(EcnCodepoint::Ect0);
+    for i in 0..8 {
+        a.try_send(&transmit, &[i; 100]).unwrap();
+    }
+    assert_eq!(network.counts(), (5, 3));
+    assert_eq!(network.take_queue(addr(2)), (500, 2));
+    let start = tokio::time::Instant::now();
+    let mut buf = [0; 100];
+    for i in 0..5 {
+        let received = poll_fn(|cx| b.poll_recv(cx, &mut buf)).await.unwrap();
+        assert_eq!(buf[0], i);
+        // 100 ms for each at the link, and the delay of the network.
+        let expected = Duration::from_millis(100 * (u64::from(i) + 1) + 10);
+        assert_eq!(start.elapsed(), expected);
+        let ce = received.ecn == Some(EcnCodepoint::Ce);
+        assert_eq!(ce, i >= 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn device_refuses_what_is_too_large() {
+    let network = Network::new(1, Conditions::default());
+    network.set(|conditions| conditions.device_mtu = 1_300);
+    let a = network.socket(addr(1));
+    let send = |size| a.try_send(&Transmit::new(addr(2), size), &[0; 1_400]);
+    send(1_300).unwrap();
+    assert!(DatagramTooLarge::is(&send(1_301).unwrap_err()));
 }

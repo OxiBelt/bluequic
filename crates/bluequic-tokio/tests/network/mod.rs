@@ -16,7 +16,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bluequic_tokio::bluequic::{EcnCodepoint, Transmit};
-use bluequic_tokio::socket::{DatagramSocket, Received, Writable};
+use bluequic_tokio::socket::{DatagramSocket, DatagramTooLarge, Received, Writable};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, Sleep, sleep, sleep_until};
 
@@ -34,10 +34,56 @@ pub(crate) struct Conditions {
     pub(crate) jitter: Duration,
     /// Larger datagrams disappear.
     pub(crate) mtu: usize,
+    /// Sockets refuse larger datagrams, as the network device of a host does.
+    pub(crate) device_mtu: usize,
+    /// The way to each socket has a slow link.
+    pub(crate) bottleneck: Option<Bottleneck>,
     /// Sockets say that datagrams may be fragmented.
     pub(crate) fragments: bool,
     /// Sockets fail.
     pub(crate) broken: bool,
+}
+
+/// A link that sends one datagram after the other, with a queue in front.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bottleneck {
+    /// Bytes per second.
+    pub(crate) rate: u64,
+    /// How many bytes wait at most. What comes on top is lost.
+    pub(crate) queue: usize,
+    /// With this many bytes waiting, datagrams sent with ECN are marked.
+    pub(crate) mark_at: usize,
+}
+
+/// The use of a bottleneck.
+#[derive(Clone, Copy, Debug)]
+struct Link {
+    /// When it has sent what waits.
+    free_at: Instant,
+    peak_queue: usize,
+    marked: usize,
+}
+
+impl Bottleneck {
+    fn time_for(&self, bytes: usize) -> Duration {
+        Duration::from_secs_f64(bytes as f64 / self.rate as f64)
+    }
+
+    /// When a datagram has passed, and whether it was marked. `None` if there
+    /// is no room for it.
+    fn pass(&self, link: &mut Link, len: usize, has_ecn: bool) -> Option<(Instant, bool)> {
+        let now = Instant::now();
+        let start = link.free_at.max(now);
+        let waiting = ((start - now).as_secs_f64() * self.rate as f64) as usize;
+        if waiting + len > self.queue {
+            return None;
+        }
+        let marked = has_ecn && waiting >= self.mark_at;
+        link.free_at = start + self.time_for(len);
+        link.peak_queue = link.peak_queue.max(waiting + len);
+        link.marked += usize::from(marked);
+        Some((link.free_at, marked))
+    }
 }
 
 impl Default for Conditions {
@@ -50,6 +96,8 @@ impl Default for Conditions {
             delay: Duration::from_millis(10),
             jitter: Duration::ZERO,
             mtu: 1_500,
+            device_mtu: usize::MAX,
+            bottleneck: None,
             fragments: false,
             broken: false,
         }
@@ -69,6 +117,8 @@ struct State {
     conditions: Conditions,
     random: u64,
     sockets: HashMap<SocketAddr, mpsc::UnboundedSender<Datagram>>,
+    /// By destination.
+    links: HashMap<SocketAddr, Link>,
     delivered: usize,
     lost: usize,
 }
@@ -92,11 +142,25 @@ impl State {
             self.lost += 1;
             return;
         }
+        let mut leaves = Instant::now();
+        let mut marked = false;
+        if let Some(bottleneck) = conditions.bottleneck {
+            let link = self.links.entry(transmit.destination).or_insert(Link {
+                free_at: leaves,
+                peak_queue: 0,
+                marked: 0,
+            });
+            let Some(passed) = bottleneck.pass(link, data.len(), transmit.ecn.is_some()) else {
+                self.lost += 1;
+                return;
+            };
+            (leaves, marked) = passed;
+        }
         let copies = 1 + usize::from(self.chance(conditions.duplicate));
         for _ in 0..copies {
             let jitter = conditions.jitter.as_micros() as u64;
             let extra = Duration::from_micros(self.random() % (jitter + 1));
-            let congested = self.chance(conditions.congestion);
+            let congested = self.chance(conditions.congestion) || marked;
             let ecn = match transmit.ecn {
                 Some(_) if congested => Some(EcnCodepoint::Ce),
                 ecn => ecn,
@@ -105,7 +169,7 @@ impl State {
             if let Some(socket) = self.sockets.get(&transmit.destination)
                 && socket
                     .send(Datagram {
-                        due: Instant::now() + conditions.delay + extra,
+                        due: leaves + conditions.delay + extra,
                         from,
                         ecn,
                         data: data.to_vec(),
@@ -128,6 +192,7 @@ impl Network {
             // The generator stays at zero.
             random: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
             sockets: HashMap::new(),
+            links: HashMap::new(),
             delivered: 0,
             lost: 0,
         })))
@@ -141,6 +206,19 @@ impl Network {
     pub(crate) fn counts(&self) -> (usize, usize) {
         let state = self.0.lock().unwrap();
         (state.delivered, state.lost)
+    }
+
+    /// The most bytes that waited at the bottleneck before `addr`, and how
+    /// many datagrams it marked, since the last call.
+    pub(crate) fn take_queue(&self, addr: SocketAddr) -> (usize, usize) {
+        let mut state = self.0.lock().unwrap();
+        let link = state.links.get_mut(&addr);
+        link.map_or((0, 0), |link| {
+            (
+                std::mem::take(&mut link.peak_queue),
+                std::mem::take(&mut link.marked),
+            )
+        })
     }
 
     /// Whether the socket that was created for this address still exists.
@@ -215,7 +293,13 @@ impl DatagramSocket for Socket {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let contents = &buf[..transmit.size];
-        for datagram in contents.chunks(transmit.segment_size.unwrap_or(contents.len())) {
+        // Of IPv4.
+        assert!(contents.len() <= 65_507, "a batch is one payload");
+        let segment = transmit.segment_size.unwrap_or(contents.len());
+        if segment > state.conditions.device_mtu {
+            return Err(DatagramTooLarge.into());
+        }
+        for datagram in contents.chunks(segment) {
             state.carry(addr, transmit, datagram);
         }
         Ok(())

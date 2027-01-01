@@ -48,6 +48,36 @@ pub struct Received {
     pub stride: usize,
 }
 
+/// The error of [`DatagramSocket::try_send`] for a datagram larger than the
+/// network device takes.
+///
+/// An implementation returns it as an [`io::Error`] and only for a limit of this
+/// host. What the network says about sizes, as in an ICMP message, can be
+/// forged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DatagramTooLarge;
+
+impl DatagramTooLarge {
+    /// Whether this is the reason of `error`.
+    pub fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+impl fmt::Display for DatagramTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the datagram is larger than the network device takes")
+    }
+}
+
+impl std::error::Error for DatagramTooLarge {}
+
+impl From<DatagramTooLarge> for io::Error {
+    fn from(error: DatagramTooLarge) -> Self {
+        Self::other(error)
+    }
+}
+
 /// A future that resolves once a send is worth trying again.
 pub type Writable = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
@@ -66,6 +96,9 @@ pub trait DatagramSocket: fmt::Debug + Send + Sync + 'static {
     /// them may have been sent. So may part of a transmit that holds more
     /// than [`max_segments`](Self::max_segments) before the socket is busy;
     /// sending it again repeats those datagrams, which QUIC tolerates.
+    ///
+    /// [`DatagramTooLarge`] says that datagrams of this size cannot leave this
+    /// host, so that the connection need not find out by losing them.
     fn try_send(&self, transmit: &Transmit, buf: &[u8]) -> io::Result<()>;
 
     /// Waits until [`try_send`](Self::try_send) may succeed again. Each
@@ -119,7 +152,10 @@ impl UdpSocket {
     }
 
     /// Takes over a bound, unconnected socket, for options that
-    /// [`bind`](Self::bind) does not set (a dual-stack socket, buffer sizes).
+    /// [`bind`](Self::bind) does not set (a dual-stack socket, buffer sizes, a
+    /// DSCP). On Linux, datagrams carry the DSCP that the socket has now; the
+    /// ECN field next to it is the transport's. `IP_RECVERR` and
+    /// `IPV6_RECVERR` are turned off.
     ///
     /// Fails outside a Tokio runtime with I/O enabled.
     pub fn from_std(socket: std::net::UdpSocket) -> io::Result<Self> {
@@ -129,8 +165,16 @@ impl UdpSocket {
         Self::new(tokio::net::UdpSocket::from_std(socket)?)
     }
 
-    /// Takes over a bound, unconnected Tokio socket.
+    /// Takes over a bound, unconnected Tokio socket. A connected one is
+    /// refused: it has one peer only, and the system would report forged ICMP
+    /// messages as errors of what it sends.
     pub fn new(io: tokio::net::UdpSocket) -> io::Result<Self> {
+        if io.peer_addr().is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the socket is connected",
+            ));
+        }
         let ipv6 = io.local_addr()?.is_ipv6();
         let state = imp::State::new(&io, ipv6)?;
         Ok(Self { io, ipv6, state })
