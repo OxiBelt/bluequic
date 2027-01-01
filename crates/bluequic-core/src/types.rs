@@ -38,7 +38,7 @@ impl Not for Side {
 /// A QUIC version number as the wire carries it (RFC 8999 §5.1).
 ///
 /// Any 32-bit value can appear in a packet, so this is not an enum. The
-/// transport implements [`Version::V1`] only.
+/// transport implements [`Version::V1`] and [`Version::V2`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Version(pub u32);
 
@@ -47,10 +47,20 @@ impl Version {
     pub const NEGOTIATION: Self = Self(0);
     /// QUIC version 1 (RFC 9000 §15).
     pub const V1: Self = Self(1);
+    /// QUIC version 2 (RFC 9369 §3.1). It differs from version 1 only in what
+    /// packets of the handshake look like and in how keys derive.
+    pub const V2: Self = Self(0x6b33_43cf);
 
     /// Whether the transport implements this version.
     pub const fn is_supported(self) -> bool {
-        self.0 == Self::V1.0
+        self.0 == Self::V1.0 || self.0 == Self::V2.0
+    }
+
+    /// Whether a server can go on in version `other` with a client that
+    /// started in this one (RFC 9368 §2.2). Versions 1 and 2 are compatible
+    /// with each other (RFC 9369 §4), and each version is with itself.
+    pub const fn is_compatible_with(self, other: Self) -> bool {
+        self.0 == other.0 || (self.is_supported() && other.is_supported())
     }
 
     /// Whether the version is reserved to exercise version negotiation: the
@@ -162,6 +172,17 @@ mod tests {
         assert!(!Version::V1.is_reserved());
         assert!(!Version::NEGOTIATION.is_reserved());
         assert!(!Version(0x0a0a_0a0b).is_reserved());
+    }
+
+    #[test]
+    fn versions_1_and_2_are_compatible() {
+        let unknown = Version(0x709a_50c4);
+        assert!(Version::V1.is_compatible_with(Version::V2));
+        assert!(Version::V2.is_compatible_with(Version::V1));
+        assert!(unknown.is_compatible_with(unknown));
+        assert!(!unknown.is_compatible_with(Version::V2));
+        assert!(!Version::V1.is_compatible_with(unknown));
+        assert!(!unknown.is_supported() && !Version::V2.is_reserved());
     }
 
     /// RFC 9000 §2.1, Table 1.

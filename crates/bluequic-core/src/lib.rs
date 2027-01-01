@@ -1,6 +1,6 @@
 //! bluequic-core: the Sans-IO QUIC transport of bluequic.
 //!
-//! The crate implements QUIC version 1 as a state machine: datagrams, the
+//! The crate implements QUIC versions 1 and 2 as a state machine: datagrams, the
 //! current time and application calls go in; datagrams, deadlines and events
 //! come out. It opens no socket, reads no clock and spawns nothing, so any
 //! I/O layer can drive it. `bluequic-tokio` is the one shipped with the
@@ -70,7 +70,7 @@ pub use crate::ack_frequency::AckFrequencyConfig;
 pub use crate::cid::{ConnectionId, ConnectionIdTooLong, MAX_CID_LEN, ResetToken};
 pub use crate::codec::VarInt;
 pub use crate::config::{
-    ClientConfig, CongestionControl, EndpointConfig, ServerConfig, TransportConfig,
+    ClientConfig, CongestionControl, EndpointConfig, ServerConfig, ServerVersions, TransportConfig,
 };
 pub use crate::connection::{
     ConnectError, Connection, ConnectionError, ConnectionEvent, EndpointEvent, Event, PathStats,

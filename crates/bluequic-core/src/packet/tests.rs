@@ -3,7 +3,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::v1::InvalidPacket;
+use super::parse::InvalidPacket;
 use super::*;
 use crate::cid::ConnectionId;
 use crate::crypto::{EncryptionLevel, TAG_LEN};
@@ -15,7 +15,12 @@ fn cid(bytes: &[u8]) -> ConnectionId {
 
 /// A long header packet with `payload` and a zero tag.
 fn long(ty: LongType, token: &[u8], payload: &[u8]) -> Vec<u8> {
+    long_in(Version::V1, ty, token, payload)
+}
+
+fn long_in(version: Version, ty: LongType, token: &[u8], payload: &[u8]) -> Vec<u8> {
     let header = LongHeader {
+        version,
         ty,
         dst_cid: cid(&[1; 8]),
         src_cid: cid(&[2; 5]),
@@ -34,6 +39,7 @@ fn long(ty: LongType, token: &[u8], payload: &[u8]) -> Vec<u8> {
 #[test]
 fn writes_the_rfc_9001_client_initial_header() {
     let header = LongHeader {
+        version: Version::V1,
         ty: LongType::Initial,
         dst_cid: cid(&[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]),
         src_cid: ConnectionId::EMPTY,
@@ -61,7 +67,7 @@ fn parses_the_rfc_9001_retry() {
         0xfb, 0x3f, 0x0f, 0x24, 0x96, 0xba,
     ];
     let parsed = Packet::parse(&packet, 0).unwrap();
-    let PacketKind::Retry { src_cid, token } = parsed.kind.clone() else {
+    let PacketKind::Retry { src_cid, token, .. } = parsed.kind.clone() else {
         panic!("not a Retry: {parsed:?}");
     };
     assert_eq!(&packet[token], b"token");
@@ -70,9 +76,83 @@ fn parses_the_rfc_9001_retry() {
     assert_eq!(parsed.level(), None);
 
     let mut written = Vec::new();
-    write_retry(&mut written, &parsed.dst_cid, &src_cid, b"token");
+    write_retry(
+        &mut written,
+        Version::V1,
+        &parsed.dst_cid,
+        &src_cid,
+        b"token",
+    );
     assert_eq!(written[0] & 0xf0, 0xf0);
     assert_eq!(written[1..], packet[1..packet.len() - TAG_LEN]);
+}
+
+/// RFC 9369 Appendix A.2, A.3: the headers before protection.
+#[test]
+fn writes_the_rfc_9369_initial_headers() {
+    let id = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+    let mut header = LongHeader {
+        version: Version::V2,
+        ty: LongType::Initial,
+        dst_cid: cid(&id),
+        src_cid: ConnectionId::EMPTY,
+        token: &[],
+        number: PacketNumber::from_truncated(2, 4),
+    };
+    let write = |header: &LongHeader<'_>, payload| {
+        let mut out = Vec::new();
+        let number_offset = header.write(&mut out);
+        let header_len = out.len();
+        out.resize(header_len + payload + TAG_LEN, 0);
+        LongHeader::set_length(&mut out, number_offset);
+        out.truncate(header_len);
+        out
+    };
+    let client = [
+        0xd3, 0x6b, 0x33, 0x43, 0xcf, 0x08, 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08, 0x00,
+        0x00, 0x44, 0x9e, 0x00, 0x00, 0x00, 0x02,
+    ];
+    assert_eq!(write(&header, 1162), client);
+
+    header.dst_cid = ConnectionId::EMPTY;
+    header.src_cid = cid(&[0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5]);
+    header.number = PacketNumber::from_truncated(1, 2);
+    let server = [
+        0xd1, 0x6b, 0x33, 0x43, 0xcf, 0x00, 0x08, 0xf0, 0x67, 0xa5, 0x50, 0x2a, 0x42, 0x62, 0xb5,
+        0x00, 0x40, 0x75, 0x00, 0x01,
+    ];
+    assert_eq!(write(&header, 99), server);
+}
+
+/// RFC 9369 §3.2.
+#[test]
+fn versions_number_the_packet_types_differently() {
+    let types = [LongType::Initial, LongType::ZeroRtt, LongType::Handshake];
+    for (version, bits) in [
+        (Version::V1, [0x00, 0x10, 0x20, 0x30]),
+        (Version::V2, [0x10, 0x20, 0x30, 0x00]),
+    ] {
+        for (ty, bits) in types.into_iter().zip(bits) {
+            let packet = long_in(version, ty, &[], &[0; 30]);
+            assert_eq!(packet[0] & 0x30, bits);
+            let kind = Packet::parse(&packet, 8).unwrap().kind;
+            let PacketKind::Long {
+                version: parsed,
+                ty: parsed_ty,
+                ..
+            } = kind
+            else {
+                panic!("{kind:?}");
+            };
+            assert_eq!((parsed, parsed_ty), (version, ty));
+        }
+        let mut retry = Vec::new();
+        write_retry(&mut retry, version, &cid(&[1]), &cid(&[2]), b"token");
+        assert_eq!(retry[0] & 0x30, bits[3]);
+        retry.extend_from_slice(&[0; TAG_LEN]);
+        let kind = Packet::parse(&retry, 8).unwrap().kind;
+        assert!(matches!(kind, PacketKind::Retry { version: parsed, .. } if parsed == version));
+    }
 }
 
 #[test]
@@ -166,7 +246,7 @@ fn malformed_headers_are_refused() {
     assert_eq!(with(5, 21), Err(InvalidPacket));
     // A Retry without a token.
     let mut retry = Vec::new();
-    write_retry(&mut retry, &cid(&[1; 8]), &cid(&[2; 8]), &[]);
+    write_retry(&mut retry, Version::V1, &cid(&[1; 8]), &cid(&[2; 8]), &[]);
     retry.extend_from_slice(&[0; TAG_LEN]);
     assert_eq!(Packet::parse(&retry, 8), Err(InvalidPacket));
 }

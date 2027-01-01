@@ -13,7 +13,7 @@ interoperability, performance, or production claims follow from them.
 Design an independent QUIC implementation with browntls providing TLS, from its
 releases on crates.io.
 
-QUIC version 1, Tokio as the first runtime, and a `no_std` core with `alloc` are
+QUIC versions 1 and 2, Tokio as the first runtime, and a `no_std` core with `alloc` are
 selected. The public API of endpoints and connections, platform support and
 resource limits remain to be decided with their implementation. No kernel
 integration or HTTP/3 support is selected.

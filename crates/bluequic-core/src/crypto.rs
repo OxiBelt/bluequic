@@ -142,6 +142,13 @@ impl core::error::Error for CryptoError {}
 
 /// What both sides need before a TLS session exists.
 pub trait InitialCrypto: Send + Sync {
+    /// Whether this configuration can protect packets of a QUIC version, and
+    /// start sessions in it.
+    ///
+    /// The other methods fail with [`CryptoError::UnsupportedVersion`] for
+    /// versions that it does not have.
+    fn supports_version(&self, version: Version) -> bool;
+
     /// The Initial keys as `side` uses them (RFC 9001 §5.2).
     ///
     /// `client_dst_cid` is the Destination Connection ID of the client's

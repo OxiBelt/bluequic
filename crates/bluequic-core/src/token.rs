@@ -13,6 +13,7 @@ use crate::codec::Reader;
 use crate::config::ServerConfig;
 use crate::crypto::{CryptoError, RandomSource};
 use crate::time::Instant;
+use crate::types::Version;
 
 const RETRY: u8 = 0;
 const LATER: u8 = 1;
@@ -36,8 +37,8 @@ pub(crate) enum Validation {
     },
     /// The client had this address in an earlier connection.
     Earlier(TokenId),
-    /// The client answers a Retry, but not in time or from another address. It
-    /// would not accept another Retry (RFC 9000 §8.1.2).
+    /// The client answers a Retry, but not in time, from another address or in
+    /// another version. It would not accept another Retry (RFC 9000 §8.1.2).
     InvalidRetry,
 }
 
@@ -57,16 +58,25 @@ fn put_ip(out: &mut Vec<u8>, ip: IpAddr) {
     out.extend_from_slice(&ip.octets());
 }
 
+/// The start of every token. A token is good for one version only (RFC 9369
+/// §4.1, §5).
+fn plaintext(kind: u8, config: &ServerConfig, version: Version, now: Instant) -> Vec<u8> {
+    let mut plaintext = alloc::vec![kind];
+    plaintext.extend_from_slice(&version.0.to_be_bytes());
+    plaintext.extend_from_slice(&unix_millis(config, now).to_be_bytes());
+    plaintext
+}
+
 /// The token of a Retry packet that gives the client `retry_src_id`.
 pub(crate) fn for_retry(
     config: &ServerConfig,
+    version: Version,
     remote: SocketAddr,
     original_dst_id: &ConnectionId,
     retry_src_id: &ConnectionId,
     now: Instant,
 ) -> Result<Vec<u8>, CryptoError> {
-    let mut plaintext = alloc::vec![RETRY];
-    plaintext.extend_from_slice(&unix_millis(config, now).to_be_bytes());
+    let mut plaintext = plaintext(RETRY, config, version, now);
     put_ip(&mut plaintext, remote.ip());
     plaintext.extend_from_slice(&remote.port().to_be_bytes());
     for id in [original_dst_id, retry_src_id] {
@@ -78,16 +88,16 @@ pub(crate) fn for_retry(
     Ok(token)
 }
 
-/// A token for later connections from `ip`. The port of a client is another
+/// A token for later connections from `ip` in the same version. The port of a client is another
 /// one each time (RFC 9000 §8.1.3).
 pub(crate) fn for_later(
     config: &ServerConfig,
+    version: Version,
     random: &dyn RandomSource,
     ip: IpAddr,
     now: Instant,
 ) -> Result<Vec<u8>, CryptoError> {
-    let mut plaintext = alloc::vec![LATER];
-    plaintext.extend_from_slice(&unix_millis(config, now).to_be_bytes());
+    let mut plaintext = plaintext(LATER, config, version, now);
     put_ip(&mut plaintext, ip);
     let mut id = TokenId::default();
     random.fill(&mut id)?;
@@ -97,9 +107,11 @@ pub(crate) fn for_later(
     Ok(token)
 }
 
-/// Checks the token of an Initial packet from `remote` to `dst_id`.
+/// Checks the token of an Initial packet of `version` from `remote` to
+/// `dst_id`.
 pub(crate) fn validate(
     config: &ServerConfig,
+    version: Version,
     token: &[u8],
     remote: SocketAddr,
     dst_id: &ConnectionId,
@@ -111,11 +123,12 @@ pub(crate) fn validate(
     let Ok(plaintext) = config.token_key.open(token, CONTEXT) else {
         return Validation::None;
     };
-    parse(config, &plaintext, remote, dst_id, now).unwrap_or(Validation::None)
+    parse(config, version, &plaintext, remote, dst_id, now).unwrap_or(Validation::None)
 }
 
 fn parse(
     config: &ServerConfig,
+    version: Version,
     plaintext: &[u8],
     remote: SocketAddr,
     dst_id: &ConnectionId,
@@ -123,6 +136,7 @@ fn parse(
 ) -> Option<Validation> {
     let mut reader = Reader::new(plaintext);
     let kind = reader.u8().ok()?;
+    let issued_in = Version(reader.u32().ok()?);
     let issued = Duration::from_millis(u64::from_be_bytes(reader.array().ok()?));
     let ip: [u8; 16] = reader.array().ok()?;
     let now = Duration::from_millis(unix_millis(config, now));
@@ -133,7 +147,8 @@ fn parse(
     } else {
         config.token_lifetime
     };
-    let is_valid = ip == *expected_ip
+    let is_valid = issued_in == version
+        && ip == *expected_ip
         && issued <= now.saturating_add(CLOCK_SKEW)
         && now <= issued.saturating_add(lifetime);
 
@@ -183,9 +198,25 @@ mod tests {
     #[test]
     fn a_retry_token_is_good_for_one_address_id_and_time() {
         let config = server_config(1);
-        let token = for_retry(&config, remote(REMOTE), &id(1), &id(2), at(100)).unwrap();
-        let check =
-            |address, dst: u8, secs| validate(&config, &token, remote(address), &id(dst), at(secs));
+        let token = for_retry(
+            &config,
+            Version::V1,
+            remote(REMOTE),
+            &id(1),
+            &id(2),
+            at(100),
+        )
+        .unwrap();
+        let check = |address, dst: u8, secs| {
+            validate(
+                &config,
+                Version::V1,
+                &token,
+                remote(address),
+                &id(dst),
+                at(secs),
+            )
+        };
         let original_dst_id = id(1);
         let valid = Validation::Retry { original_dst_id };
         assert_eq!(check(REMOTE, 2, 100), valid);
@@ -201,15 +232,41 @@ mod tests {
         }
     }
 
+    /// RFC 9369 §4.1, §5.
+    #[test]
+    fn a_token_is_good_for_one_version() {
+        let config = server_config(1);
+        let version = Version::V2;
+        let check = |token: &[u8], version| {
+            validate(&config, version, token, remote(REMOTE), &id(2), at(100))
+        };
+        let token = for_retry(&config, version, remote(REMOTE), &id(1), &id(2), at(100)).unwrap();
+        assert!(matches!(check(&token, version), Validation::Retry { .. }));
+        assert_eq!(check(&token, Version::V1), Validation::InvalidRetry);
+
+        let random = TestCrypto::new(3);
+        let ip = remote(REMOTE).ip();
+        let token = for_later(&config, version, &random, ip, at(100)).unwrap();
+        assert!(matches!(check(&token, version), Validation::Earlier(_)));
+        assert_eq!(check(&token, Version::V1), Validation::None);
+    }
+
     #[test]
     fn a_token_for_later_is_good_for_any_port() {
         let config = server_config(1);
         let random = TestCrypto::new(3);
-        let token = for_later(&config, &random, remote(REMOTE).ip(), at(100)).unwrap();
-        let again = for_later(&config, &random, remote(REMOTE).ip(), at(100)).unwrap();
+        let token = for_later(&config, Version::V1, &random, remote(REMOTE).ip(), at(100)).unwrap();
+        let again = for_later(&config, Version::V1, &random, remote(REMOTE).ip(), at(100)).unwrap();
         assert_ne!(token, again);
         let check = |token: &[u8], address, secs| {
-            validate(&config, token, remote(address), &id(9), at(secs))
+            validate(
+                &config,
+                Version::V1,
+                token,
+                remote(address),
+                &id(9),
+                at(secs),
+            )
         };
         let first = check(&token, "192.0.2.1:7", 1000);
         assert!(matches!(first, Validation::Earlier(_)));
@@ -221,13 +278,13 @@ mod tests {
 
         let mut other = server_config(2);
         assert_eq!(
-            validate(&other, &token, remote(REMOTE), &id(9), at(100)),
+            validate(&other, Version::V1, &token, remote(REMOTE), &id(9), at(100)),
             Validation::None
         );
         // After a restart at 90 seconds, with the time of day.
         other = server_config(1);
         other.unix_time_of_origin = Duration::from_secs(90);
-        let result = validate(&other, &token, remote(REMOTE), &id(9), at(20));
+        let result = validate(&other, Version::V1, &token, remote(REMOTE), &id(9), at(20));
         assert_eq!(result, first);
     }
 }

@@ -462,7 +462,7 @@ impl Connection {
         let config: &ServerConfig = config;
         while self.tokens_pending > 0 {
             let ip = self.path.addresses.remote.ip();
-            let token = token::for_later(config, &*self.endpoint.random, ip, now);
+            let token = token::for_later(config, self.version, &*self.endpoint.random, ip, now);
             let Ok(token) = token else {
                 // They only save a round trip: the connection goes on.
                 self.tokens_pending = 0;
@@ -624,6 +624,7 @@ impl Connection {
                 _ => &[],
             };
             LongHeader {
+                version: self.version,
                 ty,
                 dst_cid,
                 src_cid: self.handshake_id,

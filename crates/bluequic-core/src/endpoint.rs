@@ -4,6 +4,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::iter;
 use core::net::{IpAddr, SocketAddr};
 
 use crate::cid::{ConnectionId, MAX_CID_LEN, ResetToken};
@@ -18,7 +19,7 @@ use crate::error::{TransportError, TransportErrorCode};
 use crate::packet::{InvariantHeader, LongType, Packet, PacketKind, write_version_negotiation};
 use crate::time::Instant;
 use crate::token::{self, TokenId, Validation};
-use crate::transport_parameters::PreferredAddress;
+use crate::transport_parameters::{PreferredAddress, VersionInformation};
 use crate::types::{Side, Version};
 
 mod response;
@@ -75,6 +76,7 @@ pub enum DatagramEvent {
 #[must_use = "the endpoint keeps the packets until it learns the decision"]
 pub struct Incoming {
     key: u64,
+    version: Version,
     remote: SocketAddr,
     local: LocalAddress,
     dst_id: ConnectionId,
@@ -83,6 +85,11 @@ pub struct Incoming {
 }
 
 impl Incoming {
+    /// The version of QUIC in which the client started.
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
     /// The address the client claims to have.
     pub fn remote_address(&self) -> SocketAddr {
         self.remote
@@ -283,13 +290,11 @@ impl Endpoint {
                 src_cid,
                 ..
             } => {
-                if self.server.is_none()
-                    || version == Version::NEGOTIATION
-                    || datagram.len() < MIN_INITIAL
-                {
+                let server = self.server.as_ref()?;
+                if version == Version::NEGOTIATION || datagram.len() < MIN_INITIAL {
                     return None;
                 }
-                if version.is_supported() {
+                if server.accepts(version) {
                     return self.on_first_packet(now, received(), out);
                 }
                 let mut random = [0; 5];
@@ -297,7 +302,8 @@ impl Endpoint {
                 let [bits, reserved @ ..] = random;
                 // Clients must cope with versions that nobody has (§6.3).
                 let reserved = u32::from_be_bytes(reserved) & 0xf0f0_f0f0 | 0x0a0a_0a0a;
-                let versions = [Version(reserved), Version::V1];
+                let offered = server.accepted(&server.versions.offered);
+                let versions: Vec<_> = iter::once(Version(reserved)).chain(offered).collect();
                 write_version_negotiation(out, bits, src_cid, dst_cid, &versions);
                 out.len()
             }
@@ -332,6 +338,7 @@ impl Endpoint {
         let server = self.server.clone()?;
         let packet = Packet::parse(&datagram.data, self.config.connection_id_len).ok()?;
         let PacketKind::Long {
+            version,
             ty: LongType::Initial,
             src_cid,
             token,
@@ -345,7 +352,7 @@ impl Endpoint {
             return None;
         }
         let token = &datagram.data[token];
-        let mut validation = token::validate(&server, token, remote, &dst_id, now);
+        let mut validation = token::validate(&server, version, token, remote, &dst_id, now);
         if let Validation::Earlier(id) = validation
             && !self.use_token(id)
         {
@@ -353,6 +360,7 @@ impl Endpoint {
         }
         let incoming = Incoming {
             key: self.next_key,
+            version,
             remote,
             local: datagram.local,
             dst_id,
@@ -408,7 +416,12 @@ impl Endpoint {
         };
         let no_random = |_| internal("the random source failed");
         let local_id = self.new_id().map_err(no_random)?;
+        let version = incoming.version;
         let mut params = local_parameters(&self.config, &server.transport, local_id.0);
+        params.version_information = Some(VersionInformation {
+            chosen: version,
+            available: server.accepted(&server.versions.deployed),
+        });
         params.stateless_reset_token = Some(local_id.1);
         params.disable_active_migration = !server.migration;
         params.original_destination_connection_id = Some(incoming.dst_id);
@@ -432,11 +445,12 @@ impl Endpoint {
         let params = params
             .encode(Side::Server)
             .map_err(|_| internal("the configuration has invalid values"))?;
-        let session = server.crypto.start_session(Version::V1, params);
+        let session = server.crypto.start_session(version, params);
         let session = session.map_err(|_| internal("the TLS session does not start"))?;
-        let keys = (server.crypto).initial_keys(Version::V1, &incoming.dst_id, Side::Server);
+        let keys = (server.crypto).initial_keys(version, &incoming.dst_id, Side::Server);
         let setup = Setup {
             endpoint: self.config.clone(),
+            version,
             role: SetupRole::Server {
                 config: server,
                 preferred_id,
@@ -537,18 +551,27 @@ impl Endpoint {
         if !has_ids && self.addresses.contains_key(&remote) {
             return Err(ConnectError::AddressInUse);
         }
+        if let Some(version) = config.unusable_version() {
+            return Err(CryptoError::UnsupportedVersion(version).into());
+        }
+        let version = config.first_version;
         let local_id = self.new_id()?;
-        let params = local_parameters(&self.config, &config.transport, local_id.0)
-            .encode(Side::Client)
-            .map_err(ConnectError::InvalidConfiguration)?;
+        let mut params = local_parameters(&self.config, &config.transport, local_id.0);
+        params.version_information = Some(VersionInformation {
+            chosen: version,
+            available: config.versions.clone(),
+        });
+        let params = params.encode(Side::Client);
+        let params = params.map_err(ConnectError::InvalidConfiguration)?;
         let mut remote_id = [0; MIN_INITIAL_ID];
         self.config.random.fill(&mut remote_id)?;
         let remote_id = ConnectionId::new(&remote_id).unwrap_or(ConnectionId::EMPTY);
         let crypto = &config.crypto;
         let setup = Setup {
             endpoint: self.config.clone(),
-            session: crypto.start_session(Version::V1, server_name, params)?,
-            initial_keys: crypto.initial_keys(Version::V1, &remote_id, Side::Client)?,
+            version,
+            session: crypto.start_session(version, server_name, params)?,
+            initial_keys: crypto.initial_keys(version, &remote_id, Side::Client)?,
             role: SetupRole::Client { config },
             remote,
             local: LocalAddress { socket, ip: None },

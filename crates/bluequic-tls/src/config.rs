@@ -111,6 +111,10 @@ impl ServerConfig {
 macro_rules! initial_crypto {
     ($config:ty) => {
         impl InitialCrypto for $config {
+            fn supports_version(&self, version: Version) -> bool {
+                quic_version(version).is_ok()
+            }
+
             fn initial_keys(
                 &self,
                 version: Version,

@@ -12,7 +12,7 @@ use crate::frame::Frame;
 use crate::packet::{self, LongHeader, LongType, PacketNumber};
 use crate::time::Instant;
 use crate::token;
-use crate::types::{Side, Version};
+use crate::types::Side;
 
 fn transmit(incoming: &Incoming, size: usize) -> Transmit {
     Transmit {
@@ -30,6 +30,7 @@ pub(super) fn write_refusal(
     out: &mut Vec<u8>,
 ) -> Option<Transmit> {
     let header = LongHeader {
+        version: incoming.version,
         ty: LongType::Initial,
         dst_cid: incoming.src_id,
         // As good as any: nobody will answer.
@@ -46,7 +47,7 @@ pub(super) fn write_refusal(
     frame.write(out);
     out.resize(out.len() + TAG_LEN, 0);
     LongHeader::set_length(out, number_offset);
-    let keys = (server.crypto).initial_keys(Version::V1, &incoming.dst_id, Side::Server);
+    let keys = (server.crypto).initial_keys(incoming.version, &incoming.dst_id, Side::Server);
     let mut protection = PacketProtection::new(Side::Server, keys.ok()?);
     let sealed = protection.seal(EncryptionLevel::Initial, 0, out, number_offset);
     sealed.ok()?;
@@ -66,9 +67,11 @@ pub(super) fn write_retry(
         return None;
     }
     let (remote, dst_id) = (incoming.remote, &incoming.dst_id);
-    let token = token::for_retry(server, remote, dst_id, &src_id, now).ok()?;
-    packet::write_retry(out, &incoming.src_id, &src_id, &token);
-    let tag = server.crypto.retry_integrity_tag(Version::V1, dst_id, out);
+    // Whatever the client can do besides (RFC 9369 §4.1).
+    let version = incoming.version;
+    let token = token::for_retry(server, version, remote, dst_id, &src_id, now).ok()?;
+    packet::write_retry(out, version, &incoming.src_id, &src_id, &token);
+    let tag = server.crypto.retry_integrity_tag(version, dst_id, out);
     out.extend_from_slice(&tag.ok()?);
     Some(transmit(incoming, out.len()))
 }

@@ -106,15 +106,17 @@ fn a_forged_retry_ends_the_handshake() {
     let connection = network.client.conn();
     let mut packet = Vec::new();
     let forged = ConnectionId::new(&[9; 8]).unwrap();
-    crate::packet::write_retry(&mut packet, &connection.handshake_id, &forged, b"token");
+    crate::packet::write_retry(
+        &mut packet,
+        Version::V1,
+        &connection.handshake_id,
+        &forged,
+        b"token",
+    );
     let crypto = TestCrypto::new(0);
     let original = &connection.original_dst_id;
-    let tag = crate::crypto::InitialCrypto::retry_integrity_tag(
-        &crypto,
-        crate::Version::V1,
-        original,
-        &packet,
-    );
+    let tag =
+        crate::crypto::InitialCrypto::retry_integrity_tag(&crypto, Version::V1, original, &packet);
     packet.extend_from_slice(&tag.unwrap());
     let packet = network::Packet {
         arrives: network.now,
