@@ -38,4 +38,8 @@ pub(crate) enum SentFrame {
     },
     NewToken,
     HandshakeDone,
+    #[cfg(feature = "ack-frequency")]
+    AckFrequency {
+        sequence: u64,
+    },
 }

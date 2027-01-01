@@ -23,12 +23,12 @@ mod rtt;
 use congestion::Packet;
 pub(crate) use congestion::{Congestion, Snapshot};
 pub(crate) use ecn::Ecn;
-pub(crate) use received::ReceivedPackets;
+pub(crate) use received::{AckPolicy, Arrival, ReceivedPackets};
 pub(crate) use rtt::Rtt;
 
 /// How many later packets must be acknowledged before one counts as lost
-/// (RFC 9002 §6.1.1).
-const PACKET_THRESHOLD: u64 = 3;
+/// (RFC 9002 §6.1.1), unless the path turns out to reorder more.
+pub(crate) const PACKET_THRESHOLD: u64 = 3;
 /// How many probe timeouts of only losses are persistent congestion
 /// (RFC 9002 §7.6.1).
 const PERSISTENT_CONGESTION_THRESHOLD: u32 = 3;
@@ -74,6 +74,8 @@ pub(crate) struct PathState {
     /// How many packets the network lost, and their size.
     pub(crate) lost_packets: u64,
     pub(crate) lost_bytes: u64,
+    /// How many later packets must be acknowledged before one counts as lost.
+    pub(crate) packet_threshold: u64,
 }
 
 impl PathState {
@@ -85,6 +87,7 @@ impl PathState {
             ecn: Ecn::new(config.ecn),
             lost_packets: 0,
             lost_bytes: 0,
+            packet_threshold: PACKET_THRESHOLD,
         }
     }
 
@@ -135,11 +138,10 @@ pub(crate) type Fingerprint = [u8; 8];
 struct LostPacket {
     /// Since when it counts as lost.
     since: Instant,
-    size: u16,
-    /// The path on which its loss was a sign of congestion, and the answer of
-    /// the congestion controller.
-    event: Option<(u64, u64)>,
-    frames: Vec<SentFrame>,
+    /// The answer of the congestion controller, if the loss was a sign of
+    /// congestion on the packet's path.
+    event: Option<u64>,
+    packet: SentPacket,
 }
 
 /// The sent packets of one space.
@@ -210,6 +212,11 @@ pub(crate) struct TimerContext {
     /// needs a timer as if it were in flight.
     pub(crate) stalled: [bool; 3],
     pub(crate) max_ack_delay: Duration,
+    /// How much longer the peer may take to report a 1-RTT packet that came
+    /// late, because it was asked to put up with reordering.
+    pub(crate) reordering_delay: Duration,
+    /// How far late packets may raise the packet threshold.
+    pub(crate) max_packet_threshold: u64,
 }
 
 #[derive(Debug, Default)]
@@ -341,16 +348,23 @@ impl Recovery {
             // Packets that were declared lost, but only came late.
             let late: Vec<_> = sent.lost.range(range.clone()).map(|(n, _)| *n).collect();
             for number in late {
-                let Some(packet) = sent.lost.remove(&number) else {
+                let Some(LostPacket { packet, event, .. }) = sent.lost.remove(&number) else {
                     continue;
                 };
-                outcome.acked.extend(packet.frames);
-                if let Some((generation, event)) = packet.event
-                    && generation == path.generation
-                {
-                    let size = packet.size.into();
-                    path.congestion.on_late(now, size, event);
+                if packet.path == path.generation {
+                    // The path reorders this much. A number that was left out
+                    // did not overtake anything.
+                    let skipped = (sent.skipped).is_some_and(|s| number < s && s < ack.largest);
+                    let late_by = ack.largest.saturating_sub(number) - u64::from(skipped);
+                    let threshold = (late_by + 1).min(context.max_packet_threshold);
+                    path.packet_threshold = path.packet_threshold.max(threshold);
                 }
+                if let Some(event) = event
+                    && packet.path == path.generation
+                {
+                    path.congestion.on_late(now, packet.size.into(), event);
+                }
+                outcome.acked.extend(packet.frames);
             }
             sent.acked
                 .insert(first.max(*range.start())..range.end() + 1);
@@ -372,7 +386,7 @@ impl Recovery {
                 path.congestion.on_marks(now, time, marks, &path.rtt);
             }
         }
-        self.detect_lost(space, now, path, context.max_ack_delay, &mut outcome);
+        self.detect_lost(space, now, path, context, &mut outcome);
         // The window grows only after it is known whether there is congestion.
         path.congestion.finish_ack(now, &path.rtt, has_sample);
         if context.unblock.is_none() {
@@ -388,7 +402,7 @@ impl Recovery {
         space: Space,
         now: Instant,
         path: &mut PathState,
-        max_ack_delay: Duration,
+        context: &TimerContext,
         outcome: &mut Outcome,
     ) {
         let sent = &mut self.spaces[space as usize];
@@ -396,12 +410,15 @@ impl Recovery {
         let Some(largest) = sent.largest_acked else {
             return;
         };
-        let delay = path.rtt.loss_delay();
+        let mut delay = path.rtt.loss_delay();
+        if space == Space::Data {
+            delay = delay.saturating_add(context.reordering_delay);
+        }
         let mut numbers = Vec::new();
         for (number, packet) in sent.packets.range(..=largest) {
             // A number that was left out says nothing about reordering.
             let skipped = sent.skipped.is_some_and(|s| *number < s && s < largest);
-            let threshold = PACKET_THRESHOLD + u64::from(skipped);
+            let threshold = path.packet_threshold + u64::from(skipped);
             if largest >= number + threshold || packet.time + delay <= now {
                 numbers.push(*number);
             } else {
@@ -417,7 +434,7 @@ impl Recovery {
         let duration = path
             .rtt
             .pto_base()
-            .saturating_add(max_ack_delay)
+            .saturating_add(context.max_ack_delay)
             .saturating_mul(PERSISTENT_CONGESTION_THRESHOLD);
         let (mut signs, mut packets) = (Vec::new(), Vec::new());
         for number in numbers {
@@ -453,19 +470,18 @@ impl Recovery {
                 }
             }
             outcome.lost.extend(packet.frames.iter().cloned());
-            let packet = LostPacket {
+            let lost = LostPacket {
                 since: now,
-                size: packet.size,
                 event: None,
-                frames: packet.frames,
+                packet,
             };
-            sent.lost.insert(number, packet);
+            sent.lost.insert(number, lost);
         }
         if !signs.is_empty() {
             let event = path.congestion.on_lost(now, &packets, &path.rtt);
             for number in signs {
-                if let Some(packet) = sent.lost.get_mut(&number) {
-                    packet.event = Some((path.generation, event));
+                if let Some(lost) = sent.lost.get_mut(&number) {
+                    lost.event = Some(event);
                 }
             }
         }
@@ -476,7 +492,7 @@ impl Recovery {
 
         // A probe timeout is long enough to wait for a late acknowledgment.
         let keep = path.rtt.pto_base();
-        sent.lost.retain(|_, packet| packet.since + keep > now);
+        sent.lost.retain(|_, lost| lost.since + keep > now);
         let first = sent.packets.first_key_value();
         let first = first.map_or(sent.next_number, |(number, _)| *number);
         sent.acked.remove(0..first);
@@ -547,7 +563,7 @@ impl Recovery {
         if let Some((time, space)) = self.loss_time() {
             let mut outcome = Outcome::default();
             if time <= now {
-                self.detect_lost(space, now, path, context.max_ack_delay, &mut outcome);
+                self.detect_lost(space, now, path, context, &mut outcome);
             }
             return alloc::vec![(space, outcome)];
         }

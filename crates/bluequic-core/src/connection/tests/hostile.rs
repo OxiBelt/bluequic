@@ -5,7 +5,12 @@ use crate::TransportErrorCode as Code;
 use crate::frame::{Frame, NewConnectionId};
 
 /// Delivers a packet with any payload to the server or the client.
-fn inject(network: &mut Network, to_server: bool, level: EncryptionLevel, payload: &[u8]) {
+pub(super) fn inject(
+    network: &mut Network,
+    to_server: bool,
+    level: EncryptionLevel,
+    payload: &[u8],
+) {
     let now = network.now;
     let (from, to, host) = if to_server {
         (network.client_address, address(SERVER), &mut network.client)

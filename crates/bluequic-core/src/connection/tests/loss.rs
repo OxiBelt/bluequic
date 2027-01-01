@@ -20,7 +20,7 @@ impl Rng {
 }
 
 /// Connects and moves data both ways over a bad network.
-fn survive(seed: u64, server: ServerConfig, client: ClientConfig, retry: bool) {
+pub(super) fn survive(seed: u64, server: ServerConfig, client: ClientConfig, retry: bool) {
     let mut rng = Rng::new(seed);
     let mut network = Network::new(server);
     network.max_datagrams = 1 + rng.below(8) as usize;

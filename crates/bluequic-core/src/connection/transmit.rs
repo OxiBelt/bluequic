@@ -268,6 +268,7 @@ impl Connection {
                 has_crypto
                     || self.handshake_done_pending
                     || self.ping_pending
+                    || self.is_immediate_ack_pending()
                     || self.tokens_pending > 0
                     || self.local_ids.has_pending()
                     || self.remote_ids.has_pending()
@@ -276,6 +277,11 @@ impl Connection {
                     || self.streams.has_pending()
             }
         }
+    }
+
+    #[cfg(not(feature = "ack-frequency"))]
+    const fn is_immediate_ack_pending(&self) -> bool {
+        false
     }
 
     /// Whether a PATH_RESPONSE should go to the path in use.
@@ -368,6 +374,8 @@ impl Connection {
         }
         self.write_path_frames(out, limit, self.path.addresses, packet);
         let frames = &mut packet.frames;
+        #[cfg(feature = "ack-frequency")]
+        self.write_ack_frequency(now, out, limit, frames);
         self.remote_ids.write_frames(out, limit, frames);
         self.local_ids.write_frames(out, limit, frames);
         self.write_tokens(now, out, limit, frames);
@@ -477,6 +485,12 @@ impl Connection {
             return 0;
         };
         Frame::Ping.write(out);
+        #[cfg(feature = "ack-frequency")]
+        if self.can_ask_for_acks() {
+            // Its loss should not seem to come from the peer's delay (§8.3 of
+            // the draft).
+            Frame::ImmediateAck.write(out);
+        }
         packet.is_ack_eliciting = true;
         packet.is_marked = self.path.state.ecn.codepoint().is_some();
         out.resize(end, 0);
