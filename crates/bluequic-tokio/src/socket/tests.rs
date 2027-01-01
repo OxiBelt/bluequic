@@ -252,6 +252,8 @@ async fn a_datagram_beyond_every_device_is_too_large() {
     assert!(!DatagramTooLarge::is(&err));
 }
 
+/// Other systems send one at a time, and may have no room for all of them.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn large_segments_arrive_in_more_than_one_batch() {
     let a = UdpSocket::bind(localhost_v4()).unwrap();
