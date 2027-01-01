@@ -121,7 +121,8 @@ impl Connection {
     ///
     /// On a client that resumes a session with 0-RTT, the datagram can be
     /// early data, which can be replayed ([`Connecting::into_early`]) and is
-    /// lost if the server refuses it.
+    /// lost if the server refuses it or does not have the version of QUIC that
+    /// the client starts in.
     ///
     /// Cancel safe: a call that did not complete sends nothing. Of several
     /// calls that wait, the first one goes on first, whatever its priority, but

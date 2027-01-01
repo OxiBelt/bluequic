@@ -359,7 +359,7 @@ lock that nobody holds while waiting.
   in, and `Connection::version` the one in use, which is final once the handshake
   is complete. If a client has to start again in another version, its handles
   stay the same, but streams opened for 0-RTT fail as if the server had refused
-  it, and the `SessionDriver` gets a new session.
+  it, datagrams sent before are lost, and the `SessionDriver` gets a new session.
 - **TLS.** A `SessionDriver` answers what a session waits for. With the `tls`
   feature the default one is `RevocationAnswers`, `Connection::with_tls` reads
   what TLS negotiated. The connection's task also runs the future of a
