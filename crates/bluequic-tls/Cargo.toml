@@ -21,6 +21,12 @@ rustcrypto = ["browntls/rustcrypto"]
 logging = ["browntls/logging"]
 # Session-secret diagnostics. Omit this feature from production builds.
 key-log = ["browntls/key-log"]
+# Extended Key Update (draft-ietf-quic-extended-key-update-03): new key phases
+# from a fresh key exchange, for configurations that ask for it.
+extended-key-update = [
+  "bluequic-core/extended-key-update",
+  "browntls/quic-extended-key-update",
+]
 # Certificate compression (RFC 8879) with titanium-press, in place of the
 # browntls features of these names, which use other libraries.
 zlib = ["dep:titanium-press"]

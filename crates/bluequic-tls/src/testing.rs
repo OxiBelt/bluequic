@@ -106,6 +106,27 @@ pub(crate) fn zero_rtt_configs() -> (ClientConfig, ServerConfig) {
     )
 }
 
+/// Configurations that ask for Extended Key Update, with everything that would
+/// permit 0-RTT without it.
+#[cfg(feature = "extended-key-update")]
+pub(crate) fn extended_configs(
+    provider: &CryptoProvider,
+    client_asks: bool,
+    server_asks: bool,
+) -> (ClientConfig, ServerConfig) {
+    let id = identity();
+    let mut client = tls_client(&id, provider.clone());
+    client.enable_early_data = true;
+    client.extended_key_update = client_asks;
+    let mut server = tls_server(&id, provider.clone());
+    server.max_early_data_size = u32::MAX;
+    server.extended_key_update = server_asks;
+    (
+        ClientConfig::new(Arc::new(client)).unwrap(),
+        ServerConfig::new(Arc::new(server)).unwrap(),
+    )
+}
+
 /// Parameters with this `initial_max_data`.
 pub(crate) fn params(max_data: u64) -> Vec<u8> {
     let mut params = TransportParameters::default();

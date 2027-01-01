@@ -24,13 +24,15 @@ use crate::error::transport_error;
 use crate::keys::{directional, key_change};
 
 mod accept;
+#[cfg(feature = "extended-key-update")]
+mod extended;
 
 use accept::{Choosing, Reading, zero_rtt_terms};
 
 /// Handshake bytes of one level, and the keys that follow them.
 struct Flight {
     bytes: Vec<u8>,
-    change: Option<quic::KeyChange>,
+    change: Option<KeyChange>,
 }
 
 /// How far TLS is.
@@ -217,12 +219,19 @@ impl TlsSession {
         error
     }
 
-    fn after_input(&mut self, result: Result<(), Error>) -> Result<(), TransportError> {
-        if let Err(source) = result {
+    /// Ends the session if TLS failed.
+    fn check(&mut self, result: Result<(), Error>) -> Result<(), TransportError> {
+        result.map_err(|source| {
             let error = transport_error(&source, self.tls().and_then(Connection::alert));
-            return Err(self.fail(error, Some(source)));
-        }
+            self.fail(error, Some(source))
+        })
+    }
+
+    fn after_input(&mut self, result: Result<(), Error>) -> Result<(), TransportError> {
+        self.check(result)?;
         self.collect();
+        #[cfg(feature = "extended-key-update")]
+        self.take_new_keys()?;
         if self.zero_rtt_accepted.is_none() {
             self.zero_rtt_accepted = self.decide_zero_rtt();
         }
@@ -237,6 +246,7 @@ impl TlsSession {
         loop {
             let mut bytes = Vec::new();
             let change = conn.write_hs(&mut bytes);
+            let change = change.map(|change| key_change(change, conn));
             let last = change.is_none();
             self.past_initial |= !last;
             if !last || !bytes.is_empty() {
@@ -295,8 +305,8 @@ impl Session for TlsSession {
         self.check_usable()?;
         while let Some(flight) = self.to_send.pop_front() {
             out.extend_from_slice(&flight.bytes);
-            if let Some(change) = flight.change {
-                return Ok(Some(key_change(change)));
+            if flight.change.is_some() {
+                return Ok(flight.change);
             }
         }
         Ok(None)
@@ -366,11 +376,41 @@ impl Session for TlsSession {
         match conn.export_keying_material(out, label, context) {
             Ok(_) => Ok(()),
             Err(Error::HandshakeNotComplete) => Err(CryptoError::NotReady),
-            Err(_) => Err(CryptoError::Other(
-                "exporting keying material failed".into(),
-            )),
+            Err(_) => Err(export_failed()),
         }
     }
+
+    #[cfg(feature = "extended-key-update")]
+    fn start_extended_key_update(&mut self) -> Result<(), CryptoError> {
+        self.start_exchange()
+    }
+
+    #[cfg(feature = "extended-key-update")]
+    fn confirm_extended_key_update(&mut self, generation: u64) -> Result<(), TransportError> {
+        self.confirm_exchange(generation)
+    }
+
+    #[cfg(feature = "extended-key-update")]
+    fn export_generation_keying_material(
+        &self,
+        generation: u64,
+        out: &mut [u8],
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<(), CryptoError> {
+        self.export_at(generation, out, label, context)
+    }
+
+    #[cfg(feature = "extended-key-update")]
+    fn discard_exporter(&mut self, generation: u64) {
+        if let Tls::Running(conn) = &mut self.tls {
+            conn.discard_exporter(generation);
+        }
+    }
+}
+
+fn export_failed() -> CryptoError {
+    CryptoError::Other("exporting keying material failed".into())
 }
 
 impl fmt::Debug for TlsSession {

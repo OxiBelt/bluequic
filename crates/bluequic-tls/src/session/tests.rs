@@ -13,6 +13,8 @@ use crate::{ClientConfig, ServerConfig};
 mod choosing;
 mod compression;
 mod connection;
+#[cfg(feature = "extended-key-update")]
+mod extended;
 mod protected;
 mod revocation;
 
