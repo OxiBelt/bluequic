@@ -11,6 +11,7 @@ const CONFIG: StreamConfig = StreamConfig {
     stream_window: 1000,
     window: 2500,
     send_buffer: 5000,
+    reset_stream_at: true,
 };
 const CODE: VarInt = VarInt::from_u32(7);
 
@@ -22,6 +23,7 @@ fn params(config: &StreamConfig) -> TransportParameters {
         initial_max_stream_data_uni: config.stream_window,
         initial_max_streams_bidi: config.max_concurrent[0],
         initial_max_streams_uni: config.max_concurrent[1],
+        reset_stream_at: config.reset_stream_at,
         ..Default::default()
     }
 }
@@ -388,6 +390,8 @@ fn higher_priorities_go_first_and_equal_ones_take_turns() {
     let firsts = rest.windows(2).filter(|pair| pair[0] != pair[1]);
     assert!(firsts.count() >= 3, "{order:?}");
 }
+
+mod partial;
 
 /// Both sides send on several streams while packets are lost, duplicated and
 /// reordered; everything arrives once and in order, and nothing is left.

@@ -795,6 +795,7 @@ fn stream_config(config: &TransportConfig) -> StreamConfig {
         stream_window: window(config.stream_receive_window),
         window: window(config.receive_window),
         send_buffer: config.send_window,
+        reset_stream_at: config.reset_stream_at,
     }
 }
 

@@ -39,6 +39,9 @@ pub(super) struct Recv {
     max_data: u64,
     window: u64,
     reset: Option<VarInt>,
+    /// Where the reset takes effect: the bytes below are delivered. The largest
+    /// value without a reset.
+    reliable_size: u64,
     /// Set by the application; what arrives is discarded.
     stopped: Option<VarInt>,
     pub(super) stop_pending: bool,
@@ -56,6 +59,7 @@ impl Recv {
             max_data: window,
             window,
             reset: None,
+            reliable_size: u64::MAX,
             stopped: None,
             stop_pending: false,
             max_data_pending: false,
@@ -91,9 +95,10 @@ impl Recv {
         Ok(consumed)
     }
 
-    /// Whether what arrives goes nowhere.
-    fn discards(&self) -> bool {
-        self.stopped.is_some() || self.reset.is_some()
+    /// The end of the bytes that were read or can still be read, as far as the
+    /// peer said: these take up the window until they are read.
+    fn held_end(&self) -> u64 {
+        self.highest.min(self.reliable_size).max(self.data.offset())
     }
 
     /// Processes a STREAM frame.
@@ -107,13 +112,14 @@ impl Recv {
         // The parser checked the sum.
         let end = offset + data.len() as u64;
         let consumed = self.advance(end, fin, credit)?;
-        if self.discards() {
-            // `advance` made room for the bytes below the final size, which a
-            // reset released already.
+        if self.stopped.is_some() {
             let released = consumed;
             return Ok(Received { consumed, released });
         }
-        self.data.insert(offset, data).map_err(|_| {
+        // What a reset does not promise was released with it.
+        let len = self.reliable_size.saturating_sub(offset);
+        let len = usize::try_from(len).map_or(data.len(), |len| len.min(data.len()));
+        self.data.insert(offset, &data[..len]).map_err(|_| {
             TransportError::new(
                 TransportErrorCode::INTERNAL_ERROR,
                 "too many gaps in stream data",
@@ -125,34 +131,51 @@ impl Recv {
         })
     }
 
-    /// Processes a RESET_STREAM frame.
+    /// Processes a RESET_STREAM frame, whose reliable size is zero, or a
+    /// RESET_STREAM_AT frame.
     pub(super) fn on_reset(
         &mut self,
         error_code: VarInt,
         final_size: u64,
+        reliable_size: u64,
         credit: u64,
     ) -> Result<Received, TransportError> {
         // "Data Recvd": the application gets the data, which it has in full.
         // A complete prefix is not enough, because the FIN bit was missing.
-        let has_all = self.final_size.is_some() && self.is_received();
+        let has_all = self.reset.is_none() && self.is_received();
         let consumed = self.advance(final_size, true, credit)?;
-        if self.discards() {
+        if self.reset.is_some_and(|first| first != error_code) {
+            return Err(TransportError::new(
+                TransportErrorCode::STREAM_STATE_ERROR,
+                "the error code of a reset changed",
+            ));
+        }
+        if self.stopped.is_some() {
             let released = consumed;
             return Ok(Received { consumed, released });
         }
         if has_all {
             return Ok(Received::default());
         }
+        let held = self.held_end();
         self.reset = Some(error_code);
-        let released = final_size - self.data.offset();
-        self.data = Assembler::default();
+        // Frames may arrive out of order; the smallest size counts.
+        self.reliable_size = self.reliable_size.min(reliable_size);
+        self.data.truncate(self.reliable_size);
+        let released = held - self.held_end();
         Ok(Received { consumed, released })
+    }
+
+    /// The error code of a reset, once everything before it was read.
+    fn effective_reset(&self) -> Option<VarInt> {
+        self.reset
+            .filter(|_| self.data.offset() >= self.reliable_size)
     }
 
     /// Reads data in order. `Ok(0)` for a buffer with room is the end of the
     /// stream.
     pub(super) fn read(&mut self, out: &mut [u8]) -> Result<usize, ReadError> {
-        if let Some(error_code) = self.reset {
+        if let Some(error_code) = self.effective_reset() {
             return Err(ReadError::Reset(error_code));
         }
         let len = self.data.read(out);
@@ -178,11 +201,8 @@ impl Recv {
         }
         self.stopped = Some(error_code);
         self.max_data_pending = false;
-        if self.reset.is_some() {
-            return Some(0);
-        }
         self.stop_pending = !self.is_received();
-        let released = self.highest - self.data.offset();
+        let released = self.held_end() - self.data.offset();
         self.data = Assembler::default();
         Some(released)
     }
@@ -200,13 +220,11 @@ impl Recv {
         self.final_size.is_none() && self.stopped.is_none()
     }
 
-    /// Whether the peer has nothing more to send that matters: all data or a
-    /// reset arrived.
+    /// Whether the peer has nothing more to send that matters: all data up to
+    /// the end or the reset arrived.
     fn is_received(&self) -> bool {
-        self.reset.is_some()
-            || self
-                .final_size
-                .is_some_and(|size| self.data.is_complete_to(size))
+        self.final_size
+            .is_some_and(|size| self.data.is_complete_to(size.min(self.reliable_size)))
     }
 
     /// Whether a stopped stream has no use any more: with the final size, all
@@ -218,7 +236,7 @@ impl Recv {
     /// Whether the waiting application can now go on. It stops waiting then.
     pub(super) fn wake(&mut self) -> bool {
         let ready = self.stopped.is_none()
-            && (self.reset.is_some()
+            && (self.effective_reset().is_some()
                 || self.data.readable() > 0
                 || self.final_size == Some(self.data.offset()));
         ready && core::mem::take(&mut self.waiting)

@@ -81,6 +81,15 @@ impl Assembler {
         Ok(())
     }
 
+    /// Drops what was received from the offset `end` on.
+    pub(crate) fn truncate(&mut self, end: u64) {
+        self.pieces.split_off(&end);
+        if let Some(mut last) = self.pieces.last_entry() {
+            let len = usize::try_from(end - last.key()).unwrap_or(usize::MAX);
+            last.get_mut().truncate(len);
+        }
+    }
+
     /// Copies the next bytes in order to `out`, and returns how many.
     pub(crate) fn read(&mut self, out: &mut [u8]) -> usize {
         let Some(mut piece) = self.pieces.remove(&self.offset) else {
@@ -144,6 +153,20 @@ mod tests {
         assert_eq!(assembler.readable(), 0);
         assert_eq!(assembler.offset(), 7);
         assert!(assembler.is_complete_to(7));
+    }
+
+    #[test]
+    fn a_shorter_end_drops_the_rest() {
+        let mut assembler = Assembler::default();
+        assembler.insert(0, b"abcd").unwrap();
+        assembler.insert(6, b"ghij").unwrap();
+        assembler.insert(12, b"mn").unwrap();
+        assembler.truncate(8);
+        assembler.insert(4, b"ef").unwrap();
+        assert_eq!(read(&mut assembler, 100), b"abcdefgh");
+        assembler.insert(8, b"ij").unwrap();
+        assembler.truncate(3);
+        assert_eq!((assembler.readable(), assembler.offset()), (0, 8));
     }
 
     #[test]

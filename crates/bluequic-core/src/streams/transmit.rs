@@ -100,17 +100,12 @@ impl Streams {
         sent: &mut Vec<SentFrame>,
     ) -> bool {
         if let Some(send) = self.send.get_mut(&id) {
-            if let Some((error_code, final_size)) = send.pending_reset() {
-                let frame = Frame::ResetStream {
-                    id,
-                    error_code,
-                    final_size,
-                };
+            if let Some((frame, reliable_size)) = send.pending_reset(id) {
                 if !frame.write_within(out, limit) {
                     return false;
                 }
-                send.set_reset_pending(false);
-                sent.push(SentFrame::ResetStream(id));
+                send.on_reset_sent();
+                sent.push(SentFrame::ResetStream { id, reliable_size });
             }
             if send.blocked_pending {
                 if let Some(max) = send.blocked_limit() {
@@ -198,7 +193,18 @@ impl Streams {
                 }
                 self.free(freed);
             }
-            SentFrame::ResetStream(id) => self.remove_send(*id),
+            SentFrame::ResetStream { id, reliable_size } => {
+                let Some(send) = self.send.get_mut(id) else {
+                    return;
+                };
+                send.on_reset_acked(*reliable_size);
+                if send.is_delivered() {
+                    self.remove_send(*id);
+                    if *reliable_size > 0 {
+                        self.events.push_back(StreamEvent::Finished { id: *id });
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -212,9 +218,10 @@ impl Streams {
                     self.schedule(*id);
                 }
             }
-            SentFrame::ResetStream(id) => {
-                if let Some(send) = self.send.get_mut(id) {
-                    send.set_reset_pending(true);
+            SentFrame::ResetStream { id, reliable_size } => {
+                if let Some(send) = self.send.get_mut(id)
+                    && send.on_reset_lost(*reliable_size)
+                {
                     self.control.insert(*id);
                 }
             }
