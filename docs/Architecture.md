@@ -335,6 +335,17 @@ lock that nobody holds while waiting.
 - **Streams.** A `SendStream` dropped before `finish` is reset, so a cancelled
   sender does not pass for a complete one. A dropped `RecvStream` asks the peer
   to stop.
+- **Partial delivery.** `SendStream::reset_at` resets a stream but still delivers
+  its beginning. Without the support of the peer it fails and changes nothing, so
+  nobody relies on a delivery that will not happen. `SendStream::delivered` waits
+  until the peer has that part.
+- **Datagrams of the application.** `Connection::send_datagram` waits while the
+  queue is full, and during the handshake until it is known whether the peer
+  receives datagrams; `try_send_datagram` does not wait. When there is
+  room, the call that waits longest tries first, so small datagrams do not keep a
+  large one waiting. A call whose future is not polled holds up no other. Each
+  datagram that arrives goes to one caller of `read_datagram`. Nobody has to call
+  it: the queue is bounded, and the oldest datagrams are dropped.
 - **0-RTT.** `Connecting::into_early` gives the connection before its handshake
   completes. If the server refuses 0-RTT, the streams opened before fail with
   `ZeroRttRejected`, and their handles cannot reach new streams with the same
@@ -445,8 +456,8 @@ contradiction.
 | Crate layout, features, `crypto` traits, `testing` session | Implemented |
 | Packets, frames, transport parameters | Codecs implemented |
 | Streams, flow control, connection IDs | Implemented |
-| Datagrams (RFC 9221) | Implemented in `bluequic-core`; tested on a simulated network |
-| Stream resets with partial delivery (draft-ietf-quic-reliable-stream-reset) | Implemented in `bluequic-core` after version 11 of the draft; tested on a simulated network |
+| Datagrams (RFC 9221) | Implemented in `bluequic-core` and `bluequic-tokio`; tested on a simulated network, and by hand against quinn 0.11 over loopback |
+| Stream resets with partial delivery (draft-ietf-quic-reliable-stream-reset) | Implemented in `bluequic-core` and `bluequic-tokio` after version 11 of the draft; tested on a simulated network, only between bluequic endpoints |
 | Loss detection, pacing, ECN validation, ACK generation | Implemented |
 | CUBIC with HyStart++, NewReno | Implemented; tested on a simulated link that queues, drops and marks datagrams |
 | BBR (`bbr`) | Implemented as an experiment; tested like CUBIC, with one connection on the link |

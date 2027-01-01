@@ -98,7 +98,9 @@ impl From<Lost> for ConnectionError {
 #[non_exhaustive]
 pub enum ReadError {
     /// The peer abandoned the stream with this code. Data that was not read
-    /// yet may be lost.
+    /// yet may be lost, except what the peer promised to deliver
+    /// ([`SendStream::reset_at`](crate::SendStream::reset_at)): that was read
+    /// before this error.
     Reset(VarInt),
     /// The connection ended.
     ConnectionLost(ConnectionError),
@@ -177,6 +179,51 @@ impl fmt::Display for ClosedStream {
 }
 
 impl std::error::Error for ClosedStream {}
+
+/// Why a datagram was not sent.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum SendDatagramError {
+    /// The peer receives no datagrams. From
+    /// [`try_send_datagram`](crate::Connection::try_send_datagram) during the
+    /// handshake, it may also be that the peer did not say so yet.
+    Unsupported,
+    /// The datagram is above
+    /// [`max_datagram_payload`](crate::Connection::max_datagram_payload).
+    TooLarge,
+    /// Too many datagrams wait to be sent. Only
+    /// [`try_send_datagram`](crate::Connection::try_send_datagram) returns
+    /// this.
+    Blocked,
+    /// The connection ended.
+    ConnectionLost(ConnectionError),
+}
+
+impl fmt::Display for SendDatagramError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("the peer receives no datagrams"),
+            Self::TooLarge => f.write_str("the datagram does not fit into a packet"),
+            Self::Blocked => f.write_str("too many datagrams wait to be sent"),
+            Self::ConnectionLost(err) => write!(f, "connection lost: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for SendDatagramError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ConnectionLost(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ConnectionError> for SendDatagramError {
+    fn from(err: ConnectionError) -> Self {
+        Self::ConnectionLost(err)
+    }
+}
 
 /// Why an endpoint starts no connection.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -5,12 +5,10 @@
 mod network;
 mod peers;
 
-use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bluequic_core::testing::{TestCrypto, TestSession};
-use bluequic_tokio::bluequic::{ClientConfig, ServerConfig, TransportConfig, VarInt};
+use bluequic_tokio::bluequic::{TransportConfig, VarInt};
 use bluequic_tokio::{ClosedStream, ConnectionError, ReadError, WriteError};
 use network::Conditions;
 use peers::*;
@@ -159,26 +157,6 @@ async fn a_cancelled_read_or_write_loses_nothing() {
     }
     assert!(received == data);
     writer.await.unwrap();
-}
-
-/// A server that hands out tickets and a client that has one from it.
-async fn resumable(server: ServerConfig) -> (Pair, ClientConfig) {
-    let pair = Pair::with(1, Conditions::default(), server);
-    let (client, _server) = pair.connect(client_config()).await;
-    sleep(SOON).await;
-    let ticket = client.with_session(|session| {
-        let session: &dyn Any = session;
-        let session = session.downcast_ref::<TestSession>().unwrap();
-        session.ticket().unwrap().to_vec()
-    });
-    let crypto = TestCrypto::new(6).with_ticket(&ticket);
-    (pair, ClientConfig::new(Arc::new(crypto)))
-}
-
-fn zero_rtt_server() -> ServerConfig {
-    let mut config = server_config();
-    config.crypto = Arc::new(TestCrypto::new(5).with_zero_rtt());
-    config
 }
 
 #[tokio::test(start_paused = true)]

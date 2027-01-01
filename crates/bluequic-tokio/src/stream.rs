@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use bluequic_core::{
-    ConnectionError as Lost, ReadError as TransportReadError, StreamId, VarInt,
+    ConnectionError as Lost, ReadError as TransportReadError, ResetAtError, StreamId, VarInt,
     WriteError as TransportWriteError,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -41,11 +41,14 @@ pub struct SendStream {
     early: bool,
     /// Finished or reset by this side.
     closed: Option<Closed>,
+    written: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Closed {
     Finished,
+    /// Reset, but the beginning is still delivered.
+    ResetAt,
     Reset,
 }
 
@@ -56,12 +59,18 @@ impl SendStream {
             id,
             early,
             closed: None,
+            written: 0,
         }
     }
 
     /// The stream's ID.
     pub fn id(&self) -> StreamId {
         self.id
+    }
+
+    /// How many bytes were written so far.
+    pub fn bytes_written(&self) -> u64 {
+        self.written
     }
 
     /// Whether the ID may belong to another stream by now.
@@ -105,6 +114,7 @@ impl SendStream {
         }
         match state.transport.write(self.id, data) {
             Ok(written) => {
+                self.written += written as u64;
                 state.wake_driver();
                 Poll::Ready(Ok(written))
             }
@@ -160,6 +170,9 @@ impl SendStream {
 
     /// Abandons the stream with `code`, which the application protocol
     /// defines. Data the peer did not receive yet is not sent again.
+    ///
+    /// After [`reset_at`](Self::reset_at) this gives up the rest of what that
+    /// promised. The peer sees the code from there, not this one.
     pub fn reset(&mut self, code: VarInt) -> Result<(), ClosedStream> {
         let state = &mut *self.connection.0.lock();
         if self.closed == Some(Closed::Reset) || self.failure(state).is_some() {
@@ -174,8 +187,39 @@ impl SendStream {
         Ok(())
     }
 
+    /// Abandons the stream with `code`, but still delivers its first
+    /// `reliable_size` bytes (draft-ietf-quic-reliable-stream-reset). The
+    /// peer reads at least these before it sees the code. For all that was
+    /// written so far, pass [`bytes_written`](Self::bytes_written).
+    ///
+    /// The stream may be finished already. Another call with the same code can
+    /// lower the size. The bytes are still delivered after the handle is
+    /// dropped, as long as the connection lives; [`delivered`](Self::delivered)
+    /// waits until the peer has them.
+    ///
+    /// Fails without any effect if the peer does not support it
+    /// ([`Connection::supports_reset_at`](crate::Connection::supports_reset_at)).
+    /// [`ResetAtError::Closed`] also stands for a stream that the peer stopped
+    /// or that refused 0-RTT discarded, and for a connection that ended;
+    /// [`delivered`](Self::delivered) tells which.
+    pub fn reset_at(&mut self, code: VarInt, reliable_size: u64) -> Result<(), ResetAtError> {
+        let state = &mut *self.connection.0.lock();
+        if self.closed == Some(Closed::Reset) || self.failure(state).is_some() {
+            return Err(ResetAtError::Closed);
+        }
+        state.transport.reset_at(self.id, code, reliable_size)?;
+        self.closed = Some(match reliable_size {
+            // Nothing is left whose delivery the transport reports.
+            0 => Closed::Reset,
+            _ => Closed::ResetAt,
+        });
+        state.wake_driver();
+        Ok(())
+    }
+
     /// Waits until the peer acknowledged the whole stream, after
-    /// [`finish`](Self::finish).
+    /// [`finish`](Self::finish), or the part that is still delivered, after
+    /// [`reset_at`](Self::reset_at).
     ///
     /// Fails if the peer stops reading instead, so before `finish` it waits
     /// for that alone. Data that is acknowledged reached the peer's
