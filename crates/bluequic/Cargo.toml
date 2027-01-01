@@ -46,6 +46,7 @@ key-log = ["bluequic-tls?/key-log"]
 zlib = ["bluequic-tls?/zlib"]
 brotli = ["bluequic-tls?/brotli"]
 zstd = ["bluequic-tls?/zstd"]
+quic-lb = ["bluequic-core/quic-lb", "bluequic-tls?/quic-lb"]
 
 [dependencies]
 bluequic-core = { workspace = true }

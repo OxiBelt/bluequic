@@ -26,7 +26,7 @@ bluequic          the crate applications depend on; no code of its own
 
 | Crate | Standards | I/O |
 |---|---|---|
-| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, RFC 9221, RFC 9287, RFC 9368, RFC 9369, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406, RFC 9438, draft-ietf-ccwg-bbr-07 and draft-ietf-quic-reliable-stream-reset | None: time, randomness and datagrams come from the caller |
+| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, RFC 9221, RFC 9287, RFC 9368, RFC 9369, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406, RFC 9438, draft-ietf-ccwg-bbr-07, draft-ietf-quic-reliable-stream-reset and draft-ietf-quic-load-balancers-22 | None: time, randomness and datagrams come from the caller |
 | `bluequic-tls` | RFC 9001 and RFC 9846, through browntls | None |
 | `bluequic-tokio` | The I/O of the same standards | Sockets and timers at the root; files and network for TLS in `tls` |
 | `bluequic` | None of its own | None |
@@ -59,6 +59,7 @@ to the facade in the change that adds it to one of those crates;
 | `extended-key-update` | all | [Extended Key Update](#extended-key-update), for browntls configurations that ask for it |
 | `ack-frequency` | `bluequic-core`, `bluequic-tokio` | The ACK Frequency extension: endpoints ask their peers for fewer acknowledgments |
 | `receive-timestamps` | `bluequic-core`, `bluequic-tokio` | The Receive Timestamps extension: endpoints ask their peers when packets arrived |
+| `quic-lb` | `bluequic-core`, `bluequic-tls` | Connection IDs that a load balancer can route by: `bluequic::quic_lb`, and the key `bluequic::tls::LoadBalancerKey` |
 | `testing` | `bluequic-core` only | The session without security; the facade does not offer it |
 
 `tls` is a default because QUIC cannot run without a cryptographic handshake
@@ -68,7 +69,8 @@ to the facade in the change that adds it to one of those crates;
 specifications are Internet-Drafts, whose code points may still change.
 
 `native`, `rustcrypto`, `logging` and `key-log` turn on the browntls feature of
-the same name. Three groups of browntls features are left out: `tls12`, because
+the same name. `quic-lb` uses the AES of `browntls-crypto`, whichever provider
+TLS uses. Three groups of browntls features are left out: `tls12`, because
 QUIC uses TLS 1.3 only (RFC 9001 §4.2), `dtls`, and the certificate compression
 features, which use other libraries: `zlib`, `brotli` and `zstd` here turn on
 titanium-press instead.
@@ -227,7 +229,9 @@ task of its own.
 - **Connection IDs** are random, or come from the `ConnectionIdGenerator` of the
   application, for a load balancer that reads them. All of one endpoint have the
   same length. `Endpoint::renew_ids` has a connection replace those that it
-  issued, for example after `Endpoint::set_connection_ids`.
+  issued, for example after `Endpoint::set_connection_ids`. `quic_lb::Generator`
+  is such a generator for QUIC-LB, and `quic_lb::Decoder` reads its connection
+  IDs on a load balancer.
 - **Time** enters as `Instant` with every call. `poll_timeout` returns the next
   deadline and `handle_timeout` acts on it.
 - **Sending.** `poll_transmit` fills the caller's buffer and returns a
@@ -251,6 +255,7 @@ Decisions that the RFCs leave open:
 | Server connection IDs | At least 8 random bytes. Those that clients invent count only together with their address. |
 | Address validation tokens | Encrypted by the application's `AddressTokenKey`. Those from NEW_TOKEN frames work once per endpoint, for the same IP address. A Retry token is bound to address, connection ID and time. |
 | Replacing connection IDs | Each new one retires one old one (Retire Prior To), because a peer may give up a path that finds no other at once. Another renewal starts when the peer retired all of the last. |
+| QUIC-LB | Draft 22. Nonces count up from a random one if there is a key, and are random otherwise. When they run out, connection IDs are not routable instead of repeated. Without a key or a configuration, a peer gets one connection ID at a time and is asked not to migrate, as the draft recommends. |
 | Reset tokens | Looked up through a pseudorandom function, so the time of a lookup tells nothing about them (RFC 9000 §10.3.1). |
 | Datagram size | Starts at 1200 bytes. Once the path is validated, probes look for a larger size up to `mtu_discovery` (RFC 8899). If only large packets get lost, the size goes back to 1200 bytes, and the search starts again below the old size once a datagram of 1200 bytes arrives. After three such steps, each within 10 minutes of the one before, it waits for 10 minutes. The I/O layer may report sizes that the system refuses to send (`handle_datagram_too_large`). |
 | ICMP messages about the datagram size | Optional: an I/O layer may pass them to `Endpoint::handle_packet_too_big`. They count only if they quote the first bytes of a packet in flight, with 64 bits that are as good as random. They can bound the search or restart it, never raise the size (RFC 8899 §4.6). So who sees the packets of a connection can hold it at 1200 bytes for 10 minutes with one message; losing the large packets would do the same. |
@@ -484,6 +489,7 @@ contradiction.
 | Packet protection state (`PacketProtection`) | Implemented |
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
 | Connection IDs from a generator, and replacing them | Implemented; tested on a simulated network |
+| Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included |
 | Multiple paths (RFC 10069) | The interface only: `TransportConfig::max_paths` has no effect yet |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |

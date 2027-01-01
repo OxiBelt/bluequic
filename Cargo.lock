@@ -154,6 +154,7 @@ version = "0.1.0-dev"
 dependencies = [
  "bluequic-core",
  "browntls",
+ "browntls-crypto",
  "hex",
  "rcgen",
  "titanium-press",

@@ -32,10 +32,13 @@ extended-key-update = [
 zlib = ["dep:titanium-press"]
 brotli = ["dep:titanium-press"]
 zstd = ["dep:titanium-press"]
+# The key of the connection IDs of `bluequic_core::quic_lb`.
+quic-lb = ["bluequic-core/quic-lb", "dep:browntls-crypto"]
 
 [dependencies]
 bluequic-core = { workspace = true }
 browntls = { workspace = true, features = ["alloc"] }
+browntls-crypto = { workspace = true, optional = true }
 titanium-press = { workspace = true, optional = true }
 
 [dev-dependencies]
