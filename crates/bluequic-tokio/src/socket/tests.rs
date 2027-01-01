@@ -4,6 +4,8 @@ use std::future::poll_fn;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
+use socket2::{Domain, Socket, Type};
+
 use super::*;
 
 fn localhost_v4() -> SocketAddr {
@@ -71,11 +73,17 @@ async fn ipv4_datagrams_keep_ecn_and_local_address() {
     exchange(&a, &b, to, Ipv4Addr::LOCALHOST.into()).await;
 }
 
-/// `None` on a host without IPv6, unless `BLUEQUIC_REQUIRE_IPV6` is set, as
-/// in CI.
+/// A dual-stack socket, which is not the default on Windows. `None` on a host
+/// without IPv6, unless `BLUEQUIC_REQUIRE_IPV6` is set, as in CI.
 fn bind_v6(ip: Ipv6Addr) -> Option<UdpSocket> {
-    match std::net::UdpSocket::bind((ip, 0)) {
-        Ok(socket) => Some(UdpSocket::from_std(socket).unwrap()),
+    let bind = || {
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+        socket.set_only_v6(false)?;
+        socket.bind(&SocketAddr::from((ip, 0)).into())?;
+        Ok::<_, io::Error>(socket)
+    };
+    match bind() {
+        Ok(socket) => Some(UdpSocket::from_std(socket.into()).unwrap()),
         Err(err) => {
             let required = std::env::var_os("BLUEQUIC_REQUIRE_IPV6").is_some();
             assert!(!required, "IPv6 is required: {err}");

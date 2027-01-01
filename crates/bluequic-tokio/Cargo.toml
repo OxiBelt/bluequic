@@ -37,6 +37,9 @@ bluequic-core = { workspace = true, features = ["std", "testing"] }
 browntls = { workspace = true, features = ["std", "native"] }
 # Certificates generated at test run time (no committed private keys).
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# Dual-stack sockets, which the standard library cannot ask for. Tokio uses it
+# as well.
+socket2 = "0.6.7"
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "time", "test-util"] }
 
 [[test]]

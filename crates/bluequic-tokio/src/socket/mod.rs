@@ -109,6 +109,10 @@ pub struct UdpSocket {
 impl UdpSocket {
     /// Binds a socket to `addr`.
     ///
+    /// The system decides whether one bound to `[::]` carries IPv4 as well. By
+    /// default it does on Linux and macOS, and not on Windows. For a certain
+    /// choice, set `IPV6_V6ONLY` and use [`from_std`](Self::from_std).
+    ///
     /// Fails outside a Tokio runtime with I/O enabled.
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
         Self::from_std(std::net::UdpSocket::bind(addr)?)
