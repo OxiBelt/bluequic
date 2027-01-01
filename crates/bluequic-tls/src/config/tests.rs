@@ -1,5 +1,5 @@
-//! The configuration checks, and the packets of RFC 9001 Appendix A as the
-//! configurations' keys protect them.
+//! The configuration checks, and the packets of RFC 9001 Appendix A and RFC 9369
+//! Appendix A as the configurations' keys protect them.
 
 use alloc::string::String;
 use alloc::vec;
@@ -13,7 +13,7 @@ use hex::decode;
 use super::*;
 use crate::testing::*;
 
-/// The Destination Connection ID of Appendix A.
+/// The Destination Connection ID of both appendices.
 fn dst_cid() -> ConnectionId {
     ConnectionId::new(&decode("8394c8f03e515708").unwrap()).unwrap()
 }
@@ -21,6 +21,7 @@ fn dst_cid() -> ConnectionId {
 /// Checks that `sender` protects the packet as Appendix A does, and that the
 /// other side opens the result.
 fn check_initial(
+    version: Version,
     sender: Side,
     pn: u64,
     header: &str,
@@ -30,8 +31,8 @@ fn check_initial(
 ) {
     let (client, server) = configs();
     let keys = |side| match side {
-        Side::Client => client.initial_keys(Version::V1, &dst_cid(), side).unwrap(),
-        Side::Server => server.initial_keys(Version::V1, &dst_cid(), side).unwrap(),
+        Side::Client => client.initial_keys(version, &dst_cid(), side).unwrap(),
+        Side::Server => server.initial_keys(version, &dst_cid(), side).unwrap(),
     };
     let level = EncryptionLevel::Initial;
 
@@ -77,6 +78,7 @@ fn a_client_initial_is_protected_as_in_the_rfc() {
     let mut payload = decode(crypto).unwrap();
     payload.resize(1162, 0);
     check_initial(
+        Version::V1,
         Side::Client,
         2,
         "c300000001088394c8f03e5157080000449e00000002",
@@ -88,6 +90,18 @@ fn a_client_initial_is_protected_as_in_the_rfc() {
             "e221af44860018ab0856972e194cd934",
         ],
     );
+    check_initial(
+        Version::V2,
+        Side::Client,
+        2,
+        "d36b3343cf088394c8f03e5157080000449e00000002",
+        &payload,
+        "ffe67b6abcdb4298b485dd04de806071",
+        [
+            "d76b3343cf088394c8f03e5157080000449ea0c95e82ffe67b6abcdb4298b485",
+            "a18b2faa745b6fe189cf772a9f84cbfc",
+        ],
+    );
 }
 
 /// Appendix A.3.
@@ -97,15 +111,29 @@ fn a_server_initial_is_protected_as_in_the_rfc() {
         88cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c94\
         0d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00\
         020304";
+    let payload = decode(payload).unwrap();
     check_initial(
+        Version::V1,
         Side::Server,
         1,
         "c1000000010008f067a5502a4262b50040750001",
-        &decode(payload).unwrap(),
+        &payload,
         "2cd0991cd25b0aac406a5816b6394100",
         [
             "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a",
             "3d20398c276456cbc42158407dd074ee",
+        ],
+    );
+    check_initial(
+        Version::V2,
+        Side::Server,
+        1,
+        "d16b3343cf0008f067a5502a4262b50040750001",
+        &payload,
+        "6f05d8a4398c47089698baeea26b91eb",
+        [
+            "dc6b3343cf0008f067a5502a4262b5004075d92faaf16f05d8a4398c47089698",
+            "1a3e2c43edd9ce7ca84bed8521e2e140",
         ],
     );
 }
@@ -114,21 +142,27 @@ fn a_server_initial_is_protected_as_in_the_rfc() {
 #[test]
 fn a_retry_has_the_integrity_tag_of_the_rfc() {
     let (client, server) = configs();
-    let retry = "ff000000010008f067a5502a4262b574\
+    let version_1 = "ff000000010008f067a5502a4262b574\
         6f6b656e04a265ba2eff4d829058fb3f\
         0f2496ba";
-    let retry = decode(retry).unwrap();
-    let (retry, tag) = retry.split_at(retry.len() - TAG_LEN);
-    for tagger in [&client as &dyn InitialCrypto, &server] {
-        let computed = tagger.retry_integrity_tag(Version::V1, &dst_cid(), retry);
-        assert_eq!(computed.unwrap(), tag);
+    let version_2 = "cf6b3343cf0008f067a5502a4262b574\
+        6f6b656ec8646ce8bfe33952d9555436\
+        65dcc7b6";
+    for (version, retry) in [(Version::V1, version_1), (Version::V2, version_2)] {
+        let retry = decode(retry).unwrap();
+        let (retry, tag) = retry.split_at(retry.len() - TAG_LEN);
+        for tagger in [&client as &dyn InitialCrypto, &server] {
+            let computed = tagger.retry_integrity_tag(version, &dst_cid(), retry);
+            assert_eq!(computed.unwrap(), tag);
+        }
     }
 }
 
 #[test]
 fn other_versions_are_refused() {
     let (client, server) = configs();
-    let version = Version(0x6b33_43cf);
+    let version = Version(0xff00_001d);
+    assert!(!client.supports_version(version) && !server.supports_version(version));
     let refused = CryptoError::UnsupportedVersion(version);
     let initial = client.initial_keys(version, &dst_cid(), Side::Client);
     assert_eq!(initial.err(), Some(refused.clone()));

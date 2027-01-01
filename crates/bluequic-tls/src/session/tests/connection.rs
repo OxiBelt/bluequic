@@ -24,11 +24,11 @@ fn address(is_client: bool) -> SocketAddr {
     address.parse().unwrap()
 }
 
-struct Host {
+pub(super) struct Host {
     endpoint: quic::Endpoint,
-    connection: Option<(ConnectionHandle, quic::Connection)>,
-    events: Vec<Event>,
-    received: Vec<u8>,
+    pub(super) connection: Option<(ConnectionHandle, quic::Connection)>,
+    pub(super) events: Vec<Event>,
+    pub(super) received: Vec<u8>,
 }
 
 impl Host {
@@ -38,16 +38,23 @@ impl Host {
 }
 
 /// Two endpoints whose datagrams all arrive, after ten milliseconds.
-struct Pair {
-    client: Host,
-    server: Host,
-    now: Instant,
+pub(super) struct Pair {
+    pub(super) client: Host,
+    pub(super) server: Host,
+    pub(super) now: Instant,
     in_flight: Vec<(Instant, bool, Vec<u8>)>,
-    retry: bool,
+    pub(super) retry: bool,
 }
 
 impl Pair {
-    fn new(server: ServerConfig) -> Self {
+    pub(super) fn new(server: ServerConfig) -> Self {
+        Self::with(Arc::new(server), |_| {})
+    }
+
+    pub(super) fn with(
+        server: Arc<dyn ServerCrypto>,
+        change: impl FnOnce(&mut quic::ServerConfig),
+    ) -> Self {
         let provider = native::default_provider();
         let endpoint = |server| {
             let random = Arc::new(Random::new(&provider));
@@ -61,7 +68,8 @@ impl Pair {
             }
         };
         let token_key = Arc::new(TokenKey::new(&provider, &[2; 32]).unwrap());
-        let config = quic::ServerConfig::new(Arc::new(server), token_key);
+        let mut config = quic::ServerConfig::new(server, token_key);
+        change(&mut config);
         Self {
             client: endpoint(None),
             server: endpoint(Some(Arc::new(config))),
@@ -72,7 +80,10 @@ impl Pair {
     }
 
     fn connect(&mut self, client: &ClientConfig, name: &str) {
-        let config = quic::ClientConfig::new(Arc::new(client.clone()));
+        self.connect_with(quic::ClientConfig::new(Arc::new(client.clone())), name);
+    }
+
+    pub(super) fn connect_with(&mut self, config: quic::ClientConfig, name: &str) {
         let endpoint = &mut self.client.endpoint;
         let connected = endpoint.connect(
             self.now,
@@ -85,11 +96,11 @@ impl Pair {
         self.client.events.clear();
     }
 
-    fn client(&mut self) -> &mut quic::Connection {
+    pub(super) fn client(&mut self) -> &mut quic::Connection {
         self.client.conn()
     }
 
-    fn run(&mut self, time: Duration) {
+    pub(super) fn run(&mut self, time: Duration) {
         let end = self.now + time;
         loop {
             self.drive(true);
@@ -150,7 +161,8 @@ impl Pair {
                 host.connection = Some(endpoint.accept(incoming, now).unwrap());
                 host.events.clear();
             }
-            Some(DatagramEvent::Response(_)) | None => {}
+            Some(DatagramEvent::Response(_)) => self.in_flight.push((now, !from_client, out)),
+            None => {}
         }
     }
 
@@ -196,7 +208,7 @@ impl Pair {
     }
 }
 
-fn write(connection: &mut quic::Connection, data: &[u8]) -> StreamId {
+pub(super) fn write(connection: &mut quic::Connection, data: &[u8]) -> StreamId {
     let id = connection.open(Dir::Bidi).unwrap();
     assert_eq!(connection.write(id, data), Ok(data.len()));
     connection.finish(id).unwrap();

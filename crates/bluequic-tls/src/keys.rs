@@ -113,6 +113,7 @@ pub(crate) fn key_change(change: quic::KeyChange, conn: &quic::Connection) -> Ke
 pub(crate) fn quic_version(version: Version) -> Result<quic::Version, CryptoError> {
     match version {
         Version::V1 => Ok(quic::Version::V1),
+        Version::V2 => Ok(quic::Version::V2),
         other => Err(CryptoError::UnsupportedVersion(other)),
     }
 }
