@@ -97,6 +97,8 @@ pub enum Dir {
 pub struct StreamId(u64);
 
 impl StreamId {
+    /// The lowest stream ID.
+    pub(crate) const FIRST: Self = Self(0);
     /// How many streams of one kind can exist (RFC 9000 §4.6).
     pub(crate) const MAX_STREAMS: u64 = 1 << 60;
 

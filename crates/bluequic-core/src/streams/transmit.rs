@@ -3,19 +3,6 @@
 use super::*;
 
 impl Streams {
-    /// Puts a stream at the end of its priority if it has data to send.
-    pub(super) fn schedule(&mut self, id: StreamId) {
-        if let Some(send) = self.send.get_mut(&id)
-            && send.turn.is_none()
-            && send.has_pending_data()
-        {
-            let turn = self.next_turn;
-            self.next_turn += 1;
-            send.turn = Some(turn);
-            self.schedule.insert((Reverse(send.priority), turn, id));
-        }
-    }
-
     /// Whether to call [`Self::write_control_frames`] and [`Self::write_data`].
     /// They may still write nothing, if all that was pending is a report that
     /// has become pointless.
@@ -150,13 +137,14 @@ impl Streams {
         above: Option<i32>,
         sent: &mut Vec<SentFrame>,
     ) {
-        while let Some(&key @ (Reverse(priority), _, id)) = self.schedule.first() {
+        while let Some((priority, turn, id)) = self.schedule.next() {
             if above.is_some_and(|above| priority <= above) {
                 return;
             }
+            // A stream leaves the schedule before its state is removed.
             let Some(send) = self.send.get_mut(&id) else {
-                self.schedule.remove(&key);
-                continue;
+                debug_assert!(false, "{id} is scheduled without state");
+                return;
             };
             let room = limit.saturating_sub(out.len());
             let header = stream_header_len(id, send.data.pending_offset(), room);
@@ -170,8 +158,14 @@ impl Streams {
             crate::frame::write_stream_header(out, id, range.start, Some(len), fin);
             send.data.copy(&range, out);
             sent.push(SentFrame::Stream { id, range, fin });
-            unschedule(&mut self.schedule, id, send);
-            self.schedule(id);
+            if !send.has_pending_data() {
+                self.schedule.remove(id, send);
+            }
+            // The turn is over, also if another stream used it.
+            if let Some(send) = self.send.get_mut(&turn) {
+                self.schedule.remove(turn, send);
+                self.schedule.insert(turn, send);
+            }
         }
     }
 
@@ -185,7 +179,7 @@ impl Streams {
                 let freed = send.on_ack(range.clone(), *fin);
                 let is_delivered = send.is_delivered();
                 if !send.has_pending_data() {
-                    unschedule(&mut self.schedule, *id, send);
+                    self.schedule.remove(*id, send);
                 }
                 if is_delivered {
                     self.remove_send(*id);
@@ -215,7 +209,7 @@ impl Streams {
             SentFrame::Stream { id, range, fin } => {
                 if let Some(send) = self.send.get_mut(id) {
                     send.on_loss(range.clone(), *fin);
-                    self.schedule(*id);
+                    self.schedule.insert(*id, send);
                 }
             }
             SentFrame::ResetStream { id, reliable_size } => {

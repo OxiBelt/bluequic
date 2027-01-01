@@ -84,6 +84,8 @@ pub(super) struct Send {
     /// Whether the application waits for the peer to raise the limit.
     pub(super) waiting: bool,
     pub(super) priority: i32,
+    /// Whether the stream takes turns with others of its priority.
+    pub(super) incremental: bool,
     /// The place in the schedule, if the stream is in it.
     pub(super) turn: Option<u64>,
 }
@@ -99,6 +101,7 @@ impl Send {
             stopped: None,
             waiting: false,
             priority: 0,
+            incremental: true,
             turn: None,
         }
     }
