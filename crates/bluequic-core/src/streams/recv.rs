@@ -219,6 +219,11 @@ impl Recv {
         self.max_data
     }
 
+    /// How far the application has read.
+    pub(super) fn offset(&self) -> u64 {
+        self.data.offset()
+    }
+
     /// Whether the peer may still need a higher limit.
     pub(super) fn needs_limit(&self) -> bool {
         self.final_size.is_none() && self.stopped.is_none()

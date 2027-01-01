@@ -26,7 +26,10 @@ use crate::types::Version;
 mod frames;
 mod keys;
 mod packets;
+mod paths;
 mod recovery;
+mod streams;
+mod timers;
 mod tuples;
 
 /// The log of a connection, and the state that it tells so far.
@@ -39,6 +42,11 @@ pub(super) struct Log {
     /// For each path ID in use.
     recovery: BTreeMap<u32, recovery::RecoveryLog>,
     tuples: tuples::Tuples,
+    /// For each path ID in use.
+    paths: BTreeMap<u32, paths::PathLog>,
+    timers: timers::Timers,
+    /// Why the connection cannot send data.
+    blocked: Option<&'static str>,
     /// The packet that is being sent.
     plaintext: Option<packets::Plaintext>,
     /// Where the events of the received datagram start.
@@ -97,6 +105,8 @@ impl Connection {
     /// Stops logging, and drops the records that were not taken.
     pub fn stop_qlog(&mut self) {
         self.qlog = None;
+        self.streams.log.enable(false);
+        self.datagrams.log.enable(false);
     }
 
     /// A name for the file of the log that no other connection has, whatever
@@ -172,13 +182,19 @@ impl Connection {
             keys: Default::default(),
             recovery: Default::default(),
             tuples: Default::default(),
+            paths: Default::default(),
+            timers: Default::default(),
+            blocked: None,
             plaintext: None,
             datagram_start: 0,
         }));
+        self.streams.log.enable(true);
+        self.datagrams.log.enable(true);
         // The tuple of the handshake is the first one.
         self.log_tuples();
         self.log_keys();
         self.log_recovery_parameters();
+        self.log_paths();
     }
 
     /// Logs the version in which this client starts, and what it declares.
@@ -244,7 +260,11 @@ impl Connection {
     pub(super) fn log_changes(&mut self) {
         self.log_keys();
         self.log_tuples();
+        self.log_paths();
         self.log_recovery();
+        self.log_streams();
+        self.log_blocked();
+        self.log_timers();
         // The last events about a tuple come before its end.
         self.log_old_tuples();
         // It is put back below.

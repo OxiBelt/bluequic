@@ -44,7 +44,9 @@ impl Connection {
         if data.len() > max.ok_or(SendDatagramError::Unsupported)? {
             return Err(SendDatagramError::TooLarge);
         }
-        self.datagrams.push(data, priority)
+        let result = self.datagrams.push(data, priority);
+        self.log_stream_call();
+        result
     }
 
     /// The next datagram that arrived. After `None`, an
@@ -52,7 +54,9 @@ impl Connection {
     ///
     /// Those that arrived before the connection ended can still be read.
     pub fn read_datagram(&mut self) -> Option<Vec<u8>> {
-        self.datagrams.read()
+        let data = self.datagrams.read();
+        self.log_stream_call();
+        data
     }
 
     /// The largest datagram that [`Self::send_datagram`] takes now, or `None`
@@ -131,7 +135,7 @@ impl Connection {
                     break;
                 }
                 // The paths carry less than when it was queued.
-                self.datagrams.pop();
+                self.datagrams.drop_next();
                 continue;
             }
             self.streams.write_data(out, limit, Some(priority), frames);

@@ -90,6 +90,16 @@ impl Mtu {
         self.current
     }
 
+    /// Whether there is no larger size to try for now.
+    #[cfg(feature = "qlog")]
+    pub(super) const fn is_done(&self) -> bool {
+        match self.phase {
+            Phase::Base { .. } => false,
+            Phase::Searching => self.upper - self.current < MIN_STEP,
+            Phase::Complete { .. } => true,
+        }
+    }
+
     /// Applies the `max_udp_payload_size` of the peer.
     pub(super) fn set_peer_max(&mut self, max: u64) {
         let max = u16::try_from(max).unwrap_or(u16::MAX).max(MIN_MTU);

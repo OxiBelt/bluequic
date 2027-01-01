@@ -325,6 +325,7 @@ impl Connection {
     ) -> Result<(), TransportError> {
         let answers = |path: &Path| path.challenge.is_some_and(|c| c.data == data);
         if answers(&self.path) {
+            self.log_validated(self.path.addresses);
             let was_validated = core::mem::replace(&mut self.path.is_validated, true);
             if !was_validated {
                 self.issue_tokens();
@@ -338,6 +339,8 @@ impl Connection {
         } else if self.other.as_ref().is_some_and(answers) {
             if let Some(other) = &mut self.other {
                 other.is_validated = true;
+                let addresses = other.addresses;
+                self.log_validated(addresses);
             }
             let is_done = self.expand_validation(now, false)?;
             if is_done && self.side.is_client() {

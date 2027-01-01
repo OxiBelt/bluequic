@@ -106,7 +106,6 @@ impl Trace {
 
     /// Logs an event that happens in a call which does not tell the time. The
     /// next call that does gives it its time.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the events of streams need it"))]
     pub(crate) fn undated_event(
         &mut self,
         name: &str,

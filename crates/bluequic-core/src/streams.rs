@@ -11,6 +11,11 @@ use crate::types::{Dir, Side, StreamId};
 
 mod api;
 mod assembler;
+#[cfg(feature = "qlog")]
+mod log;
+#[cfg(not(feature = "qlog"))]
+#[path = "streams/log_off.rs"]
+mod log;
 mod recv;
 mod schedule;
 mod send;
@@ -18,6 +23,7 @@ mod send_buffer;
 mod transmit;
 
 pub(crate) use assembler::Assembler;
+pub(crate) use log::{End, Part, StreamChange, StreamLog};
 pub use recv::ReadError;
 use recv::{Received, Recv};
 use schedule::Schedule;
@@ -146,6 +152,7 @@ pub(crate) struct Streams {
     /// Streams with a frame other than STREAM to send.
     control: BTreeSet<StreamId>,
     events: VecDeque<StreamEvent>,
+    pub(crate) log: StreamLog,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -189,14 +196,23 @@ impl Streams {
             schedule: Schedule::default(),
             control: BTreeSet::new(),
             events: VecDeque::new(),
+            log: StreamLog::default(),
         }
     }
 
     /// Forgets all streams and limits, because the peer knows nothing of them.
     /// Whoever could not open a stream still hears when that is possible.
     pub(crate) fn start_again(&mut self) {
+        for id in self.send.keys() {
+            self.log.push(StreamChange::Closed(*id, Part::Sending));
+        }
+        for id in self.recv.keys() {
+            self.log.push(StreamChange::Closed(*id, Part::Receiving));
+        }
+        let log = core::mem::take(&mut self.log);
         let waiting = self.local.each_ref().map(|local| local.waiting);
         *self = Self::new(self.side, self.config);
+        self.log = log;
         for (local, waiting) in self.local.iter_mut().zip(waiting) {
             local.waiting = waiting;
             local.blocked_pending = waiting;
@@ -239,10 +255,12 @@ impl Streams {
         let is_local = id.initiator() == self.side;
         if is_local || id.dir() == Dir::Bidi {
             self.send.insert(id, Send::new(self.initial_send_limit(id)));
+            self.log.push(StreamChange::Opened(id, Part::Sending));
         }
         if !is_local || id.dir() == Dir::Bidi {
             let window = self.config.stream_window.min(MAX_LIMIT);
             self.recv.insert(id, Recv::new(window));
+            self.log.push(StreamChange::Opened(id, Part::Receiving));
         }
     }
 
@@ -434,6 +452,7 @@ impl Streams {
         if let Some(send) = self.send.get_mut(&id)
             && send.on_max_data(max)
         {
+            self.log.push(StreamChange::Blocked(id, false));
             self.events.push_back(StreamEvent::Writable { id });
         }
     }
@@ -459,6 +478,12 @@ impl Streams {
         flow_control.min(self.config.send_buffer.saturating_sub(self.buffered))
     }
 
+    /// Whether the peer's limit of the connection stops a write.
+    #[cfg(feature = "qlog")]
+    pub(crate) fn is_flow_blocked(&self) -> bool {
+        self.max_data == self.data_written && !self.waiting.is_empty()
+    }
+
     fn wake_writers(&mut self) {
         if self.write_credit() > 0 {
             while let Some(id) = self.waiting.pop_first() {
@@ -479,12 +504,14 @@ impl Streams {
         if let Some(mut send) = self.send.remove(&id) {
             self.schedule.remove(id, &mut send);
             self.waiting.remove(&id);
+            self.log.push(StreamChange::Closed(id, Part::Sending));
             self.on_part_removed(id);
         }
     }
 
     fn remove_recv(&mut self, id: StreamId) {
         if self.recv.remove(&id).is_some() {
+            self.log.push(StreamChange::Closed(id, Part::Receiving));
             self.on_part_removed(id);
         }
     }

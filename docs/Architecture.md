@@ -366,8 +366,10 @@ the draft in their event schemas, and change with the documents.
 Most events are changes of a state that the connection has anyway. The end of
 each public call finds them by comparing that state with what the log told last,
 so the state machines do not know about qlog. What leaves no state behind is
-logged where it happens: packets and what became of them, the peer's parameters,
-and why the connection ended.
+logged where it happens: packets and what became of them, what streams and
+datagrams did, the peer's parameters, and why the connection ended. Calls for
+streams and datagrams do not tell the time, so their events get that of the next
+call that does.
 
 The documents have no words for some extensions. What a log says about them is
 still valid under the schema or uses its points for additions:
@@ -666,7 +668,7 @@ contradiction.
 | Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included; tests simulate one with two Tokio servers, also for several paths |
 | Multiple paths (RFC 10069) | Implemented; tested on simulated networks and over loopback, with browntls and with the `testing` session. Not yet tested with another implementation |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
-| Logs in the qlog format | The format, and the events of a connection's start, versions, parameters, state and end, of packets and their frames, keys, loss recovery and congestion control. Events of streams, timers and path validation do not exist yet, and `bluequic-tokio` does not take the records yet. |
+| Logs in the qlog format | The format, and the events of a connection's start, versions, parameters, state and end, of packets and their frames, keys, loss recovery, congestion control, streams, datagrams, timers and paths. Events of HTTP/3 do not exist yet, and `bluequic-tokio` does not take the records yet. |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |
 | Receive Timestamps (draft-ietf-quic-receive-ts-04) | Implemented; tested on a simulated network, and with the kernel's times on loopback, between bluequic endpoints only |

@@ -34,7 +34,23 @@ impl Streams {
         if recv.stopped().is_some() {
             return Err(ReadError::Closed);
         }
+        let offset = recv.offset();
         let result = recv.read(out);
+        let (len, end) = match result {
+            Ok(0) if !out.is_empty() => (0, Some(End::Fin)),
+            Err(ReadError::Reset(_)) => (0, Some(End::Reset)),
+            Ok(len) => (len as u64, None),
+            Err(_) => (0, None),
+        };
+        if len > 0 || end.is_some() {
+            self.log.push(StreamChange::Moved {
+                id,
+                part: Part::Receiving,
+                offset,
+                len,
+                end,
+            });
+        }
         if recv.max_data_pending {
             self.control.insert(id);
         }
@@ -73,6 +89,9 @@ impl Streams {
             return Ok(0);
         }
         if send.credit() == 0 {
+            if !send.waiting {
+                self.log.push(StreamChange::Blocked(id, true));
+            }
             if send.block() {
                 self.control.insert(id);
             }
@@ -88,6 +107,13 @@ impl Streams {
         }
         let max = usize::try_from(credit.min(send.credit())).unwrap_or(usize::MAX);
         let data = &data[..data.len().min(max)];
+        self.log.push(StreamChange::Moved {
+            id,
+            part: Part::Sending,
+            offset: send.data.end(),
+            len: data.len() as u64,
+            end: None,
+        });
         send.data.write(data);
         self.data_written += data.len() as u64;
         self.buffered += data.len() as u64;
@@ -100,6 +126,13 @@ impl Streams {
         let send = self.send.get_mut(&id).ok_or(WriteError::Closed)?;
         send.check_open()?;
         send.finish();
+        self.log.push(StreamChange::Moved {
+            id,
+            part: Part::Sending,
+            offset: send.data.end(),
+            len: 0,
+            end: Some(End::Fin),
+        });
         self.waiting.remove(&id);
         self.schedule.insert(id, send);
         Ok(())
@@ -108,8 +141,9 @@ impl Streams {
     /// Ends a stream at once, dropping data that was not delivered.
     pub(crate) fn reset(&mut self, id: StreamId, error_code: VarInt) -> Result<(), WriteError> {
         let send = self.send.get_mut(&id).ok_or(WriteError::Closed)?;
+        let was_reset = send.is_reset();
         let freed = send.reset(error_code).ok_or(WriteError::Closed)?;
-        self.on_reset(id, freed);
+        self.on_application_reset(id, freed, was_reset);
         Ok(())
     }
 
@@ -124,9 +158,24 @@ impl Streams {
             return Err(ResetAtError::Unsupported);
         }
         let send = self.send.get_mut(&id).ok_or(ResetAtError::Closed)?;
+        let was_reset = send.is_reset();
         let freed = send.reset_at(error_code, reliable_size)?;
-        self.on_reset(id, freed);
+        self.on_application_reset(id, freed, was_reset);
         Ok(())
+    }
+
+    /// The application reset a stream, maybe not for the first time.
+    fn on_application_reset(&mut self, id: StreamId, freed: usize, was_reset: bool) {
+        if !was_reset && let Some(send) = self.send.get(&id) {
+            self.log.push(StreamChange::Moved {
+                id,
+                part: Part::Sending,
+                offset: send.bytes_written(),
+                len: 0,
+                end: Some(End::Reset),
+            });
+        }
+        self.on_reset(id, freed);
     }
 
     /// Whether the peer takes RESET_STREAM_AT frames.

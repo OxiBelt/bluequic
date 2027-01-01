@@ -9,6 +9,7 @@ use core::fmt;
 
 use crate::codec::varint_len;
 use crate::frame::{Frame, ty};
+use crate::streams::{Part, StreamChange, StreamLog};
 
 /// What a waiting datagram counts besides its content, so that empty ones do
 /// not take memory for nothing.
@@ -64,6 +65,7 @@ pub(crate) struct Datagrams {
     receive_buffer: usize,
     /// Whether the application waits for a datagram.
     reader_waits: bool,
+    pub(crate) log: StreamLog,
 }
 
 impl Datagrams {
@@ -79,6 +81,7 @@ impl Datagrams {
             incoming_size: 0,
             receive_buffer,
             reader_waits: true,
+            log: StreamLog::default(),
         }
     }
 
@@ -87,13 +90,18 @@ impl Datagrams {
     pub(crate) fn push(&mut self, data: &[u8], priority: i32) -> Result<(), SendDatagramError> {
         let size = self.outgoing_size.saturating_add(data.len() + OVERHEAD);
         if size > self.send_buffer && !self.outgoing.is_empty() {
-            self.sender_waits = true;
+            if !core::mem::replace(&mut self.sender_waits, true) {
+                self.log.push(StreamChange::DatagramsBlocked(true));
+            }
             return Err(SendDatagramError::Blocked);
         }
         self.outgoing_size = size;
         let key = (Reverse(priority), self.next_number);
         self.next_number += 1;
         self.outgoing.insert(key, data.to_vec());
+        let len = data.len() as u64;
+        self.log
+            .push(StreamChange::DatagramMoved(Part::Sending, len));
         Ok(())
     }
 
@@ -114,16 +122,34 @@ impl Datagrams {
         Some(data)
     }
 
+    /// Drops the next datagram, which became too large.
+    pub(crate) fn drop_next(&mut self) {
+        if let Some(data) = self.pop() {
+            self.log_dropped(Part::Sending, &data, "too_large");
+        }
+    }
+
+    fn log_dropped(&mut self, part: Part, data: &[u8], reason: &'static str) {
+        let len = data.len() as u64;
+        self.log
+            .push(StreamChange::DatagramDropped(part, len, reason));
+    }
+
     /// Drops what waits to be sent.
     pub(crate) fn clear_outgoing(&mut self) {
-        self.outgoing.clear();
-        self.outgoing_size = 0;
+        while let Some(data) = self.pop() {
+            self.log_dropped(Part::Sending, &data, "zero_rtt_rejected");
+        }
     }
 
     /// Whether the waiting application can send again. It stops waiting then.
     pub(crate) fn wake_sender(&mut self) -> bool {
         let has_room = self.outgoing.is_empty() || self.outgoing_size < self.send_buffer;
-        has_room && core::mem::take(&mut self.sender_waits)
+        let is_over = has_room && core::mem::take(&mut self.sender_waits);
+        if is_over {
+            self.log.push(StreamChange::DatagramsBlocked(false));
+        }
+        is_over
     }
 
     /// Stores a datagram that arrived, dropping the oldest ones if there is no
@@ -134,6 +160,7 @@ impl Datagrams {
             && let Some(dropped) = self.incoming.pop_front()
         {
             self.incoming_size -= dropped.len() + OVERHEAD;
+            self.log_dropped(Part::Receiving, &dropped, "buffer_full");
         }
         self.incoming_size += size;
         self.incoming.push_back(data.to_vec());
@@ -143,7 +170,11 @@ impl Datagrams {
     pub(crate) fn read(&mut self) -> Option<Vec<u8>> {
         let data = self.incoming.pop_front();
         match &data {
-            Some(data) => self.incoming_size -= data.len() + OVERHEAD,
+            Some(data) => {
+                self.incoming_size -= data.len() + OVERHEAD;
+                let change = StreamChange::DatagramMoved(Part::Receiving, data.len() as u64);
+                self.log.push(change);
+            }
             None => self.reader_waits = true,
         }
         data

@@ -10,7 +10,9 @@ use crate::types::{Side, Version};
 mod extensions;
 mod multipath;
 mod packets;
+mod paths;
 mod records;
+mod streams;
 mod versions;
 
 use records::{Json, records};

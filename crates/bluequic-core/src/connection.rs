@@ -746,7 +746,9 @@ impl Connection {
         if self.is_closed() {
             return None;
         }
-        self.streams.open(dir)
+        let id = self.streams.open(dir);
+        self.log_stream_call();
+        id
     }
 
     /// The next stream that the peer opened, after [`StreamEvent::Opened`].
@@ -763,12 +765,16 @@ impl Connection {
     ///
     /// Data that arrived before a connection was lost can still be read.
     pub fn read(&mut self, id: StreamId, out: &mut [u8]) -> Result<usize, ReadError> {
-        self.streams.read(id, out)
+        let result = self.streams.read(id, out);
+        self.log_stream_call();
+        result
     }
 
     /// Discards what a stream receives and asks the peer to stop sending.
     pub fn stop(&mut self, id: StreamId, error_code: VarInt) -> Result<(), ReadError> {
-        self.streams.stop(id, error_code)
+        let result = self.streams.stop(id, error_code);
+        self.log_stream_call();
+        result
     }
 
     /// Writes to a stream, and returns how many bytes it took: at least one
@@ -777,17 +783,23 @@ impl Connection {
         if self.is_closed() {
             return Err(WriteError::Closed);
         }
-        self.streams.write(id, data)
+        let result = self.streams.write(id, data);
+        self.log_stream_call();
+        result
     }
 
     /// Ends a stream after what was written.
     pub fn finish(&mut self, id: StreamId) -> Result<(), WriteError> {
-        self.streams.finish(id)
+        let result = self.streams.finish(id);
+        self.log_stream_call();
+        result
     }
 
     /// Ends a stream at once. What was not delivered is dropped.
     pub fn reset(&mut self, id: StreamId, error_code: VarInt) -> Result<(), WriteError> {
-        self.streams.reset(id, error_code)
+        let result = self.streams.reset(id, error_code);
+        self.log_stream_call();
+        result
     }
 
     /// Ends a stream at once, but still delivers its first `reliable_size`
@@ -807,7 +819,9 @@ impl Connection {
         error_code: VarInt,
         reliable_size: u64,
     ) -> Result<(), ResetAtError> {
-        self.streams.reset_at(id, error_code, reliable_size)
+        let result = self.streams.reset_at(id, error_code, reliable_size);
+        self.log_stream_call();
+        result
     }
 
     /// Whether the peer permits [`Self::reset_at`].

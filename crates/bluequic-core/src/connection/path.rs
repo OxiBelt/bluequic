@@ -159,6 +159,12 @@ impl Path {
         Some(resend_at.map_or(challenge.expires, |at| at.min(challenge.expires)))
     }
 
+    /// Whether a PATH_CHALLENGE was sent that waits for its answer.
+    #[cfg(feature = "qlog")]
+    pub(super) fn is_challenged(&self) -> bool {
+        self.challenge.is_some_and(|c| c.resend_at.is_some())
+    }
+
     /// Whether it is time to send another PATH_CHALLENGE.
     pub(super) fn needs_challenge(&self, now: Instant) -> bool {
         self.challenge
