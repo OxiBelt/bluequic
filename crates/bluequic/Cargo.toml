@@ -29,7 +29,10 @@ ocsp = ["tokio", "tls", "bluequic-tokio/ocsp"]
 # Features of the crates behind the facade.
 std = ["alloc", "bluequic-core/std", "bluequic-tls?/std"]
 alloc = ["bluequic-core/alloc", "bluequic-tls?/alloc"]
-extended-key-update = ["bluequic-core/extended-key-update"]
+extended-key-update = [
+  "bluequic-core/extended-key-update",
+  "bluequic-tls?/extended-key-update",
+]
 native = ["bluequic-tls?/native"]
 rustcrypto = ["bluequic-tls?/rustcrypto"]
 logging = ["bluequic-tls?/logging"]

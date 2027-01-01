@@ -66,11 +66,14 @@ struct Update(quic::Secrets);
 
 impl KeyUpdate for Update {
     fn next_keys(&mut self) -> PacketKeys {
-        let keys = self.0.next_packet_keys();
-        PacketKeys {
-            local: Box::new(Packet(keys.local)),
-            remote: Box::new(Packet(keys.remote)),
-        }
+        packet_keys(self.0.next_packet_keys())
+    }
+}
+
+pub(crate) fn packet_keys(keys: quic::PacketKeySet) -> PacketKeys {
+    PacketKeys {
+        local: Box::new(Packet(keys.local)),
+        remote: Box::new(Packet(keys.remote)),
     }
 }
 
@@ -88,8 +91,16 @@ fn both(keys: quic::Keys) -> Keys {
     }
 }
 
-pub(crate) fn key_change(change: quic::KeyChange) -> KeyChange {
+/// The change that `conn` gave. If both sides negotiated Extended Key Update,
+/// the secrets of later phases go here, unused.
+pub(crate) fn key_change(change: quic::KeyChange, conn: &quic::Connection) -> KeyChange {
+    #[cfg(not(feature = "extended-key-update"))]
+    let _ = conn;
     match change {
+        #[cfg(feature = "extended-key-update")]
+        quic::KeyChange::OneRtt { keys, .. } if conn.is_extended_key_update_negotiated() => {
+            KeyChange::ExtendedOneRtt(both(keys))
+        }
         quic::KeyChange::Handshake { keys } => KeyChange::Handshake(both(keys)),
         quic::KeyChange::OneRtt { keys, next } => KeyChange::OneRtt {
             keys: both(keys),

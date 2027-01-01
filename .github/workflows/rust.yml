@@ -51,6 +51,7 @@ jobs:
           cargo clippy -p bluequic-core --all-targets --no-default-features --locked -- -D warnings
           cargo clippy -p bluequic-core --all-targets --features testing --locked -- -D warnings
           cargo clippy -p bluequic-core --all-targets --features extended-key-update --locked -- -D warnings
+          cargo clippy -p bluequic-tls --all-targets --no-default-features --features extended-key-update --locked -- -D warnings
       - name: Build the Sans-IO crates without an operating system
         run: cargo build -p bluequic-core -p bluequic-tls --no-default-features --target x86_64-unknown-none --locked
       - name: Documentation

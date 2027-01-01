@@ -24,6 +24,12 @@ use crate::session::TlsSession;
 /// For 0-RTT, set `enable_early_data` in the browntls configuration. Data sent
 /// in 0-RTT can be replayed, so only an application whose protocol allows for
 /// that may use it (RFC 9001 §5.6, §9.2).
+///
+/// With the feature `extended-key-update`, set `extended_key_update` in the
+/// browntls configuration to offer Extended Key Update to servers. The client
+/// then neither asks for nor uses tickets, so it has no 0-RTT, whatever the
+/// server supports. The TLS code points are provisional: both sides need
+/// versions of browntls that agree on them.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     tls: Arc<browntls::ClientConfig>,
@@ -63,6 +69,11 @@ impl ClientConfig {
 /// protocol (RFC 9001 §9.2).
 ///
 /// The session's resumption data in browntls belongs to this crate.
+///
+/// With the feature `extended-key-update`, set `extended_key_update` in the
+/// browntls configuration to agree to the Extended Key Update that clients
+/// offer. The server then issues and takes no tickets, as [`ClientConfig`]
+/// says for the client.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     tls: Arc<browntls::ServerConfig>,

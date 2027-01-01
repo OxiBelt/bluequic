@@ -12,6 +12,9 @@ use bluequic_core::{
 use super::*;
 use crate::{Random, ResetKey, TokenKey};
 
+#[cfg(feature = "extended-key-update")]
+mod extended;
+
 fn address(is_client: bool) -> SocketAddr {
     let address = if is_client {
         "192.0.2.1:50000"
@@ -26,6 +29,12 @@ struct Host {
     connection: Option<(ConnectionHandle, quic::Connection)>,
     events: Vec<Event>,
     received: Vec<u8>,
+}
+
+impl Host {
+    fn conn(&mut self) -> &mut quic::Connection {
+        &mut self.connection.as_mut().unwrap().1
+    }
 }
 
 /// Two endpoints whose datagrams all arrive, after ten milliseconds.
@@ -77,7 +86,7 @@ impl Pair {
     }
 
     fn client(&mut self) -> &mut quic::Connection {
-        &mut self.client.connection.as_mut().unwrap().1
+        self.client.conn()
     }
 
     fn run(&mut self, time: Duration) {
