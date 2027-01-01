@@ -219,6 +219,10 @@ impl Endpoint {
     /// Starts a connection to the server at `remote`.
     ///
     /// `server_name` is the name the server has to prove, not one to look up.
+    ///
+    /// If the server does not have the version of QUIC that `config` starts in,
+    /// the connection starts again in one that both have, which costs a round
+    /// trip. The handles stay the same.
     pub fn connect(
         &self,
         config: ClientConfig,

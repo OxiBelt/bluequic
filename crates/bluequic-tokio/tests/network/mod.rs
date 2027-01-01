@@ -5,7 +5,7 @@
 
 #![allow(dead_code, reason = "each test uses a part")]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -125,6 +125,8 @@ struct State {
     delivered: usize,
     lost: usize,
     sent: HashMap<SocketAddr, usize>,
+    /// Who sent a datagram whose QUIC bit is 0.
+    greased: HashSet<SocketAddr>,
 }
 
 impl State {
@@ -143,6 +145,9 @@ impl State {
     fn carry(&mut self, from: SocketAddr, transmit: &Transmit, data: &[u8]) {
         let conditions = self.conditions;
         *self.sent.entry(from).or_default() += 1;
+        if data[0] & 0x40 == 0 {
+            self.greased.insert(from);
+        }
         if data.len() > conditions.mtu || self.chance(conditions.loss) {
             self.lost += 1;
             return;
@@ -201,6 +206,7 @@ impl Network {
             delivered: 0,
             lost: 0,
             sent: HashMap::new(),
+            greased: HashSet::new(),
         })))
     }
 
@@ -231,6 +237,11 @@ impl Network {
     pub(crate) fn sent_by(&self, addr: SocketAddr) -> usize {
         let state = self.0.lock().unwrap();
         state.sent.get(&addr).copied().unwrap_or_default()
+    }
+
+    /// Whether a datagram whose QUIC bit is 0 came from this address.
+    pub(crate) fn has_greased(&self, from: SocketAddr) -> bool {
+        self.0.lock().unwrap().greased.contains(&from)
     }
 
     /// Whether the socket that was created for this address still exists.

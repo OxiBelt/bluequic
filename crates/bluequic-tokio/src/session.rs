@@ -12,6 +12,11 @@ use bluequic_core::crypto::Session;
 /// The connection's task polls it during the handshake, next to its socket
 /// and timers, so packets are acknowledged meanwhile (RFC 9001 §4.1.4). It is
 /// dropped when the handshake completes or the connection ends.
+///
+/// The session of a client can be replaced by a new one, if the server turns out
+/// not to have the version of QUIC that the connection started in. The old one
+/// has read nothing then. So a driver should not remember anything about a
+/// session before that waits for something.
 pub trait SessionDriver: Send + 'static {
     /// Does what can be done now and arranges for `cx` to be woken when more
     /// can be.
