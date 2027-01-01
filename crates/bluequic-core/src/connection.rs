@@ -15,7 +15,7 @@ use crate::config::{EndpointConfig, ServerConfig, TransportConfig};
 use crate::crypto::{ClientCrypto, EncryptionLevel, Keys, PacketProtection, Session};
 use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
 use crate::error::{TransportError, TransportErrorCode};
-use crate::recovery::{ReceivedPackets, Recovery, Space, TimerContext};
+use crate::recovery::{Fingerprint, ReceivedPackets, Recovery, Space, TimerContext};
 use crate::streams::{
     Assembler, ReadError, SendBuffer, StreamConfig, StreamEvent, Streams, WriteError,
 };
@@ -40,6 +40,7 @@ mod transmit;
 use close::State;
 pub use error::{ConnectError, ConnectionError};
 pub(crate) use handshake::local_parameters;
+pub(crate) use mtu::MIN_MTU;
 use path::{Addresses, Path};
 pub use stats::PathStats;
 
@@ -91,6 +92,13 @@ pub(crate) enum ToConnection {
     },
     /// A stateless reset arrived.
     Reset,
+    /// A router dropped a datagram.
+    PacketTooBig {
+        remote: SocketAddr,
+        /// The largest UDP payload that it forwards.
+        limit: u16,
+        fingerprint: Fingerprint,
+    },
 }
 
 /// A received datagram.
@@ -121,6 +129,8 @@ pub(crate) enum ToEndpoint {
     Retired(ConnectionId),
     /// All reset tokens the peer may use now, by address (RFC 9000 §10.3.1).
     ResetTokens(Vec<(SocketAddr, ResetToken)>),
+    /// Where this connection sends to, and with which connection ID.
+    RemoteId(SocketAddr, ConnectionId),
     /// A server's connection has processed what it was accepted with, or
     /// never will.
     Started,
@@ -263,6 +273,8 @@ pub struct Connection {
     requested_ids: usize,
     remote_ids: RemoteIds,
     reset_tokens: Vec<(SocketAddr, ResetToken)>,
+    /// The last [`ToEndpoint::RemoteId`].
+    announced_id: Option<(SocketAddr, ConnectionId)>,
 
     streams: Streams,
     handshake_done_pending: bool,
@@ -367,6 +379,7 @@ impl Connection {
             requested_ids: 0,
             remote_ids: RemoteIds::new(setup.remote_id, ACTIVE_ID_LIMIT),
             reset_tokens: Vec::new(),
+            announced_id: None,
             handshake_done_pending: false,
             tokens_pending: 0,
             ping_pending: false,
@@ -401,6 +414,18 @@ impl Connection {
                 }
             }
             ToConnection::Reset => self.on_reset(now),
+            ToConnection::PacketTooBig {
+                remote,
+                limit,
+                fingerprint,
+            } => {
+                let path = &mut self.path;
+                if path.addresses.remote == remote
+                    && let Some(size) = self.recovery.find_size(&fingerprint, &path.state)
+                {
+                    path.on_packet_too_big(now, size, limit);
+                }
+            }
         }
         self.update_reset_tokens();
     }
@@ -495,7 +520,9 @@ impl Connection {
     ///
     /// This is for errors like `EMSGSIZE`, which tell the limit of the local
     /// network interface. What an ICMP message says is no such error, because
-    /// anyone can send one.
+    /// anyone can send one; [`Endpoint::handle_packet_too_big`] is for those.
+    ///
+    /// [`Endpoint::handle_packet_too_big`]: crate::Endpoint::handle_packet_too_big
     pub fn handle_datagram_too_large(&mut self, transmit: &Transmit) {
         let size = transmit.segment_size.unwrap_or(transmit.size);
         let is_to = |path: &&mut Path| {
@@ -650,7 +677,7 @@ impl Connection {
         match self.path.datagram_limit() {
             None => true,
             // Packets of the handshake need a full datagram.
-            Some(limit) => limit < usize::from(mtu::MIN_MTU) && !self.is_complete,
+            Some(limit) => limit < usize::from(MIN_MTU) && !self.is_complete,
         }
     }
 

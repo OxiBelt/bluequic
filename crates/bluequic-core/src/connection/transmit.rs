@@ -12,7 +12,7 @@ use crate::datagram::Transmit;
 use crate::error::{TransportError, TransportErrorCode};
 use crate::frame::{Frame, SentFrame};
 use crate::packet::{LongHeader, LongType, PacketNumber, ShortHeader};
-use crate::recovery::{SentPacket, Space};
+use crate::recovery::{Fingerprint, SentPacket, Space};
 use crate::time::Instant;
 use crate::token;
 
@@ -51,6 +51,18 @@ struct OpenPacket {
     has_challenge: bool,
     /// Whether the datagram is marked for ECN.
     is_marked: bool,
+    /// Set once the packet is protected.
+    fingerprint: Fingerprint,
+}
+
+impl OpenPacket {
+    /// Notes what the packet looks like, from the buffer that it ends.
+    fn set_fingerprint(&mut self, out: &[u8]) {
+        let bytes = out.get(self.number_offset..);
+        if let Some(bytes) = bytes.and_then(|bytes| bytes.first_chunk()) {
+            self.fingerprint = *bytes;
+        }
+    }
 }
 
 /// What the congestion controller permits now.
@@ -471,6 +483,7 @@ impl Connection {
         if !self.seal(now, &packet, out) {
             return 0;
         }
+        packet.set_fingerprint(out);
         self.path.mtu.on_probe_sent(size);
         self.note_sent(now, packet, size, true, true);
         self.path.on_sent(end);
@@ -619,6 +632,7 @@ impl Connection {
             needs_expansion: false,
             has_challenge: false,
             is_marked: false,
+            fingerprint: Fingerprint::default(),
         })
     }
 
@@ -704,13 +718,14 @@ impl Connection {
     fn finish_packet(
         &mut self,
         now: Instant,
-        packet: OpenPacket,
+        mut packet: OpenPacket,
         out: &mut [u8],
         is_padded: bool,
     ) -> bool {
         if !self.seal(now, &packet, out) {
             return false;
         }
+        packet.set_fingerprint(out);
         // The size of a datagram fits, so the one of a packet does.
         let size = u16::try_from(out.len() - packet.start).unwrap_or(u16::MAX);
         self.note_sent(now, packet, size, is_padded, false);
@@ -746,6 +761,7 @@ impl Connection {
             mtu_probe,
             zero_rtt: packet.level == EncryptionLevel::ZeroRtt,
             path: self.path.state.generation,
+            fingerprint: packet.fingerprint,
             frames: packet.frames,
         });
         let space = Space::from(packet.level);

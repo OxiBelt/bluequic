@@ -57,6 +57,7 @@ impl Fixture {
             mtu_probe,
             zero_rtt: false,
             path: self.path.generation,
+            fingerprint: number.to_be_bytes(),
             frames: vec![SentFrame::Crypto(number..number + 1)],
         };
         self.recovery

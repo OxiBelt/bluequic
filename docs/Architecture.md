@@ -235,7 +235,8 @@ Decisions that the RFCs leave open:
 | Server connection IDs | At least 8 random bytes. Those that clients invent count only together with their address. |
 | Address validation tokens | Encrypted by the application's `AddressTokenKey`. Those from NEW_TOKEN frames work once per endpoint, for the same IP address. A Retry token is bound to address, connection ID and time. |
 | Reset tokens | Looked up through a pseudorandom function, so the time of a lookup tells nothing about them (RFC 9000 §10.3.1). |
-| Datagram size | Starts at 1200 bytes. Once the path is validated, probes look for a larger size up to `mtu_discovery`; repeated loss of only large packets returns to 1200 bytes (RFC 8899). The I/O layer may report sizes that the system refuses to send (`handle_datagram_too_large`). |
+| Datagram size | Starts at 1200 bytes. Once the path is validated, probes look for a larger size up to `mtu_discovery` (RFC 8899). If only large packets get lost, the size goes back to 1200 bytes, and the search starts again below the old size once a datagram of 1200 bytes arrives. After three such steps, each within 10 minutes of the one before, it waits for 10 minutes. The I/O layer may report sizes that the system refuses to send (`handle_datagram_too_large`). |
+| ICMP messages about the datagram size | Optional: an I/O layer may pass them to `Endpoint::handle_packet_too_big`. They count only if they quote the first bytes of a packet in flight, with 64 bits that are as good as random. They can bound the search or restart it, never raise the size (RFC 8899 §4.6). So who sees the packets of a connection can hold it at 1200 bytes for 10 minutes with one message; losing the large packets would do the same. |
 | Packets without keys | 16 are kept until their keys arrive. |
 | Clients waiting for a decision, or accepted and waiting for their handshake to start | `max_incoming` of them, and about 16 MiB of their datagrams |
 | Large datagrams | Dropped if larger than `max_udp_payload_size` (RFC 9000 §18.2). |
@@ -368,7 +369,7 @@ contradiction.
 | Loss detection, NewReno, pacing, ECN validation, ACK generation | Implemented |
 | Packet protection state (`PacketProtection`) | Implemented |
 | Extended Key Update (`extended-key-update`) | Implemented in `bluequic-core` and `bluequic-tls` after draft-ietf-quic-extended-key-update-03; tested with the `testing` session and with browntls on a simulated network, also through `bluequic-tokio`. browntls uses provisional code points; not tested with another implementation |
-| Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, MTU discovery, stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
+| Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | Certificate compression (RFC 8879) with titanium-press | Implemented; an application adds it to its browntls configuration |
 | Tokio datagram sockets | Implemented |

@@ -9,8 +9,8 @@ use core::net::{IpAddr, SocketAddr};
 use crate::cid::{ConnectionId, MAX_CID_LEN, ResetToken};
 use crate::config::{ClientConfig, EndpointConfig, ServerConfig};
 use crate::connection::{
-    ConnectError, Connection, ConnectionError, ConnectionEvent, Datagram, EndpointEvent, Setup,
-    SetupRole, ToConnection, ToEndpoint, local_parameters,
+    ConnectError, Connection, ConnectionError, ConnectionEvent, Datagram, EndpointEvent, MIN_MTU,
+    Setup, SetupRole, ToConnection, ToEndpoint, local_parameters,
 };
 use crate::crypto::CryptoError;
 use crate::datagram::{EcnCodepoint, LocalAddress, SocketId, Transmit};
@@ -25,7 +25,7 @@ mod response;
 
 /// The size below which a server ignores the first packet of a client (RFC
 /// 9000 §14.1).
-const MIN_INITIAL: usize = 1200;
+const MIN_INITIAL: usize = MIN_MTU as usize;
 /// The shortest connection ID that a client may invent for a server (RFC 9000
 /// §7.2). This endpoint's own are as long if it accepts connections, so that
 /// nobody guesses them.
@@ -39,6 +39,10 @@ const MAX_WAITING_BYTES: usize = 16 << 20;
 /// §8.1.4). Who repeats one that was forgotten can have this endpoint send the
 /// first packets of handshakes to the address that the token is for.
 const MAX_USED_TOKENS: usize = 1 << 14;
+
+/// The size of the IP and UDP headers without options and extensions.
+const IPV4_HEADERS: u32 = 28;
+const IPV6_HEADERS: u32 = 48;
 
 /// Tells the connections of an endpoint apart. A handle is never used again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -123,6 +127,8 @@ struct Entry {
     /// The server of a client without connection IDs.
     address: Option<SocketAddr>,
     tokens: Vec<(SocketAddr, HiddenToken)>,
+    /// Where the connection sends to, and the peer's connection ID.
+    remote_id: Option<(SocketAddr, ConnectionId)>,
     /// The size of the datagrams that wait in the connection until its
     /// handshake starts.
     starting: Option<usize>,
@@ -149,6 +155,8 @@ pub struct Endpoint {
     initial_ids: BTreeMap<(SocketAddr, ConnectionId), Target>,
     addresses: BTreeMap<SocketAddr, ConnectionHandle>,
     reset_tokens: BTreeMap<(SocketAddr, HiddenToken), ConnectionHandle>,
+    /// The connection IDs that peers issued and connections use.
+    remote_ids: BTreeMap<(SocketAddr, ConnectionId), ConnectionHandle>,
     /// The datagrams of clients that wait for a decision.
     incoming: BTreeMap<u64, Vec<Datagram>>,
     /// How many accepted connections have not started their handshake.
@@ -183,6 +191,7 @@ impl Endpoint {
             initial_ids: BTreeMap::new(),
             addresses: BTreeMap::new(),
             reset_tokens: BTreeMap::new(),
+            remote_ids: BTreeMap::new(),
             incoming: BTreeMap::new(),
             starting: 0,
             waiting_bytes: 0,
@@ -602,6 +611,12 @@ impl Endpoint {
                     self.reset_tokens.insert(key, handle);
                 }
             }
+            ToEndpoint::RemoteId(remote, id) => {
+                let entry = self.connections.get_mut(&handle)?;
+                let old = entry.remote_id.replace((remote, id));
+                self.forget_remote_id(handle, old);
+                self.remote_ids.insert((remote, id), handle);
+            }
             ToEndpoint::Started => self.on_started(handle),
             ToEndpoint::Drained => {
                 self.on_started(handle);
@@ -612,6 +627,7 @@ impl Endpoint {
                 for key in &entry.tokens {
                     self.reset_tokens.remove(key);
                 }
+                self.forget_remote_id(handle, entry.remote_id);
                 if let Some(initial) = entry.initial {
                     self.initial_ids.remove(&initial);
                 }
@@ -621,6 +637,67 @@ impl Endpoint {
             }
         }
         None
+    }
+
+    /// Forgets the peer's connection ID that a connection used, unless another
+    /// connection has the same one now.
+    fn forget_remote_id(
+        &mut self,
+        handle: ConnectionHandle,
+        key: Option<(SocketAddr, ConnectionId)>,
+    ) {
+        if let Some(key) = key
+            && self.remote_ids.get(&key) == Some(&handle)
+        {
+            self.remote_ids.remove(&key);
+        }
+    }
+
+    /// Finds the connection that an ICMP message about a too large packet is
+    /// for: Packet Too Big (IPv6), or Destination Unreachable with the code
+    /// for "fragmentation needed" (IPv4).
+    ///
+    /// `remote` is where the packet went, `mtu` the size of IP packets that
+    /// the message names, and `quoted` what the message contains of the UDP
+    /// payload. The I/O layer has checked the addresses and ports, as systems
+    /// do. The connection then looks for a smaller datagram size.
+    ///
+    /// Anyone can send such messages. They count only if they quote a packet
+    /// in flight, with its connection ID and the bytes after it, which are as
+    /// good as random. A message that quotes less is ignored, as is one that
+    /// names a size below what QUIC needs (RFC 8899 §4.6, RFC 9000 §14.2.1).
+    /// An I/O layer need not pass on any: the search works without them.
+    pub fn handle_packet_too_big(
+        &self,
+        remote: SocketAddr,
+        mtu: u32,
+        quoted: &[u8],
+    ) -> Option<(ConnectionHandle, ConnectionEvent)> {
+        let limit = mtu.checked_sub(match remote.ip().to_canonical() {
+            IpAddr::V4(_) => IPV4_HEADERS,
+            IpAddr::V6(_) => IPV6_HEADERS,
+        })?;
+        let limit = u16::try_from(limit).unwrap_or(u16::MAX);
+        if limit < MIN_MTU {
+            return None;
+        }
+        // Larger datagrams than all paths carry have a short header.
+        let InvariantHeader::Short { rest } = InvariantHeader::parse(quoted).ok()? else {
+            return None;
+        };
+        // The length of the connection ID is the peer's choice.
+        (0..=MAX_CID_LEN).rev().find_map(|len| {
+            let (id, rest) = rest.split_at_checked(len)?;
+            let id = ConnectionId::new(id).ok()?;
+            let fingerprint = *rest.first_chunk()?;
+            let handle = *self.remote_ids.get(&(remote, id))?;
+            let event = ToConnection::PacketTooBig {
+                remote,
+                limit,
+                fingerprint,
+            };
+            Some((handle, ConnectionEvent(event)))
+        })
     }
 
     /// Notes that nothing waits in a connection any more.
