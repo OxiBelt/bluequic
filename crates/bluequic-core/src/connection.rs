@@ -68,7 +68,8 @@ pub enum Event {
     HandshakeConfirmed,
     /// The server refused 0-RTT data, or does not have the version of QUIC that
     /// the client started in. All streams opened so far are gone, and stream IDs
-    /// start from the beginning again. This happens once at most.
+    /// start from the beginning again. So are the datagrams of the application.
+    /// This happens once at most.
     ZeroRttRejected,
     /// Something happened to a stream.
     Stream(StreamEvent),

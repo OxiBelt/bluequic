@@ -228,6 +228,8 @@ impl Connection {
     fn apply_peer_limits(&mut self) {
         self.streams.set_peer_limits(&self.peer);
         self.max_datagram_frame = self.peer.max_datagram_frame_size;
+        // A client that started again in another version has room since then.
+        self.wake_datagram_sender();
     }
 
     /// Checks that nobody changed the connection IDs of the handshake (RFC

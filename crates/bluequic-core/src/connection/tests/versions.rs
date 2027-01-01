@@ -493,6 +493,51 @@ fn starting_again_keeps_the_promise_of_a_stream() {
     exchange(&mut network);
 }
 
+/// Datagrams of the first attempt are gone like its streams. Whoever waits for
+/// room hears of it once the new server says what it receives.
+#[test]
+fn starting_again_keeps_the_promise_of_room_for_datagrams() {
+    let transport = || {
+        Arc::new(TransportConfig {
+            datagram_send_buffer: 20_000,
+            datagram_receive_buffer: 1 << 20,
+            ..TransportConfig::default()
+        })
+    };
+    let mut first = server(&[V2]);
+    first.crypto = Arc::new(TestCrypto::new(20).with_zero_rtt());
+    first.transport = transport();
+    let mut network = Network::new(first);
+    network.connect(client(&[V2]));
+    network.run(ms(200));
+    let ticket = session_ticket(&mut network);
+
+    let mut config = client(&[V2, V1]);
+    config.crypto = Arc::new(TestCrypto::new(30).with_ticket(&ticket));
+    config.transport = transport();
+    let mut second = server(&[V1]);
+    second.transport = transport();
+    let mut network = Network::new(second);
+    network.connect(config);
+    // The first ones fill the congestion window, and the others stay.
+    for _ in 0..2 {
+        while network.client.conn().send_datagram(&[1; 100], 0).is_ok() {}
+        network.client.events.clear();
+        network.run(ms(1));
+    }
+    assert_eq!(network.client.events, []);
+    network.run(ms(200));
+    assert_eq!(network.client.conn().version(), V1);
+    let position = |event| network.client.events.iter().position(|seen| *seen == event);
+    assert!(position(Event::ZeroRttRejected) < position(Event::DatagramsWritable));
+    assert_eq!(count(&network.client, &Event::DatagramsWritable), 1);
+    assert_eq!(network.server.conn().read_datagram(), None);
+    network.client.conn().send_datagram(b"again", 0).unwrap();
+    network.run(ms(200));
+    let received = network.server.conn().read_datagram();
+    assert_eq!(received.as_deref(), Some(&b"again"[..]));
+}
+
 /// RFC 9368 §2.1, §4: these packets change nothing.
 #[test]
 fn some_version_negotiation_packets_are_ignored() {

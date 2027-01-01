@@ -384,7 +384,8 @@ impl Connection {
             mut config,
             server_name,
         } = restart;
-        // MTU discovery may be off by now.
+        // The application may have changed it since: `disable_mtu_discovery`,
+        // `set_ack_frequency`.
         config.transport = self.config.clone();
         let token = self.endpoint.reset_key.reset_token(&self.handshake_id);
         let addresses = self.path.addresses;
@@ -411,6 +412,8 @@ impl Connection {
         next.ping_pending = self.ping_pending;
         core::mem::swap(&mut next.streams, &mut self.streams);
         next.streams.start_again();
+        core::mem::swap(&mut next.datagrams, &mut self.datagrams);
+        next.datagrams.clear_outgoing();
         if matches!(self.zero_rtt, ZeroRtt::Offered(_)) {
             next.events.push_back(Event::ZeroRttRejected);
         }
