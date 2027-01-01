@@ -189,7 +189,13 @@ impl Recv {
                 let reason = "push ID above the limit";
                 return Err(Failure::Connection(Error::new(ErrorCode::ID_ERROR, reason)));
             }
-            ty::PUSH_PROMISE | ty::CANCEL_PUSH | ty::SETTINGS | ty::GOAWAY | ty::MAX_PUSH_ID => {
+            ty::PUSH_PROMISE
+            | ty::CANCEL_PUSH
+            | ty::SETTINGS
+            | ty::GOAWAY
+            | ty::MAX_PUSH_ID
+            | ty::PRIORITY_UPDATE
+            | ty::PRIORITY_UPDATE_PUSH => {
                 return Err(unexpected("frame not permitted on this stream"));
             }
             _ if ty::is_from_http2(ty) => return Err(unexpected("frame of HTTP/2")),

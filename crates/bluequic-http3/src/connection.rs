@@ -11,12 +11,14 @@ use crate::event::{Event, Received};
 use crate::fields::{Field, Fields, LINE_OVERHEAD};
 use crate::frame::{put_frame, ty};
 use crate::message::{Request, Response, check_trailers};
+use crate::priority::Priority;
 use crate::qpack::{Decoder, Encoder};
 use crate::settings::Settings;
 use crate::transport::Transport;
 
 mod incoming;
 mod outbox;
+mod priorities;
 mod recv;
 mod send;
 mod shutdown;
@@ -73,6 +75,8 @@ pub struct Connection {
     /// The lowest ID that the last GOAWAY of each side excludes.
     sent_goaway: Option<VarInt>,
     received_goaway: Option<VarInt>,
+    /// Priorities of request streams that the client has not opened yet.
+    early_priorities: BTreeMap<StreamId, Priority>,
     /// The next request stream that this server has not seen.
     next_request: u64,
     /// The last MAX_PUSH_ID of the client.
@@ -82,12 +86,17 @@ pub struct Connection {
 }
 
 /// A stream that carries messages.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Stream {
     /// `None` when nothing more is received.
     recv: Option<Recv>,
     /// `None` when nothing more is sent.
     send: Option<Send>,
+    /// The priority of the response.
+    priority: Priority,
+    /// The client sent a PRIORITY_UPDATE frame, which overrides the header
+    /// field of the request.
+    has_update: bool,
     /// A GOAWAY of the server excluded the request, and the application does
     /// not know yet.
     is_rejected: bool,
@@ -126,6 +135,7 @@ impl Connection {
             streams: BTreeMap::new(),
             sent_goaway: None,
             received_goaway: None,
+            early_priorities: BTreeMap::new(),
             next_request: 0,
             max_push_id: None,
             events: VecDeque::new(),
@@ -313,11 +323,15 @@ impl Connection {
                 continue;
             }
             self.next_request = id.into_u64() + 4;
+            let update = self.early_priorities.remove(&id);
             let stream = Stream {
                 recv: Some(Recv::new(Role::Request)),
                 send: Some(Send::response()),
+                priority: update.unwrap_or_default(),
+                has_update: update.is_some(),
                 is_rejected: false,
             };
+            stream.schedule(quic, id);
             self.streams.insert(id, stream);
             self.events.push_back(Event::Incoming { id });
         }
@@ -346,10 +360,14 @@ impl Connection {
         let result = recv.receive(quic, id, &mut self.decoder, max_size, out);
         let result = match result {
             Ok(received) => {
-                if let Received::Request(request) = &received
-                    && let Some(send) = &mut stream.send
-                {
-                    send.on_request(request);
+                if let Received::Request(request) = &received {
+                    if let Some(send) = &mut stream.send {
+                        send.on_request(request);
+                    }
+                    if !stream.has_update {
+                        stream.priority = Priority::from_fields(&request.fields);
+                    }
+                    stream.schedule(quic, id);
                 }
                 if received == Received::End {
                     stream.recv = None;
@@ -475,6 +493,8 @@ impl Connection {
         let stream = Stream {
             recv: Some(Recv::new(Role::response_to(request))),
             send: Some(Send::request(request)),
+            priority: Priority::from_fields(&request.fields),
+            has_update: false,
             is_rejected: false,
         };
         self.streams.insert(id, stream);
@@ -489,6 +509,9 @@ impl Connection {
     /// Sends the header section of a response: any number of interim ones,
     /// then the final one. Then send the content, if there is any, and
     /// [`finish`](Self::finish).
+    ///
+    /// The `priority` field of the final one changes the priority of the
+    /// stream in the parameters that it has (RFC 9218 §8).
     pub fn send_response(
         &mut self,
         quic: &mut dyn Transport,
@@ -502,6 +525,9 @@ impl Connection {
         let pseudo = || [(":status", status)].into_iter();
         self.check_size(pseudo(), &response.fields)?;
         self.sender(id)?.on_response(response);
+        if !response.is_interim() {
+            self.merge_priority(quic, id, &response.fields);
+        }
         self.send_section(quic, id, pseudo(), &response.fields)
     }
 

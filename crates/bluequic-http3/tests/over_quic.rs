@@ -248,8 +248,9 @@ impl Network {
         }
     }
 
-    fn request(&mut self, path: &str) -> StreamId {
-        let request = Request::new("POST", "https", "server.test", path);
+    fn request(&mut self, priority: &str) -> StreamId {
+        let mut request = Request::new("POST", "https", "server.test", "/");
+        request.fields.push("priority", priority).unwrap();
         let (_, quic) = self.client.quic.as_mut().unwrap();
         let id = self.client.http.send_request(quic, &request).unwrap();
         let task = Task {
@@ -269,7 +270,7 @@ fn many_requests_survive_loss_and_small_windows() {
     for loss in [usize::MAX, 13] {
         let mut network = Network::new(&transport, loss);
         network.run_until(|it| it.client.events.contains(&Event::Settings));
-        let ids: Vec<StreamId> = (0..20).map(|_| network.request("/upload")).collect();
+        let ids: Vec<StreamId> = (0..20).map(|_| network.request("i")).collect();
         network.run_until(|it| {
             let ended = |task: &Task| task.is_finished && task.parts.last() == Some(&Received::End);
             let mut tasks = it.client.tasks.values().chain(it.server.tasks.values());
@@ -293,7 +294,7 @@ fn many_requests_survive_loss_and_small_windows() {
 fn a_graceful_shutdown_ends_with_no_error() {
     let mut network = Network::new(&TransportConfig::default(), usize::MAX);
     network.run_until(|it| it.client.events.contains(&Event::Settings));
-    let id = network.request("/last");
+    let id = network.request("");
     network.run_until(|it| it.server.tasks.contains_key(&id));
     let (_, quic) = network.server.quic.as_mut().unwrap();
     network.server.http.shutdown(quic);
@@ -311,4 +312,21 @@ fn a_graceful_shutdown_ends_with_no_error() {
     assert_eq!(task.parts.last(), Some(&Received::End));
     let goaway = |event: &Event| matches!(event, Event::GoAway { .. });
     assert!(network.client.events.iter().any(goaway));
+}
+
+/// Urgent responses arrive before others, and of two that are not incremental
+/// the first request is answered first.
+#[test]
+fn responses_arrive_by_priority() {
+    let mut network = Network::new(&TransportConfig::default(), usize::MAX);
+    network.run_until(|it| it.client.events.contains(&Event::Settings));
+    let ids = ["u=6", "u=2", "u=2", "u=1"].map(|priority| network.request(priority));
+    for id in [ids[3], ids[1], ids[2], ids[0]] {
+        network.run_until(|it| it.client.tasks[&id].parts.last() == Some(&Received::End));
+        network.client.tasks.remove(&id);
+        // The others are not complete.
+        for task in network.client.tasks.values() {
+            assert_ne!(task.parts.last(), Some(&Received::End));
+        }
+    }
 }
