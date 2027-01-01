@@ -1,36 +1,34 @@
 //! Extended Key Update (draft-ietf-quic-extended-key-update-03).
 
-use alloc::boxed::Box;
 use core::time::Duration;
 
 use super::PacketProtection;
-use crate::crypto::KeyUpdate;
+use crate::crypto::PacketKeys;
 use crate::error::{TransportError, TransportErrorCode};
 use crate::time::Instant;
 
 impl PacketProtection {
-    /// Notes that both sides negotiated Extended Key Update: from now on, only
-    /// an exchange of the TLS sessions changes the 1-RTT keys (§3), whose
-    /// result comes with [`Self::install_keys`].
-    ///
-    /// The caller does this when the handshake completes, before it opens a
-    /// 1-RTT packet. It fails without the 1-RTT keys.
-    pub fn require_extended_key_update(&mut self) -> Result<(), TransportError> {
+    /// Whether both sides negotiated Extended Key Update, as far as the 1-RTT
+    /// keys tell: then only an exchange of the TLS sessions changes them (§3),
+    /// whose result comes with [`Self::install_keys`].
+    pub fn uses_extended_key_update(&self) -> bool {
         self.one_rtt
-            .as_mut()
-            .ok_or_else(no_keys)?
-            .phases
-            .require_exchange();
-        Ok(())
+            .as_ref()
+            .is_some_and(|keys| keys.phases.needs_exchanges())
     }
 
     pub(super) fn on_exchange(
         &mut self,
-        next: Box<dyn KeyUpdate>,
+        keys: PacketKeys,
         initiated: bool,
     ) -> Result<(), TransportError> {
-        let keys = self.one_rtt.as_mut().ok_or_else(no_keys)?;
-        keys.phases.on_exchange(next, initiated)
+        let one_rtt = self.one_rtt.as_mut().ok_or_else(|| {
+            TransportError::new(
+                TransportErrorCode::INTERNAL_ERROR,
+                "Extended Key Update without 1-RTT keys",
+            )
+        })?;
+        one_rtt.phases.on_exchange(keys, initiated)
     }
 
     /// How many key updates preceded the 1-RTT keys that this side sends with.
@@ -38,6 +36,13 @@ impl PacketProtection {
         self.one_rtt
             .as_ref()
             .map_or(0, |keys| keys.phases.generation())
+    }
+
+    /// The latest of these generations that the peer sent a packet with.
+    pub fn peer_key_generation(&self) -> u64 {
+        self.one_rtt
+            .as_ref()
+            .map_or(0, |keys| keys.phases.peer_generation())
     }
 
     /// From when on this side may start an exchange, if that is known: after
@@ -63,11 +68,4 @@ impl PacketProtection {
             keys.phases.set_sealed(packets);
         }
     }
-}
-
-fn no_keys() -> TransportError {
-    TransportError::new(
-        TransportErrorCode::INTERNAL_ERROR,
-        "Extended Key Update without 1-RTT keys",
-    )
 }

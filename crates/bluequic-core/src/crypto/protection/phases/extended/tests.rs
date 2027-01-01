@@ -1,5 +1,3 @@
-use alloc::boxed::Box;
-
 use super::super::tests::{PTO, at, open, pair, seal};
 use super::super::{CLOSE_RESERVE, PhaseError};
 use super::*;
@@ -9,12 +7,13 @@ use crate::types::Side;
 /// Both ends, client first, once Extended Key Update is negotiated.
 fn negotiated() -> (KeyPhases, KeyPhases) {
     let (mut a, mut b) = pair();
-    a.require_exchange();
-    b.require_exchange();
+    for side in [&mut a, &mut b] {
+        side.upcoming = Upcoming::Exchanged(None);
+    }
     (a, b)
 }
 
-fn source(exchange: u8, side: Side) -> Box<dyn KeyUpdate> {
+fn new_keys(exchange: u8, side: Side) -> PacketKeys {
     test_keys([exchange; 16], side)
 }
 
@@ -30,13 +29,13 @@ fn the_responder_waits_for_a_packet_with_the_new_keys() {
     let (mut a, mut b) = negotiated();
     acknowledge(&mut a, &mut b, 0, 0);
     // The response of `b` is on its way: it has the keys, `a` does not.
-    b.on_exchange(source(1, Side::Server), false).unwrap();
+    b.on_exchange(new_keys(1, Side::Server), false).unwrap();
     assert!(!b.key_phase());
     assert_eq!(b.exchange_permitted_at(PTO), None);
     assert_eq!(open(&mut b, &seal(&mut a, 1), at(1)), Ok(0));
     assert_eq!(open(&mut a, &seal(&mut b, 1), at(1)), Ok(0));
 
-    a.on_exchange(source(1, Side::Client), true).unwrap();
+    a.on_exchange(new_keys(1, Side::Client), true).unwrap();
     assert!(a.key_phase());
     // `b` has not seen that, and `a` still opens the old packets.
     assert_eq!(open(&mut a, &seal(&mut b, 2), at(2)), Ok(0));
@@ -48,30 +47,29 @@ fn the_responder_waits_for_a_packet_with_the_new_keys() {
 
 #[test]
 fn no_key_update_happens_without_an_exchange() {
-    let (mut a, mut b) = pair();
-    b.require_exchange();
-    // `a` ignores what was negotiated and derives the keys of RFC 9001 §6.
+    // `a` ignores what was negotiated, and derives the keys of RFC 9001 §6.
+    let (mut a, _) = pair();
+    let (_, mut b) = negotiated();
     a.update();
-    assert_eq!(
-        open(&mut b, &seal(&mut a, 0), at(0)),
-        Err(PhaseError::KeyUpdate(WITHOUT_EXCHANGE))
-    );
+    let result = open(&mut b, &seal(&mut a, 0), at(0));
+    assert_eq!(result, Err(PhaseError::Authentication));
+    assert_eq!(b.generation(), 0);
 
-    // The same after an exchange.
-    let (mut a, mut b) = pair();
-    b.require_exchange();
-    b.on_exchange(source(1, Side::Server), false).unwrap();
-    let mut derived = source(1, Side::Client);
-    a.next = derived.next_keys();
-    a.source = Source::Derived(derived);
-    a.update();
-    assert_eq!(open(&mut b, &seal(&mut a, 0), at(0)), Ok(1));
-    seal(&mut b, 0);
-    a.update();
-    assert_eq!(
-        open(&mut b, &seal(&mut a, 1), at(1)),
-        Err(PhaseError::KeyUpdate(WITHOUT_EXCHANGE))
-    );
+    // It changes the bit, and keeps the keys.
+    for generation in 0..2 {
+        let (mut a, mut b) = negotiated();
+        if generation == 1 {
+            b.on_exchange(new_keys(1, Side::Server), false).unwrap();
+            a.on_exchange(new_keys(1, Side::Client), true).unwrap();
+            acknowledge(&mut a, &mut b, 0, 0);
+        }
+        a.generation += 1;
+        assert_eq!(
+            open(&mut b, &seal(&mut a, 1), at(1)),
+            Err(PhaseError::KeyUpdate(WITHOUT_EXCHANGE))
+        );
+        assert_eq!(b.generation(), generation);
+    }
 }
 
 /// Whoever changes the bit of a genuine packet must not end the connection.
@@ -108,7 +106,7 @@ fn this_side_changes_keys_only_after_an_exchange() {
 #[test]
 fn the_responder_waits_even_near_the_limit() {
     let (_, mut b) = negotiated();
-    b.on_exchange(source(1, Side::Server), false).unwrap();
+    b.on_exchange(new_keys(1, Side::Server), false).unwrap();
     b.set_sealed(b.sending.key.confidentiality_limit() - 1);
     b.update_for_limit();
     assert!(!b.may_update(at(1_000), PTO));
@@ -120,26 +118,19 @@ fn the_responder_waits_even_near_the_limit() {
 fn an_exchange_waits_for_the_last_one() {
     let (mut a, mut b) = negotiated();
     assert_eq!(a.exchange_permitted_at(PTO), Some(at(0)));
-    b.on_exchange(source(1, Side::Server), false).unwrap();
-    // The peer never used the keys of the first one.
-    assert_eq!(
-        b.on_exchange(source(2, Side::Server), false),
-        Err(too_soon())
-    );
+    b.on_exchange(new_keys(1, Side::Server), false).unwrap();
+    assert!(b.on_exchange(new_keys(2, Side::Server), false).is_err());
 
-    a.on_exchange(source(1, Side::Client), true).unwrap();
+    a.on_exchange(new_keys(1, Side::Client), true).unwrap();
     assert_eq!(a.exchange_permitted_at(PTO), None);
-    // The peer has not even answered under the new keys.
-    assert_eq!(
-        a.on_exchange(source(2, Side::Client), false),
-        Err(too_soon())
-    );
+    assert_eq!([a.peer_generation(), b.peer_generation()], [0, 0]);
     acknowledge(&mut a, &mut b, 0, 10);
     assert_eq!(a.exchange_permitted_at(PTO), Some(at(310)));
+    assert_eq!([a.peer_generation(), b.peer_generation()], [1, 1]);
     assert_eq!(b.exchange_permitted_at(PTO), None);
     acknowledge(&mut b, &mut a, 1, 20);
     assert_eq!(b.exchange_permitted_at(PTO), Some(at(320)));
-    a.on_exchange(source(2, Side::Client), false).unwrap();
+    a.on_exchange(new_keys(2, Side::Client), false).unwrap();
 }
 
 #[test]
@@ -154,8 +145,10 @@ fn late_packets_open_across_many_exchanges() {
         } else {
             (&mut b, &mut a, [Side::Server, Side::Client])
         };
-        answers.on_exchange(source(round, sides[1]), false).unwrap();
-        starts.on_exchange(source(round, sides[0]), true).unwrap();
+        answers
+            .on_exchange(new_keys(round, sides[1]), false)
+            .unwrap();
+        starts.on_exchange(new_keys(round, sides[0]), true).unwrap();
         acknowledge(starts, answers, pn + 1, now);
         acknowledge(answers, starts, pn + 2, now);
         let generation = u64::from(round);
@@ -173,6 +166,6 @@ fn late_packets_open_across_many_exchanges() {
 #[test]
 fn keys_from_an_exchange_need_the_negotiation() {
     let (mut a, _) = pair();
-    assert!(a.on_exchange(source(1, Side::Client), true).is_err());
+    assert!(a.on_exchange(new_keys(1, Side::Client), true).is_err());
     assert_eq!(a.generation(), 0);
 }

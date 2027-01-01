@@ -139,6 +139,8 @@ impl Connection {
                     KeyChange::Handshake(_) => EncryptionLevel::Handshake,
                     KeyChange::OneRtt { .. } => EncryptionLevel::OneRtt,
                     #[cfg(feature = "extended-key-update")]
+                    KeyChange::ExtendedOneRtt(_) => EncryptionLevel::OneRtt,
+                    #[cfg(feature = "extended-key-update")]
                     KeyChange::Extended { initiated, .. } => {
                         self.on_exchange(now, initiated);
                         EncryptionLevel::OneRtt
@@ -231,10 +233,6 @@ impl Connection {
     fn on_complete(&mut self, now: Instant) -> Result<(), TransportError> {
         self.is_complete = true;
         self.protection.on_handshake_complete();
-        #[cfg(feature = "extended-key-update")]
-        if self.session.uses_extended_key_update() {
-            self.protection.require_extended_key_update()?;
-        }
         if self.side.is_client() {
             self.read_peer_parameters()?;
         }

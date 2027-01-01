@@ -3,6 +3,7 @@
 
 use super::{Connection, Event};
 use crate::crypto::EncryptionLevel;
+use crate::error::TransportError;
 use crate::recovery::Space;
 use crate::time::Instant;
 
@@ -17,6 +18,8 @@ pub(super) struct Exchanges {
     is_requested: bool,
     /// The generation the application knows of.
     generation: u64,
+    /// The generation that the session knows the peer to use.
+    confirmed: u64,
     /// When the interval to the next exchange began: when the current keys
     /// came into use, but not before the handshake was confirmed.
     since: Option<Instant>,
@@ -35,7 +38,7 @@ impl Connection {
     /// Whether both sides negotiated Extended Key Update, once the handshake is
     /// complete.
     pub fn uses_extended_key_update(&self) -> bool {
-        self.is_complete && self.session.uses_extended_key_update()
+        self.is_complete && self.protection.uses_extended_key_update()
     }
 
     /// How many key updates preceded the keys this endpoint sends with now.
@@ -50,7 +53,6 @@ impl Connection {
     /// the application knows when its peer no longer uses that. Without this
     /// call the secret stays until the next exchange.
     pub fn discard_exporter(&mut self, generation: u64) {
-        // The session may be ahead: the current generation stays usable.
         if generation < self.key_generation() {
             self.session.discard_exporter(generation);
         }
@@ -77,11 +79,7 @@ impl Connection {
     }
 
     /// Closes the connection after an error.
-    fn check(
-        &mut self,
-        now: Instant,
-        result: Result<(), crate::error::TransportError>,
-    ) -> Result<(), Failed> {
+    fn check(&mut self, now: Instant, result: Result<(), TransportError>) -> Result<(), Failed> {
         result.map_err(|error| {
             self.fail(now, error);
             Failed
@@ -161,6 +159,17 @@ impl Connection {
         if !initiated {
             self.extended.answered_at = Some(now);
         }
+    }
+
+    /// Tells the session of new keys once the peer uses them. This precedes the
+    /// CRYPTO data of the packet that shows it, which may ask for others.
+    pub(super) fn confirm_key_generation(&mut self) -> Result<(), TransportError> {
+        let generation = self.protection.peer_key_generation();
+        if generation == self.extended.confirmed || !self.uses_extended_key_update() {
+            return Ok(());
+        }
+        self.extended.confirmed = generation;
+        self.session.confirm_extended_key_update(generation)
     }
 
     /// Tells the application of new keys once this side uses them.

@@ -19,6 +19,9 @@ struct Peer {
     level: EncryptionLevel,
     handshake: Option<Keys>,
     one_rtt: Option<(Keys, Box<dyn KeyUpdate>)>,
+    /// Whether the 1-RTT keys came without later phases.
+    #[cfg(feature = "extended-key-update")]
+    is_extended: bool,
 }
 
 fn concrete(peer: &mut Peer) -> &mut TestSession {
@@ -33,6 +36,8 @@ impl Peer {
             level: EncryptionLevel::Initial,
             handshake: None,
             one_rtt: None,
+            #[cfg(feature = "extended-key-update")]
+            is_extended: false,
         }
     }
 
@@ -54,6 +59,11 @@ impl Peer {
                 Some(KeyChange::OneRtt { keys, next }) => {
                     self.level = EncryptionLevel::OneRtt;
                     self.one_rtt = Some((keys, next));
+                }
+                #[cfg(feature = "extended-key-update")]
+                Some(KeyChange::ExtendedOneRtt(_)) => {
+                    self.level = EncryptionLevel::OneRtt;
+                    self.is_extended = true;
                 }
                 None if done => return flights,
                 _ => {}

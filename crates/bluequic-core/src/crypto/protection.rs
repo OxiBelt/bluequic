@@ -16,7 +16,7 @@ use crate::types::Side;
 mod extended;
 mod phases;
 
-use phases::{KeyPhases, PhaseError};
+use phases::{KeyPhases, PhaseError, Upcoming};
 
 /// The length of the longest encoded packet number, which the position of the
 /// header protection sample assumes (RFC 9001 §5.4.2).
@@ -295,8 +295,8 @@ impl PacketProtection {
     /// Installs keys the TLS session provided. A client's 0-RTT keys go when
     /// the 1-RTT keys come (RFC 9001 §4.9.3).
     ///
-    /// An error closes the connection: the peer started an Extended Key Update
-    /// when it was not permitted.
+    /// An error closes the connection: the session broke the rules of Extended
+    /// Key Update.
     pub fn install_keys(&mut self, change: KeyChange) -> Result<(), TransportError> {
         match change {
             KeyChange::Handshake(keys) => {
@@ -304,19 +304,27 @@ impl PacketProtection {
                 self.handshake = Some(LevelKeys::new(keys));
             }
             KeyChange::OneRtt { keys, next } => {
-                self.one_rtt = Some(OneRttKeys {
-                    local_header: keys.local.header,
-                    remote_header: keys.remote.header,
-                    phases: KeyPhases::new(keys.local.packet, keys.remote.packet, next),
-                });
-                if self.side.is_client() {
-                    self.discard(EncryptionLevel::ZeroRtt);
-                }
+                self.install_one_rtt_keys(keys, Upcoming::derived(next));
             }
             #[cfg(feature = "extended-key-update")]
-            KeyChange::Extended { next, initiated } => self.on_exchange(next, initiated)?,
+            KeyChange::ExtendedOneRtt(keys) => {
+                self.install_one_rtt_keys(keys, Upcoming::Exchanged(None))
+            }
+            #[cfg(feature = "extended-key-update")]
+            KeyChange::Extended { keys, initiated } => self.on_exchange(keys, initiated)?,
         }
         Ok(())
+    }
+
+    fn install_one_rtt_keys(&mut self, keys: Keys, upcoming: Upcoming) {
+        self.one_rtt = Some(OneRttKeys {
+            local_header: keys.local.header,
+            remote_header: keys.remote.header,
+            phases: KeyPhases::new(keys.local.packet, keys.remote.packet, upcoming),
+        });
+        if self.side.is_client() {
+            self.discard(EncryptionLevel::ZeroRtt);
+        }
     }
 
     /// Notes that the TLS handshake is complete (RFC 9001 §4.1.1), which 1-RTT

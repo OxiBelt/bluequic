@@ -6,6 +6,8 @@ use super::*;
 use crate::cid::ConnectionId;
 use crate::crypto::{ClientCrypto, InitialCrypto, KeyUpdate, ServerCrypto, Session};
 use crate::testing::TestCrypto;
+#[cfg(feature = "extended-key-update")]
+use crate::testing::test_keys;
 use crate::types::Version;
 
 const PTO: Duration = Duration::from_millis(100);
@@ -463,10 +465,20 @@ fn a_packet_number_is_sealed_once_per_space() {
 #[cfg(feature = "extended-key-update")]
 #[test]
 fn extended_key_update_needs_the_one_rtt_keys() {
-    let mut early = PacketProtection::new(Side::Client, initial(Side::Client));
-    let error = early.require_extended_key_update().unwrap_err();
+    let mut client = PacketProtection::new(Side::Client, initial(Side::Client));
+    let exchanged = || KeyChange::Extended {
+        keys: test_keys([1; TAG_LEN], Side::Client),
+        initiated: true,
+    };
+    let error = client.install_keys(exchanged()).unwrap_err();
     assert_eq!(error.code, TransportErrorCode::INTERNAL_ERROR);
-    assert_eq!(pair().client.require_extended_key_update(), Ok(()));
+    assert!(!client.uses_extended_key_update());
+    assert!(!pair().client.uses_extended_key_update());
+    let keys = KeyChange::ExtendedOneRtt(initial(Side::Client));
+    client.install_keys(keys).unwrap();
+    assert!(client.uses_extended_key_update());
+    client.install_keys(exchanged()).unwrap();
+    assert_eq!(client.key_generation(), 1);
 }
 
 #[test]

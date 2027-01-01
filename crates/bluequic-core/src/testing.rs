@@ -30,8 +30,8 @@ pub use session::TestSession;
 
 /// The keys of an exchange with this result, for tests of the key phases.
 #[cfg(all(test, feature = "extended-key-update"))]
-pub(crate) fn test_keys(secret: [u8; TAG_LEN], side: Side) -> Box<dyn crate::crypto::KeyUpdate> {
-    Box::new(keys::Phases { secret, side })
+pub(crate) fn test_keys(secret: [u8; TAG_LEN], side: Side) -> crate::crypto::PacketKeys {
+    keys::packet_keys(&secret, side)
 }
 
 /// The length of the nonce in front of a sealed address token.

@@ -193,18 +193,6 @@ impl TestSession {
         }
     }
 
-    /// Whether new keys wait for the transport to take them. What follows them
-    /// waits too.
-    #[cfg(feature = "extended-key-update")]
-    fn has_new_keys(&self) -> bool {
-        self.to_send.iter().any(|flight| flight.exchanged.is_some())
-    }
-
-    #[cfg(not(feature = "extended-key-update"))]
-    fn has_new_keys(&self) -> bool {
-        false
-    }
-
     fn send(&mut self, message: u8, body: &[u8], next_level: Option<EncryptionLevel>) {
         let mut bytes = Vec::with_capacity(body.len() + 3);
         bytes.push(message);
@@ -234,7 +222,7 @@ impl TestSession {
     }
 
     fn process(&mut self) -> Result<(), TransportError> {
-        while !self.held && !self.received.is_empty() && !self.has_new_keys() {
+        while !self.held && !self.received.is_empty() {
             let Some(message) = Message::split_off(&mut self.received) else {
                 break;
             };
@@ -393,6 +381,10 @@ impl Session for TestSession {
                 }
                 Some(_) => {
                     let secret = self.level_secret(b"1-rtt");
+                    #[cfg(feature = "extended-key-update")]
+                    if self.extended.is_negotiated() {
+                        return Ok(Some(KeyChange::ExtendedOneRtt(keys(secret, self.side))));
+                    }
                     return Ok(Some(KeyChange::OneRtt {
                         keys: keys(secret, self.side),
                         next: Box::new(Phases {
@@ -449,11 +441,6 @@ impl Session for TestSession {
     }
 
     #[cfg(feature = "extended-key-update")]
-    fn uses_extended_key_update(&self) -> bool {
-        self.extended.is_negotiated()
-    }
-
-    #[cfg(feature = "extended-key-update")]
     fn start_extended_key_update(&mut self) -> Result<(), CryptoError> {
         if self.is_handshaking() || self.held {
             return Err(CryptoError::NotReady);
@@ -461,6 +448,11 @@ impl Session for TestSession {
         let request = self.extended.request(self.side)?;
         self.send_extended_key_update(request);
         Ok(())
+    }
+
+    #[cfg(feature = "extended-key-update")]
+    fn confirm_extended_key_update(&mut self, generation: u64) -> Result<(), TransportError> {
+        self.extended.confirm(generation)
     }
 
     #[cfg(feature = "extended-key-update")]

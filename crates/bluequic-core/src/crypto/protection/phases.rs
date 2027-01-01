@@ -5,10 +5,9 @@
 //! before a packet can ask for them, so that opening a packet takes the same
 //! steps whatever its Key Phase bit says (§6.3, §9.5).
 //!
-//! That holds with Extended Key Update too, although the keys of the next
-//! generation then come from an exchange: until there was one, the next keys
-//! are those of a key update that is not permitted, and only serve to
-//! recognise it.
+//! With Extended Key Update, the keys of the next generation come from an
+//! exchange. Until there was one, a packet with the other Key Phase bit takes
+//! the same step with the current keys.
 
 use alloc::boxed::Box;
 use core::fmt;
@@ -88,14 +87,42 @@ enum Choice {
     Next,
 }
 
-/// Where the keys after [`KeyPhases::next`] come from.
-enum Source {
+/// The keys after the current ones.
+pub(super) enum Upcoming {
     /// From the secrets of the current ones (RFC 9001 §6.1).
-    Derived(Box<dyn KeyUpdate>),
-    /// From exchanges of the TLS sessions. `after` is what follows the next
-    /// keys. Without it, the next keys must not be used.
+    Derived {
+        next: PacketKeys,
+        source: Box<dyn KeyUpdate>,
+    },
+    /// From an exchange of the TLS sessions, once there was one.
     #[cfg(feature = "extended-key-update")]
-    Exchanged { after: Option<PacketKeys> },
+    Exchanged(Option<PacketKeys>),
+}
+
+impl Upcoming {
+    pub(super) fn derived(mut source: Box<dyn KeyUpdate>) -> Self {
+        Self::Derived {
+            next: source.next_keys(),
+            source,
+        }
+    }
+
+    fn keys(&self) -> Option<&PacketKeys> {
+        match self {
+            Self::Derived { next, .. } => Some(next),
+            #[cfg(feature = "extended-key-update")]
+            Self::Exchanged(next) => next.as_ref(),
+        }
+    }
+
+    /// Takes the keys for the next generation, if there are any.
+    fn take(&mut self) -> Option<PacketKeys> {
+        match self {
+            Self::Derived { next, source } => Some(core::mem::replace(next, source.next_keys())),
+            #[cfg(feature = "extended-key-update")]
+            Self::Exchanged(next) => next.take(),
+        }
+    }
 }
 
 /// The 1-RTT packet protection of a connection.
@@ -108,8 +135,7 @@ pub(super) struct KeyPhases {
     previous: Option<Receiving>,
     /// When `previous` goes. Unset until the peer used the current keys.
     previous_expires: Option<Instant>,
-    next: PacketKeys,
-    source: Source,
+    upcoming: Upcoming,
     /// When the peer first acknowledged a packet of this generation.
     acknowledged: Option<Instant>,
 }
@@ -119,7 +145,7 @@ impl KeyPhases {
     pub(super) fn new(
         local: Box<dyn PacketKey>,
         remote: Box<dyn PacketKey>,
-        mut source: Box<dyn KeyUpdate>,
+        upcoming: Upcoming,
     ) -> Self {
         Self {
             generation: 0,
@@ -127,8 +153,7 @@ impl KeyPhases {
             receiving: Receiving::new(remote),
             previous: None,
             previous_expires: None,
-            next: source.next_keys(),
-            source: Source::Derived(source),
+            upcoming,
             acknowledged: None,
         }
     }
@@ -160,23 +185,17 @@ impl KeyPhases {
 
     /// Whether this side can change the keys without the TLS session.
     fn derives_keys(&self) -> bool {
-        matches!(self.source, Source::Derived(_))
+        matches!(self.upcoming, Upcoming::Derived { .. })
     }
 
     /// Moves both directions to the next generation. The old receiving keys
     /// stay until the peer follows, and three PTOs longer.
     ///
-    /// Does nothing if the next keys must not be used.
+    /// Does nothing if there are no keys for it.
     pub(super) fn update(&mut self) {
-        let upcoming = match &mut self.source {
-            Source::Derived(source) => source.next_keys(),
-            #[cfg(feature = "extended-key-update")]
-            Source::Exchanged { after } => match after.take() {
-                Some(after) => after,
-                None => return,
-            },
+        let Some(keys) = self.upcoming.take() else {
+            return;
         };
-        let keys = core::mem::replace(&mut self.next, upcoming);
         self.sending = Sending::new(keys.local);
         let old = core::mem::replace(&mut self.receiving, Receiving::new(keys.remote));
         self.previous = Some(old);
@@ -251,10 +270,12 @@ impl KeyPhases {
         // RFC 9001 §6.5: the bit alone does not tell the previous generation
         // from the next one; packet numbers do.
         let older = self.receiving.lowest.is_none_or(|lowest| pn < lowest);
-        let (choice, key) = match &self.previous {
+        let (choice, key) = match (&self.previous, self.upcoming.keys()) {
             _ if phase == self.key_phase() => (Choice::Current, &self.receiving.key),
-            Some(previous) if older => (Choice::Previous, &previous.key),
-            _ => (Choice::Next, &self.next.remote),
+            (Some(previous), _) if older => (Choice::Previous, &previous.key),
+            (_, Some(next)) => (Choice::Next, &next.remote),
+            // The peer may have changed the bit alone.
+            (_, None) => (Choice::Next, &self.receiving.key),
         };
         let len = key
             .open_in_place(pn, header, payload)
@@ -281,12 +302,12 @@ impl KeyPhases {
                 return Ok((len, self.generation - 1));
             }
             Choice::Next => {
+                #[cfg(feature = "extended-key-update")]
+                if self.upcoming.keys().is_none() {
+                    return Err(PhaseError::KeyUpdate(extended::WITHOUT_EXCHANGE));
+                }
                 if self.receiving.highest.is_some_and(|highest| pn < highest) {
                     return Err(PhaseError::KeyUpdate(OLD_KEYS));
-                }
-                #[cfg(feature = "extended-key-update")]
-                if !self.may_follow() {
-                    return Err(PhaseError::KeyUpdate(extended::WITHOUT_EXCHANGE));
                 }
                 // RFC 9001 §6.2: a second update, although nothing was sent
                 // under the keys of the first that could acknowledge it.

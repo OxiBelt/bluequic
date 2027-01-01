@@ -124,8 +124,9 @@ applies it to QUIC. If both sides negotiate it, it replaces the key update of
 RFC 9001 §6. It is a feature because the drafts may still change.
 
 The session negotiates it, exchanges the TLS messages and derives the secrets.
-The transport sends the messages, decides when an exchange may start, and
-changes the keys. `crypto` documents the order of the calls.
+The transport sends the messages, decides when an exchange may start, changes
+the keys, and tells the session when the peer uses them. `crypto` documents the
+order of the calls.
 
 | Subject | Decision |
 |---|---|
@@ -133,11 +134,11 @@ changes the keys. `crypto` documents the order of the calls.
 | When it may ask | As in RFC 9001 §6.5: three probe timeouts after the peer acknowledged the current keys. |
 | After a change of keys | Each side sends a PING, so that the other one uses and acknowledges the new keys although the application is silent. |
 | The peer asks too often | Its request waits until `extended_key_update_spacing`, one second by default, has passed since the last answer. |
-| The peer asks before it can know that this side has the current keys | The alert `unexpected_message`, as the TLS draft (-14, §14.3) asks for a request before the last exchange is complete. |
+| The peer asks before it uses the keys of the last exchange | The session raises the alert `unexpected_message`, as the TLS draft (-14, §14.3) asks. |
 | The peer does not answer | The connection goes on under the current keys. It closes when they reach their usage limit. The application sees that `Event::KeysUpdated` does not come. |
 | Exporter secrets | The session keeps the previous generation until the application drops it or the next exchange does. |
 | Resumption | A side that enables the exchange has no part in it, as the TLS draft (§8) asks. |
-| The Key Phase bit changes without an exchange | KEY_UPDATE_ERROR if the packet authenticates with the keys of RFC 9001 §6.1. If not, or between a response and the change it permits, the packet is dropped like any that fails authentication, although the draft asks for the error in every case: anyone on the path can change the bit, and could end connections so. |
+| The Key Phase bit changes without an exchange | KEY_UPDATE_ERROR if the packet authenticates with the current keys. If not, or between a response and the change it permits, the packet is dropped like any that fails authentication, although the draft asks for the error in every case: anyone on the path can change the bit, and could end connections so. This drops the packets of a peer that changes its keys as in RFC 9001 §6, because their secrets are gone. |
 | `new_key_update` | The QUIC draft (-03) forbids this message. The TLS draft (-14) calls it `key_update_finish`. |
 
 ## The browntls session

@@ -29,11 +29,7 @@ fn output(peer: &mut Peer, side: Side) -> Output {
     let mut bytes = Vec::new();
     let change = peer.session.write_handshake(&mut bytes).unwrap();
     let keys = change.map(|change| match change {
-        KeyChange::Extended {
-            mut next,
-            initiated,
-        } => {
-            let keys = next.next_keys();
+        KeyChange::Extended { keys, initiated } => {
             let mut tags =
                 [keys.local, keys.remote].map(|key| key.seal_in_place(0, b"", &mut []).unwrap());
             if side.is_server() {
@@ -67,14 +63,19 @@ fn it_needs_both_sides() {
     for (client, server) in [(on(), off()), (off(), on()), (off(), off())] {
         let (mut client, mut server) = complete(&client, &server);
         for peer in [&mut client, &mut server] {
-            assert!(!peer.session.uses_extended_key_update());
+            assert!(!peer.is_extended && peer.one_rtt.is_some());
             assert!(peer.session.start_extended_key_update().is_err());
             assert_eq!(refusal(peer, &message(0, &[1; 16])), UNEXPECTED_MESSAGE);
         }
     }
     let (client, server) = negotiated();
-    assert!(client.session.uses_extended_key_update());
-    assert!(server.session.uses_extended_key_update());
+    assert!(client.is_extended && server.is_extended);
+    assert!(client.one_rtt.is_none() && server.one_rtt.is_none());
+}
+
+fn confirm(peer: &mut Peer, generation: u64) {
+    let result = peer.session.confirm_extended_key_update(generation);
+    result.unwrap();
 }
 
 #[test]
@@ -104,6 +105,8 @@ fn both_sides_get_the_same_keys() {
         assert_eq!(answered, Some((tags, false)));
         assert!(!seen.contains(&tags));
         seen.push(tags);
+        confirm(from, round + 1);
+        confirm(to, round + 1);
     }
 }
 
@@ -130,6 +133,8 @@ fn only_one_of_two_crossing_requests_counts() {
     assert_eq!(asked.unwrap().0, answered.unwrap().0);
 
     // The one that was ignored does not count for the next exchange.
+    confirm(loser, 1);
+    confirm(winner, 1);
     loser.session.start_extended_key_update().unwrap();
     let (request, _) = output(loser, loses);
     send(winner, &request).unwrap();
@@ -208,22 +213,19 @@ fn a_side_that_enables_it_does_not_resume() {
 }
 
 #[test]
-fn requests_wait_until_the_keys_of_the_last_one_are_taken() {
+fn an_exchange_waits_until_the_last_one_is_confirmed() {
     let (_, mut server) = negotiated();
-    let requests: Vec<u8> = (0..5).flat_map(|share| message(0, &[share; 16])).collect();
-    let level = EncryptionLevel::OneRtt;
-    server.session.read_handshake(level, &requests).unwrap();
-    let export = |peer: &Peer, generation| {
-        let session = &peer.session;
-        session.export_generation_keying_material(generation, &mut [0; 16], b"", None)
-    };
-    assert_eq!(export(&server, 1), Ok(()));
+    assert!(server.session.confirm_extended_key_update(0).is_err());
+    send(&mut server, &message(0, &[1; 16])).unwrap();
     assert!(output(&mut server, Side::Server).1.is_some());
-    assert!(export(&server, 2).is_err());
-    // The next call goes on with the next request.
+    let result = server.session.start_extended_key_update();
+    assert_eq!(result, Err(CryptoError::NotReady));
+    assert!(server.session.confirm_extended_key_update(2).is_err());
+    confirm(&mut server, 1);
+    send(&mut server, &message(0, &[2; 16])).unwrap();
     assert!(output(&mut server, Side::Server).1.is_some());
-    assert_eq!(export(&server, 2), Ok(()));
-    assert!(export(&server, 3).is_err());
+    let code = refusal(&mut server, &message(0, &[3; 16]));
+    assert_eq!(code, UNEXPECTED_MESSAGE);
 }
 
 #[test]
@@ -250,6 +252,8 @@ fn exporters_belong_to_a_generation() {
         let (response, _) = output(&mut server, Side::Server);
         send(&mut client, &response).unwrap();
         assert!(output(&mut client, Side::Client).1.is_some());
+        confirm(&mut client, generation);
+        confirm(&mut server, generation);
         assert_eq!(export(&client, generation - 1), Ok(last));
         let next = export(&client, generation).unwrap();
         assert_ne!(next, last);

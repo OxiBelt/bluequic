@@ -233,7 +233,7 @@ fn a_closed_connection_starts_no_exchange() {
 /// A peer that asks again and again gets one answer, not one computation for
 /// each request.
 #[test]
-fn a_flood_of_requests_costs_two_exchanges() {
+fn a_flood_of_requests_costs_one_exchange() {
     let mut network = connected();
     let request = [&[6, 0, 17, 0][..], &[7; 16]].concat();
     let client = network.client.conn();
@@ -256,7 +256,7 @@ fn a_flood_of_requests_costs_two_exchanges() {
         }
         false
     });
-    assert_eq!(generation, 2);
+    assert_eq!(generation, 1);
     let Some(ConnectionError::Transport(error)) = network.server.is_lost() else {
         panic!("{:?}", network.server.events);
     };

@@ -4,13 +4,12 @@
 //! draft-ietf-tls-extended-key-update-14 §4, and a "key share", from which
 //! anyone can compute the new keys.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::keys::{Phases, checksum};
+use super::keys::{checksum, packet_keys};
 use super::session::{UNEXPECTED_MESSAGE, alert, malformed};
 use crate::crypto::{CryptoError, KeyChange, TAG_LEN};
-use crate::error::TransportError;
+use crate::error::{TransportError, TransportErrorCode};
 use crate::types::Side;
 
 const REQUEST: u8 = 0;
@@ -29,9 +28,8 @@ pub(super) struct NewKeys {
 
 impl NewKeys {
     pub(super) fn into_change(self, side: Side) -> KeyChange {
-        let secret = self.secret;
         KeyChange::Extended {
-            next: Box::new(Phases { secret, side }),
+            keys: packet_keys(&self.secret, side),
             initiated: self.initiated,
         }
     }
@@ -54,6 +52,8 @@ pub(super) struct Exchanges {
     requested: Option<Share>,
     /// Whether a request that crossed that one was ignored.
     has_ignored: bool,
+    /// Whether the peer has yet to use the keys of the last exchange.
+    is_unconfirmed: bool,
     generation: u64,
     /// The secrets of the current generation and the one before it. Those of
     /// generation 0 come from the handshake.
@@ -70,6 +70,7 @@ impl Exchanges {
             shares: 0,
             requested: None,
             has_ignored: false,
+            is_unconfirmed: false,
             generation: 0,
             secret: [0; TAG_LEN],
             previous: None,
@@ -107,7 +108,7 @@ impl Exchanges {
 
     /// Starts an exchange.
     pub(super) fn request(&mut self, side: Side) -> Result<Answer, CryptoError> {
-        if !self.is_negotiated || self.requested.is_some() {
+        if !self.is_negotiated || self.requested.is_some() || self.is_unconfirmed {
             return Err(CryptoError::NotReady);
         }
         let share = self.new_share(side);
@@ -134,6 +135,9 @@ impl Exchanges {
         // (draft-ietf-quic-extended-key-update-03 §4).
         if !matches!(*subtype, REQUEST | RESPONSE) {
             return unexpected("unexpected Extended Key Update message");
+        }
+        if self.is_unconfirmed {
+            return unexpected("a message before the last exchange is complete");
         }
         let share: Share = share
             .try_into()
@@ -165,9 +169,22 @@ impl Exchanges {
     fn advance(&mut self, request: &Share, response: &Share, initiated: bool) -> NewKeys {
         let secret = checksum(&[b"extended", &self.secret, request, response]);
         self.requested = None;
+        self.is_unconfirmed = true;
         self.generation += 1;
         self.previous = Some(core::mem::replace(&mut self.secret, secret));
         NewKeys { secret, initiated }
+    }
+
+    /// Notes that the peer uses the keys of `generation`.
+    pub(super) fn confirm(&mut self, generation: u64) -> Result<(), TransportError> {
+        if !self.is_unconfirmed || generation != self.generation {
+            return Err(TransportError::new(
+                TransportErrorCode::INTERNAL_ERROR,
+                "the peer uses keys of another exchange",
+            ));
+        }
+        self.is_unconfirmed = false;
+        Ok(())
     }
 
     /// The exporter secret of a generation, given the secret of the handshake.
