@@ -16,6 +16,7 @@ mod accepting;
 mod ack_frequency;
 mod bottleneck;
 mod closing;
+mod datagrams;
 #[cfg(feature = "extended-key-update")]
 mod extended;
 mod handshake;

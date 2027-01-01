@@ -26,7 +26,7 @@ bluequic          the crate applications depend on; no code of its own
 
 | Crate | Standards | I/O |
 |---|---|---|
-| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406, RFC 9438 and draft-ietf-ccwg-bbr-07 | None: time, randomness and datagrams come from the caller |
+| `bluequic-core` | RFC 8999, RFC 9000, RFC 9002, RFC 9221, the transport's part of RFC 9001, RFC 3168, RFC 8899, RFC 9406, RFC 9438 and draft-ietf-ccwg-bbr-07 | None: time, randomness and datagrams come from the caller |
 | `bluequic-tls` | RFC 9001 and RFC 9846, through browntls | None |
 | `bluequic-tokio` | The I/O of the same standards | Sockets and timers at the root; files and network for TLS in `tls` |
 | `bluequic` | None of its own | None |
@@ -257,6 +257,7 @@ Decisions that the RFCs leave open:
 | CUBIC | HyStart++ (RFC 9406) ends the first slow start. Time in which the application has too little to send does not let the window grow (RFC 9438 §4.2). If all packets whose loss reduced the window arrive after all, the window comes back (RFC 9438 §4.9.2). |
 | BBR | As the draft says, except for these: ECN-CE marks count as lost packets, which the draft leaves open. State is saved for late packets once for each recovery period, as the text of §5.5.11 says and not the pseudocode. Data that waits for flow control counts as too little data, like that of a slow application. Up to 2 ms of sending may leave at once, or ten datagrams if that is more, instead of 1 ms or two datagrams. A cycle without a sample of the rate keeps the old one. Networks that hold less than four datagrams are probed as if they held four. |
 | ECN | Packets are marked ECT(0) until validation fails (RFC 9000 §13.4). A CE mark counts as a sign of congestion like a loss, but nothing is sent again. |
+| Datagrams of the application (RFC 9221) | Received only if `datagram_receive_buffer` says so; when it is full, the oldest are dropped. They share the priorities of streams, and go first at the same priority. The largest one gets a packet for itself: an acknowledgment that is due goes ahead alone, but not twice in a row, and data of streams does not fill its place. A lost datagram is not reported. |
 
 ### Fewer acknowledgments
 
@@ -443,7 +444,8 @@ contradiction.
 | Crate layout, features, `crypto` traits, `testing` session | Implemented |
 | Packets, frames, transport parameters | Codecs implemented |
 | Streams, flow control, connection IDs | Implemented |
-| Datagrams (RFC 9221) and stream resets with partial delivery (draft-ietf-quic-reliable-stream-reset) | Frames, transport parameters and the interface of `bluequic-core`; no endpoint announces them yet |
+| Datagrams (RFC 9221) | Implemented in `bluequic-core`; tested on a simulated network |
+| Stream resets with partial delivery (draft-ietf-quic-reliable-stream-reset) | Frames, transport parameters and the interface of `bluequic-core`; no endpoint announces them yet |
 | Loss detection, pacing, ECN validation, ACK generation | Implemented |
 | CUBIC with HyStart++, NewReno | Implemented; tested on a simulated link that queues, drops and marks datagrams |
 | BBR (`bbr`) | Implemented as an experiment; tested like CUBIC, with one connection on the link |

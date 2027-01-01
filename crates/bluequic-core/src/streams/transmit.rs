@@ -16,8 +16,9 @@ impl Streams {
         }
     }
 
-    /// Whether to call [`Self::write_frames`]. It may still write nothing, if
-    /// all that was pending is a report that has become pointless.
+    /// Whether to call [`Self::write_control_frames`] and [`Self::write_data`].
+    /// They may still write nothing, if all that was pending is a report that
+    /// has become pointless.
     pub(crate) fn has_pending(&self) -> bool {
         self.max_data_pending
             || self.blocked_pending
@@ -27,21 +28,22 @@ impl Streams {
             || !self.schedule.is_empty()
     }
 
-    /// Fills a packet up to a length of `limit`.
-    pub(crate) fn write_frames(
+    /// Writes all frames but STREAM up to a length of `limit`. Returns whether
+    /// they fit.
+    pub(crate) fn write_control_frames(
         &mut self,
         out: &mut Vec<u8>,
         limit: usize,
         sent: &mut Vec<SentFrame>,
-    ) {
+    ) -> bool {
         self.write_connection_frames(out, limit, sent);
         while let Some(id) = self.control.first().copied() {
             if !self.write_control(id, out, limit, sent) {
-                return;
+                return false;
             }
             self.control.remove(&id);
         }
-        self.write_data(out, limit, sent);
+        true
     }
 
     fn write_connection_frames(
@@ -144,8 +146,19 @@ impl Streams {
         true
     }
 
-    fn write_data(&mut self, out: &mut Vec<u8>, limit: usize, sent: &mut Vec<SentFrame>) {
-        while let Some(&key @ (_, _, id)) = self.schedule.first() {
+    /// Writes data up to a length of `limit`: that of streams with a priority
+    /// above this one, or of all.
+    pub(crate) fn write_data(
+        &mut self,
+        out: &mut Vec<u8>,
+        limit: usize,
+        above: Option<i32>,
+        sent: &mut Vec<SentFrame>,
+    ) {
+        while let Some(&key @ (Reverse(priority), _, id)) = self.schedule.first() {
+            if above.is_some_and(|above| priority <= above) {
+                return;
+            }
             let Some(send) = self.send.get_mut(&id) else {
                 self.schedule.remove(&key);
                 continue;

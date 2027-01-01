@@ -156,8 +156,11 @@ impl Connection {
                 return self.write_close(now, out);
             }
             if size == 0 {
+                // After other datagrams, one of a larger size may be waiting for
+                // the next batch.
+                let lacks_data = permit == Permit::Data && index == 0;
                 let congestion = &mut self.path.state.congestion;
-                congestion.set_app_limited(now, permit == Permit::Data);
+                congestion.set_app_limited(now, lacks_data);
                 break;
             }
             self.path.state.congestion.set_app_limited(now, false);
@@ -263,7 +266,7 @@ impl Connection {
             .has_pending();
         match level {
             EncryptionLevel::Initial | EncryptionLevel::Handshake => has_crypto,
-            EncryptionLevel::ZeroRtt => self.streams.has_pending(),
+            EncryptionLevel::ZeroRtt => self.streams.has_pending() || self.datagrams.has_pending(),
             EncryptionLevel::OneRtt => {
                 has_crypto
                     || self.handshake_done_pending
@@ -275,6 +278,7 @@ impl Connection {
                     || self.path.challenge.is_some_and(|c| c.is_pending)
                     || self.has_response()
                     || self.streams.has_pending()
+                    || self.datagrams.has_pending()
             }
         }
     }
@@ -317,14 +321,17 @@ impl Connection {
         let mut packet = self.start_packet(level, out, end, path)?;
         let limit = end - TAG_LEN;
         let payload = out.len();
+        let waits = level == EncryptionLevel::OneRtt
+            && sends_data
+            && self.acknowledgment_waits(limit.saturating_sub(payload), is_ack_due);
         let received = &mut self.spaces[space as usize].received;
-        if carries_acks && (is_ack_due || received.has_unacknowledged()) {
+        if carries_acks && !waits && (is_ack_due || received.has_unacknowledged()) {
             let exponent = ACK_DELAY_EXPONENT;
             received.write_ack(out, limit, now, exponent, &mut packet.frames);
         }
         let acks_end = out.len();
         if sends_data {
-            self.write_data_frames(now, level, out, limit, &mut packet);
+            self.write_data_frames(now, level, out, limit, payload, &mut packet);
         }
         let wants_ping = level == EncryptionLevel::OneRtt
             && ((self.ping_pending && sends_data)
@@ -358,10 +365,12 @@ impl Connection {
         level: EncryptionLevel,
         out: &mut Vec<u8>,
         limit: usize,
+        payload: usize,
         packet: &mut OpenPacket,
     ) {
+        let acks_end = out.len();
         if level == EncryptionLevel::ZeroRtt {
-            self.streams.write_frames(out, limit, &mut packet.frames);
+            self.write_application_data(out, limit, None, &mut packet.frames);
             return;
         }
         self.write_crypto(Space::from(level), out, limit, &mut packet.frames);
@@ -379,7 +388,8 @@ impl Connection {
         self.remote_ids.write_frames(out, limit, frames);
         self.local_ids.write_frames(out, limit, frames);
         self.write_tokens(now, out, limit, frames);
-        self.streams.write_frames(out, limit, frames);
+        let whole = (out.len() == acks_end).then_some(limit - payload);
+        self.write_application_data(out, limit, whole, frames);
     }
 
     fn write_crypto(
