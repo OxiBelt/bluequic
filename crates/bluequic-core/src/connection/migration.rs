@@ -38,6 +38,7 @@ impl Connection {
     ///
     /// Datagrams on their way to the old address still count if they arrive.
     pub fn change_local_address(&mut self, now: Instant, socket: SocketId) -> bool {
+        self.log_start(now);
         if !self.is_confirmed || self.is_closed() || !self.may_move() {
             return false;
         }
@@ -75,6 +76,7 @@ impl Connection {
             self.fail(now, error);
         }
         self.update_reset_tokens();
+        self.log_changes();
         true
     }
 

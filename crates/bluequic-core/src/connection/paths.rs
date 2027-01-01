@@ -207,6 +207,18 @@ impl Connection {
         local: LocalAddress,
         remote: SocketAddr,
     ) -> Result<PathId, OpenPathError> {
+        self.log_start(now);
+        let result = self.try_open_path(now, local, remote);
+        self.log_changes();
+        result
+    }
+
+    fn try_open_path(
+        &mut self,
+        now: Instant,
+        local: LocalAddress,
+        remote: SocketAddr,
+    ) -> Result<PathId, OpenPathError> {
         if self.is_closed() {
             return Err(OpenPathError::Closed);
         }
@@ -271,10 +283,12 @@ impl Connection {
         if !self.can_do_without(id.0) {
             return Err(PathError::Last);
         }
+        self.log_start(now);
         self.close_path(now, id.0, error_code, false);
         self.select_first();
         self.end_paths(now);
         self.update_reset_tokens();
+        self.log_changes();
         Ok(())
     }
 
@@ -329,9 +343,11 @@ impl Connection {
         if self.check_open(id).is_err() {
             return false;
         }
+        self.log_start(now);
         let has_moved = self.with_path(id.0, |path| path.change_local_address(now, socket));
         self.hand_over();
         self.update_reset_tokens();
+        self.log_changes();
         has_moved.unwrap_or(false)
     }
 }

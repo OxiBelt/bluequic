@@ -11,6 +11,7 @@ point for its provider, an I/O crate on top, and a facade without code.
 ```text
 bluequic-core     the Sans-IO transport; no_std + alloc; no dependencies
   crypto            (mount point of the TLS session and the packet keys)
+  qlog              (logs of connections; feature "qlog")
   testing           (a session without security; feature "testing")
        ^
        |
@@ -64,6 +65,7 @@ to the facade in the change that adds it to one of those crates;
 | `ack-frequency` | `bluequic-core`, `bluequic-tokio` | The ACK Frequency extension: endpoints ask their peers for fewer acknowledgments |
 | `receive-timestamps` | `bluequic-core`, `bluequic-tokio` | The Receive Timestamps extension: endpoints ask their peers when packets arrived |
 | `quic-lb` | `bluequic-core`, `bluequic-tls` | Connection IDs that a load balancer can route by: `bluequic::quic_lb`, and the key `bluequic::tls::LoadBalancerKey` |
+| `qlog` | `bluequic-core` | Logs of connections in the qlog format, for those that ask for it (`bluequic::qlog`) |
 | `testing` | `bluequic-core` only | The session without security; the facade does not offer it |
 
 `tls` is a default because QUIC cannot run without a cryptographic handshake
@@ -334,6 +336,35 @@ draft leaves open:
 | Memory | The last 1024 acknowledged packets wait for their timestamps, and 1024 timestamps for the application. |
 
 Congestion control does not use the timestamps.
+
+## Logs of connections
+
+With the feature `qlog`, a connection can log what it does in the qlog format.
+The three qlog documents are drafts, and this follows their draft 16
+(`draft-ietf-quic-qlog-main-schema`, `-quic-events`, `-h3-events`). The logs name
+the draft in their event schemas, and change with the documents.
+
+- **Opt-in.** `EndpointConfig::qlog` turns logging on for the connections of an
+  endpoint, because a server's connection starts to log before the application
+  gets it. `Connection::stop_qlog` ends it for one connection. Without the
+  feature, the transport has no logging code.
+- **Output.** `Connection::take_qlog` hands out finished records, JSON text
+  sequences with one trace for each connection. The core opens no file;
+  `qlog_file_name` suggests a name. The group ID is the client's first Destination
+  Connection ID, so the logs of both sides can be matched. If a client starts
+  again after a Version Negotiation packet, its log keeps the ID of the first
+  attempt. The server's log has that of the second one, which is in both logs as
+  the `original_destination_connection_id` that the server declares.
+- **Bounds.** A connection keeps `max_buffer` bytes until they are taken. Then it
+  leaves events out, and a `loglevel:warning` tells how many.
+- **Privacy.** A log holds no keys and no content of packets or streams.
+  Addresses and tokens are left out unless the configuration asks for them.
+  Connection IDs, times, sizes and close reasons are always there, so a log is
+  still for diagnostics and not for everyone.
+- **Other layers** add their events to the same log through `Connection::qlog`.
+
+Each public call logs what it changed by comparing the state of the connection
+with what the log told last. So the state machines do not know about qlog.
 
 ## The Tokio I/O layer
 
@@ -615,6 +646,7 @@ contradiction.
 | Connection IDs for load balancers (QUIC-LB, `quic-lb`) | Implemented; tested with the vectors of the draft and on a simulated network. No load balancer is included; tests simulate one with two Tokio servers, also for several paths |
 | Multiple paths (RFC 10069) | Implemented; tested on simulated networks and over loopback, with browntls and with the `testing` session. Not yet tested with another implementation |
 | Endpoint and connection: handshake, 0-RTT, Retry, migration, preferred address, datagram size (RFC 8899), stateless reset | Implemented; tested on a simulated network, and once by hand with quinn 0.11 over loopback |
+| Logs in the qlog format | The format, and the events of a connection's start, versions, parameters, state and end. Events of packets, recovery, streams and paths do not exist yet, and `bluequic-tokio` does not take the records yet. |
 | browntls session, reset tokens and address validation tokens | Implemented |
 | ACK Frequency (draft-ietf-quic-ack-frequency-14) | Implemented; tested on a simulated network between bluequic endpoints only |
 | Receive Timestamps (draft-ietf-quic-receive-ts-04) | Implemented; tested on a simulated network, and with the kernel's times on loopback, between bluequic endpoints only |

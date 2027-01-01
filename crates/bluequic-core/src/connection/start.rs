@@ -25,7 +25,10 @@ impl Connection {
         {
             self.timestamp_basis = self.timestamp_basis.min(first.received_at);
         }
-        self.on_datagram(now, first)
+        self.log_start(now);
+        let is_genuine = self.on_datagram(now, first);
+        self.log_changes();
+        is_genuine
     }
 
     /// Whether TLS has yet to get what the client sent.

@@ -21,6 +21,7 @@
 //! * [`Instant`]: a point on the caller's clock.
 //! * [`Transmit`] and [`EcnCodepoint`]: what the I/O layer exchanges with the
 //!   transport next to the datagram bytes.
+//! * `qlog`: logs of connections in the qlog format, with the feature `qlog`.
 //! * [`TransportError`]: what ends a connection (RFC 9000 §20.1).
 //! * [`TransportParameters`]: what each endpoint declares in the handshake
 //!   (RFC 9000 §18).
@@ -55,6 +56,8 @@ mod endpoint;
 mod error;
 mod frame;
 mod packet;
+#[cfg(feature = "qlog")]
+pub mod qlog;
 #[cfg(feature = "quic-lb")]
 pub mod quic_lb;
 mod range_set;

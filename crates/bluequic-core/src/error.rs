@@ -16,7 +16,7 @@ macro_rules! codes {
             $($(#[$doc])* pub const $name: Self = Self($value);)*
 
             /// The name RFC 9000 gives the code, if it is a fixed one.
-            const fn name(self) -> Option<&'static str> {
+            pub(crate) const fn name(self) -> Option<&'static str> {
                 match self.0 {
                     $($value => Some(stringify!($name)),)*
                     _ => None,

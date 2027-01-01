@@ -196,6 +196,7 @@ impl Connection {
             return Ok(());
         };
         let peer = TransportParameters::decode(!self.side, encoded)?;
+        self.log_peer_parameters(&peer);
         self.check_peer_ids(&peer)?;
         self.check_versions(&peer)?;
         if peer.grease_quic_bit && self.config.grease_quic_bit {

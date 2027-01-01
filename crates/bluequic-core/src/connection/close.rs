@@ -76,6 +76,7 @@ impl Connection {
             return;
         }
         let reason = cut(reason).to_vec();
+        self.log_closed_locally(code, &reason);
         self.start_closing(now, Reason::Application { code, reason });
     }
 
@@ -84,8 +85,9 @@ impl Connection {
         if self.is_closed() {
             return;
         }
-        self.events
-            .push_back(Event::Lost(ConnectionError::Transport(error.clone())));
+        let lost = ConnectionError::Transport(error.clone());
+        self.log_closed(&lost);
+        self.events.push_back(Event::Lost(lost));
         self.start_closing(now, Reason::Transport(error));
     }
 
@@ -123,6 +125,7 @@ impl Connection {
     pub(super) fn on_close(&mut self, now: Instant, error: ConnectionError) {
         let until = match self.state {
             State::Active => {
+                self.log_closed(&error);
                 self.events.push_back(Event::Lost(error));
                 now + self.largest_pto().saturating_mul(3)
             }
@@ -141,6 +144,7 @@ impl Connection {
     /// Ends the connection without telling the peer.
     pub(super) fn abandon(&mut self, error: ConnectionError) {
         if !self.is_closed() {
+            self.log_closed(&error);
             self.events.push_back(Event::Lost(error));
         }
         self.drain();
