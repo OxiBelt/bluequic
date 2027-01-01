@@ -4,7 +4,7 @@
 //! the transport and the I/O layers can be tested without a TLS library. The
 //! handshake is cleartext messages in the shape of a TLS 1.3 one, and the
 //! "AEAD" leaves the payload readable and appends a checksum. The checksum
-//! covers the key, the packet number, the header and the payload, so a packet
+//! covers the key, the path, the packet number, the header and the payload, so a packet
 //! opened with the wrong one of these fails as it would with a real AEAD.
 //!
 //! **Never use this module outside tests.** Anyone can forge its packets.
@@ -173,6 +173,10 @@ impl InitialCrypto for TestCrypto {
         let version = version.0.to_be_bytes();
         let id = original_dst_cid.as_slice();
         Ok(checksum(&[b"retry", &version, id, retry]))
+    }
+
+    fn supports_multipath(&self) -> bool {
+        true
     }
 }
 

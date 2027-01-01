@@ -655,3 +655,41 @@ fn the_initial_keys_of_two_versions_are_kept_apart() {
     p.client.add_initial_keys(keys(Side::Client).unwrap());
     assert_eq!(open_other(&mut p.client, &answer), unavailable);
 }
+
+/// RFC 10069 §2.4.
+#[test]
+fn each_path_has_packet_numbers_of_its_own() {
+    let mut pair = confirmed_pair();
+    let mut sealed = Vec::new();
+    for path in [0, 1, u32::MAX] {
+        let mut packet = unsealed(OneRtt, 7, b"payload");
+        let offset = packet.pn_offset;
+        let mut seal = |bytes: &mut [u8]| pair.client.seal_on_path(path, 7, bytes, offset);
+        seal(&mut packet.bytes).unwrap();
+        let again = seal(&mut unsealed(OneRtt, 7, b"payload").bytes);
+        assert_eq!(again, Err(SealError::PacketNumberReused));
+        sealed.push((path, packet));
+    }
+    for (path, packet) in &sealed {
+        for other in [0, 1, u32::MAX] {
+            let mut bytes = packet.bytes.clone();
+            let header = pair.server.unprotect_header(OneRtt, &mut bytes, 5).unwrap();
+            let opened = pair
+                .server
+                .open_on_path(other, header, 7, &mut bytes, at(0), PTO);
+            assert_eq!(opened.is_ok(), other == *path, "{path} as {other}");
+        }
+    }
+
+    // Only 1-RTT packets have other paths than 0.
+    let mut pair = self::pair();
+    let mut packet = seal(&mut pair.client, Handshake, 0).unwrap();
+    let offset = packet.pn_offset;
+    let header = pair
+        .server
+        .unprotect_header(Handshake, &mut packet.bytes, offset);
+    let opened = pair
+        .server
+        .open_on_path(1, header.unwrap(), 0, &mut packet.bytes, at(0), PTO);
+    assert_eq!(opened, Err(OpenError::KeysUnavailable));
+}

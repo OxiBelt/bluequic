@@ -27,16 +27,29 @@ fn header(phase: bool) -> &'static [u8] {
 }
 
 pub(super) fn seal(from: &mut KeyPhases, pn: u64) -> Packet {
+    seal_on(from, 0, pn)
+}
+
+pub(super) fn seal_on(from: &mut KeyPhases, path: u32, pn: u64) -> Packet {
     let mut payload = b"ping".to_vec();
     let phase = from.key_phase();
-    let tag = from.seal(pn, header(phase), &mut payload).unwrap();
+    let tag = from.seal(path, pn, header(phase), &mut payload).unwrap();
     payload.extend_from_slice(&tag);
     (pn, phase, payload)
 }
 
 pub(super) fn open(to: &mut KeyPhases, packet: &Packet, now: Instant) -> Result<u64, PhaseError> {
+    open_on(to, 0, packet, now)
+}
+
+pub(super) fn open_on(
+    to: &mut KeyPhases,
+    path: u32,
+    packet: &Packet,
+    now: Instant,
+) -> Result<u64, PhaseError> {
     let (pn, phase, mut payload) = packet.clone();
-    let (len, generation) = to.open(pn, phase, header(phase), &mut payload, (now, PTO))?;
+    let (len, generation) = to.open((path, pn), phase, header(phase), &mut payload, (now, PTO))?;
     assert_eq!(&payload[..len], b"ping");
     Ok(generation)
 }
@@ -54,7 +67,7 @@ fn an_update_carries_over_to_the_peer_and_back() {
     assert!(b.key_phase(), "the peer sends with the new keys too");
     let ack = seal(&mut b, 0);
     let generation = open(&mut a, &ack, at(2)).unwrap();
-    a.on_ack_received(1, generation, at(2)).unwrap();
+    a.on_ack_received((0, 1), generation, at(2)).unwrap();
     assert!(!a.may_update(at(301), PTO), "within three PTOs");
     assert!(a.may_update(at(302), PTO));
 
@@ -169,9 +182,9 @@ fn an_acknowledgment_under_old_keys_for_new_packets_is_an_error() {
     let generation = open(&mut a, &seal(&mut b, 0), at(0)).unwrap();
     assert_eq!(generation, 0);
     // Packet 0 went out under the old keys.
-    a.on_ack_received(0, generation, at(0)).unwrap();
+    a.on_ack_received((0, 0), generation, at(0)).unwrap();
     assert_eq!(a.acknowledged, None);
-    assert!(a.on_ack_received(1, generation, at(0)).is_err());
+    assert!(a.on_ack_received((0, 1), generation, at(0)).is_err());
 }
 
 #[test]
@@ -195,8 +208,48 @@ fn keys_are_updated_ahead_of_the_confidentiality_limit() {
     assert!(a.is_limit_near(true));
     // Enough is left to say so, but nothing goes past the limit.
     for pn in 0..CLOSE_RESERVE {
-        assert!(a.seal(9 + pn, b"", &mut []).is_ok());
+        assert!(a.seal(0, 9 + pn, b"", &mut []).is_ok());
     }
     assert_eq!(a.sending.packets, limit);
-    assert_eq!(a.seal(1_000, b"", &mut []), Err(SealError::LimitReached));
+    assert_eq!(a.seal(0, 1_000, b"", &mut []), Err(SealError::LimitReached));
+}
+
+/// RFC 10069 §2.5: the paths share the keys, but not the packet numbers.
+#[test]
+fn packet_numbers_are_compared_within_a_path() {
+    let (mut a, mut b) = pair();
+    let late = seal_on(&mut a, 1, 90);
+    open(&mut b, &seal(&mut a, 80), at(0)).unwrap();
+    a.update();
+    // Below the number of the other path that the old keys protected.
+    assert_eq!(
+        open_on(&mut b, 1, &seal_on(&mut a, 1, 91), at(1)),
+        Ok(1),
+        "an update may come on any path"
+    );
+    assert_eq!(open(&mut b, &seal(&mut a, 81), at(1)), Ok(1));
+    assert_eq!(open_on(&mut b, 1, &late, at(2)), Ok(0));
+    // Nothing of the new phase came on path 2 yet.
+    let (mut a, mut b) = pair();
+    let late = seal_on(&mut a, 2, 5);
+    a.update();
+    open(&mut b, &seal(&mut a, 0), at(0)).unwrap();
+    assert_eq!(open_on(&mut b, 2, &late, at(1)), Ok(0));
+    let new = seal_on(&mut a, 2, 4);
+    assert_eq!(
+        open_on(&mut b, 2, &new, at(1)),
+        Err(PhaseError::KeyUpdate(OLD_KEYS))
+    );
+
+    // The peer acknowledges packet 0 of path 2, not that of path 0.
+    let (mut a, _) = pair();
+    seal(&mut a, 0);
+    a.update();
+    seal_on(&mut a, 2, 0);
+    a.on_ack_received((0, 0), 0, at(0)).unwrap();
+    assert_eq!(a.acknowledged, None);
+    a.on_ack_received((2, 0), 1, at(0)).unwrap();
+    assert_eq!(a.acknowledged, Some(at(0)));
+    a.forget_path(2);
+    assert!(a.sending.first.is_empty());
 }

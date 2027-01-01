@@ -232,7 +232,7 @@ impl ReceivedPackets {
         let mut count = all;
         while count > 0 {
             if count < all || !self.write_timestamps(out, limit, delay, ecn) {
-                write_ack(out, self.numbers.descending().take(count), delay, ecn);
+                write_ack(out, None, self.numbers.descending().take(count), delay, ecn);
             }
             if out.len() <= limit {
                 self.on_reported();

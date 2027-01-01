@@ -19,7 +19,7 @@ impl KeyPhases {
 
     /// The latest generation that the peer sent packets with.
     pub(in crate::crypto::protection) fn peer_generation(&self) -> u64 {
-        if self.receiving.lowest.is_some() {
+        if self.receiving.is_used {
             self.generation
         } else {
             self.generation.saturating_sub(1)

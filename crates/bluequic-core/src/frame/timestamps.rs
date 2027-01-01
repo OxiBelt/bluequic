@@ -87,7 +87,7 @@ pub(crate) fn write_ack_with_timestamps(
         Some(_) => ty::ACK_RECEIVE_TIMESTAMPS_ECN,
         None => ty::ACK_RECEIVE_TIMESTAMPS,
     };
-    write_ack_as(out, ty, ranges, delay, ecn);
+    write_ack_as(out, ty, None, ranges, delay, ecn);
 
     let mut size = Size::default();
     // The deltas of each range.

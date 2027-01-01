@@ -75,7 +75,7 @@ impl Fixture {
         ms: u64,
     ) -> Result<Outcome, TransportError> {
         let mut out = Vec::new();
-        write_ack(&mut out, ranges.iter().cloned(), 0, None);
+        write_ack(&mut out, None, ranges.iter().cloned(), 0, None);
         let mut frames = Frames::new(&out, EncryptionLevel::OneRtt).unwrap();
         let Some(Ok(Frame::Ack(ack))) = frames.next() else {
             panic!("{out:?}");
